@@ -94,10 +94,12 @@ public class JournalEntriesController : ControllerBase
                            || (r.OrderId.HasValue && matchingOrderIds.Contains(r.OrderId.Value))
                            || (r.Order != null && (r.Order.OrderNumber.Contains(cleanSearch) || r.Order.OrderNumber.Contains(trimmedSearch)))
                            || (matchingCustIds.Count > 0 && r.Lines.Any(l => l.CustomerId.HasValue && matchingCustIds.Contains(l.CustomerId.Value)))
+                           || (r.PurchaseInvoice != null && r.PurchaseInvoice.Supplier != null && (r.PurchaseInvoice.Supplier.Name.Contains(trimmedSearch) || (r.PurchaseInvoice.Supplier.Phone != null && r.PurchaseInvoice.Supplier.Phone.Contains(trimmedSearch))))
                            || r.Lines.Any(l => (l.Description != null && (l.Description.Contains(trimmedSearch) || l.Description.Contains(cleanSearch)))
                                             || (l.OrderId.HasValue && matchingOrderIds.Contains(l.OrderId.Value))
                                             || (l.Customer != null && l.Customer.FullName.Contains(trimmedSearch))
                                             || (l.Supplier != null && (l.Supplier.Name.Contains(trimmedSearch) || (l.Supplier.Phone != null && l.Supplier.Phone.Contains(trimmedSearch))))
+                                            || (l.Employee != null && l.Employee.Name.Contains(trimmedSearch))
                                             || (l.Account != null && (l.Account.NameAr.Contains(trimmedSearch) || l.Account.Code.Contains(trimmedSearch))))
                            || (isNumeric && r.Id == searchId)
                            || (isDecimal && r.Lines.Any(l => l.Debit == searchAmt || l.Credit == searchAmt)));
@@ -254,42 +256,45 @@ public class JournalEntriesController : ControllerBase
                     BranchId = e.Lines.Select(l => l.BranchId).FirstOrDefault(),
                     LineCount = e.Lines.Count,
                     TotalAmount = e.Lines.Where(l => l.Debit > 0).Sum(l => (decimal?)l.Debit) ?? 0,
+                    InvoiceSupplierName = e.PurchaseInvoice != null && e.PurchaseInvoice.Supplier != null ? e.PurchaseInvoice.Supplier.Name : null,
+                    OrderCustomerName = e.Order != null && e.Order.Customer != null ? e.Order.Customer.FullName : null,
                     Lines = e.Lines.Select(l => new {
                         l.AccountId,
                         AccountCode = l.Account != null ? l.Account.Code : null,
                         l.Credit,
                         l.Debit,
                         AccountName = l.Account != null ? l.Account.NameAr : null,
+                        l.CustomerId,
+                        l.SupplierId,
+                        l.EmployeeId,
+                        EntityName = l.Supplier != null ? l.Supplier.Name : (l.Customer != null ? l.Customer.FullName : (l.Employee != null ? l.Employee.Name : null)),
                         l.CostCenter,
                         l.BranchId
                     }).ToList()
                 })
                 .ToListAsync();
 
-            entries = rawEntries.Select(e => (object)new {
-                e.Id,
-                e.EntryNumber,
-                e.EntryDate,
-                e.Description,
-                e.Reference,
-                e.CreatedAt,
-                Status = e.Status.ToString(),
-                Type = e.Type.ToString(),
-                CostCenter = (int?)e.CostCenter,
-                BranchId = e.BranchId,
-                CostCenterLabel = e.CostCenter == OrderSource.Website ? _t.Get("Accounting.CostCenter.Website") : (e.CostCenter == OrderSource.POS ? _t.Get("Accounting.CostCenter.POS") : _t.Get("Accounting.CostCenter.General")),
-                e.LineCount,
-                e.TotalAmount,
-                Lines = (object)e.Lines.Select(l => new {
+            var partnerLookup = await LoadEntryPartnerNamesAsync(
+                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName)));
+
+            entries = rawEntries.Select(e => BuildEntryListItem(
+                e.Id, e.EntryNumber, e.EntryDate, e.Description, e.Reference, e.CreatedAt,
+                e.Status, e.Type, e.CostCenter, e.BranchId, e.LineCount, e.TotalAmount,
+                partnerLookup.GetValueOrDefault(e.Id),
+                e.Lines.Select(l => new {
                     l.AccountId,
                     l.AccountCode,
                     l.Credit,
                     l.Debit,
                     l.AccountName,
+                    l.CustomerId,
+                    l.SupplierId,
+                    l.EmployeeId,
+                    l.EntityName,
                     CostCenter = (int?)l.CostCenter,
                     l.BranchId
                 }).ToList()
-            }).ToList();
+            )).ToList();
         }
         else
         {
@@ -307,29 +312,133 @@ public class JournalEntriesController : ControllerBase
                     e.CostCenter,
                     BranchId = e.Lines.Select(l => l.BranchId).FirstOrDefault(),
                     LineCount = e.Lines.Count,
-                    TotalAmount = e.Lines.Where(l => l.Debit > 0).Sum(l => (decimal?)l.Debit) ?? 0
+                    TotalAmount = e.Lines.Where(l => l.Debit > 0).Sum(l => (decimal?)l.Debit) ?? 0,
+                    InvoiceSupplierName = e.PurchaseInvoice != null && e.PurchaseInvoice.Supplier != null ? e.PurchaseInvoice.Supplier.Name : null,
+                    OrderCustomerName = e.Order != null && e.Order.Customer != null ? e.Order.Customer.FullName : null
                 })
                 .ToListAsync();
 
-            entries = rawEntries.Select(e => (object)new {
-                e.Id,
-                e.EntryNumber,
-                e.EntryDate,
-                e.Description,
-                e.Reference,
-                e.CreatedAt,
-                Status = e.Status.ToString(),
-                Type = e.Type.ToString(),
-                CostCenter = (int?)e.CostCenter,
-                BranchId = e.BranchId,
-                CostCenterLabel = e.CostCenter == OrderSource.Website ? _t.Get("Accounting.CostCenter.Website") : (e.CostCenter == OrderSource.POS ? _t.Get("Accounting.CostCenter.POS") : _t.Get("Accounting.CostCenter.General")),
-                e.LineCount,
-                e.TotalAmount,
-                Lines = (object?)null
-            }).ToList();
+            var partnerLookup = await LoadEntryPartnerNamesAsync(
+                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName)));
+
+            entries = rawEntries.Select(e => BuildEntryListItem(
+                e.Id, e.EntryNumber, e.EntryDate, e.Description, e.Reference, e.CreatedAt,
+                e.Status, e.Type, e.CostCenter, e.BranchId, e.LineCount, e.TotalAmount,
+                partnerLookup.GetValueOrDefault(e.Id),
+                null
+            )).ToList();
         }
 
         return Ok(new { items = entries, total, page, pageSize, totalPages = (int)Math.Ceiling(total/(double)pageSize) });
+    }
+
+    private sealed record EntryPartnerSummary(string? SupplierName, string? CustomerName, string? EmployeeName);
+    private sealed record LinePartnerRow(int JournalEntryId, string? SupplierName, string? CustomerName, string? EmployeeName);
+
+    private object BuildEntryListItem(
+        int id,
+        string entryNumber,
+        DateTime entryDate,
+        string? description,
+        string? reference,
+        DateTime createdAt,
+        JournalEntryStatus status,
+        JournalEntryType type,
+        OrderSource? costCenter,
+        int? branchId,
+        int lineCount,
+        decimal totalAmount,
+        EntryPartnerSummary? partners,
+        object? lines)
+    {
+        return new
+        {
+            Id = id,
+            EntryNumber = entryNumber,
+            EntryDate = entryDate,
+            Description = description,
+            Reference = reference,
+            CreatedAt = createdAt,
+            Status = status.ToString(),
+            Type = type.ToString(),
+            CostCenter = (int?)costCenter,
+            BranchId = branchId,
+            CostCenterLabel = costCenter == OrderSource.Website
+                ? _t.Get("Accounting.CostCenter.Website")
+                : (costCenter == OrderSource.POS ? _t.Get("Accounting.CostCenter.POS") : _t.Get("Accounting.CostCenter.General")),
+            LineCount = lineCount,
+            TotalAmount = totalAmount,
+            SupplierName = partners?.SupplierName,
+            CustomerName = partners?.CustomerName,
+            EmployeeName = partners?.EmployeeName,
+            Lines = lines
+        };
+    }
+
+    private async Task<Dictionary<int, EntryPartnerSummary>> LoadEntryPartnerNamesAsync(
+        IReadOnlyDictionary<int, (string? InvoiceSupplierName, string? OrderCustomerName)> fallbacks)
+    {
+        if (fallbacks.Count == 0)
+            return new Dictionary<int, EntryPartnerSummary>();
+
+        var entryIds = fallbacks.Keys.ToList();
+        var linePartners = await _db.JournalLines
+            .AsNoTracking()
+            .Where(l => entryIds.Contains(l.JournalEntryId)
+                     && (l.SupplierId != null || l.CustomerId != null || l.EmployeeId != null || l.PurchaseInvoiceId != null))
+            .Select(l => new LinePartnerRow(
+                l.JournalEntryId,
+                l.Supplier != null
+                    ? l.Supplier.Name
+                    : (l.PurchaseInvoice != null && l.PurchaseInvoice.Supplier != null ? l.PurchaseInvoice.Supplier.Name : null),
+                l.Customer != null ? l.Customer.FullName : null,
+                l.Employee != null ? l.Employee.Name : null
+            ))
+            .ToListAsync();
+
+        var grouped = linePartners
+            .GroupBy(x => x.JournalEntryId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        var result = new Dictionary<int, EntryPartnerSummary>(entryIds.Count);
+        foreach (var id in entryIds)
+        {
+            grouped.TryGetValue(id, out var rows);
+            fallbacks.TryGetValue(id, out var fb);
+
+            var suppliers = (rows ?? Enumerable.Empty<LinePartnerRow>())
+                .Select(r => r.SupplierName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Cast<string>()
+                .Distinct()
+                .ToList();
+            if (suppliers.Count == 0 && !string.IsNullOrWhiteSpace(fb.InvoiceSupplierName))
+                suppliers.Add(fb.InvoiceSupplierName);
+
+            var customers = (rows ?? Enumerable.Empty<LinePartnerRow>())
+                .Select(r => r.CustomerName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Cast<string>()
+                .Distinct()
+                .ToList();
+            if (customers.Count == 0 && !string.IsNullOrWhiteSpace(fb.OrderCustomerName))
+                customers.Add(fb.OrderCustomerName);
+
+            var employees = (rows ?? Enumerable.Empty<LinePartnerRow>())
+                .Select(r => r.EmployeeName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Cast<string>()
+                .Distinct()
+                .ToList();
+
+            result[id] = new EntryPartnerSummary(
+                suppliers.Count > 0 ? string.Join(" ، ", suppliers) : null,
+                customers.Count > 0 ? string.Join(" ، ", customers) : null,
+                employees.Count > 0 ? string.Join(" ، ", employees) : null
+            );
+        }
+
+        return result;
     }
 
     [HttpGet("{id}")]
