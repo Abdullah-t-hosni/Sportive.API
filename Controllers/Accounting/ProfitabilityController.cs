@@ -43,6 +43,9 @@ public class ProfitabilityController : ControllerBase
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         // 0. Fetch Period GL Figures directly from General Ledger for 100% reconciliation with Income Statement
         var glTargetAccCodes = new[] { "4101", "410101", "4102", "51101" };
         var glQuery = _db.JournalLines.AsNoTracking()
@@ -85,17 +88,11 @@ public class ProfitabilityController : ControllerBase
             .Select(j => j.OrderId!.Value);
 
         var itemsQ = _db.OrderItems
-            .Include(i => i.Order)
-            .Include(i => i.Product)
-                .ThenInclude(p => p!.Category)
-            .Include(i => i.Product)
-                .ThenInclude(p => p!.Brand)
-            .Include(i => i.Product)
-                .ThenInclude(p => p!.Images.Where(img => img.IsMain))
-            .Include(i => i.Product)
-                .ThenInclude(p => p!.Variants)
+            .AsNoTracking()
             .Where(i => i.Order.Status != OrderStatus.Cancelled
-                     && postedOrderIdsQ.Contains(i.OrderId));
+                     && postedOrderIdsQ.Contains(i.OrderId)
+                     && i.ProductId.HasValue
+                     && i.Product != null);
 
         if (isolatedBranchId.HasValue)
         {
@@ -106,36 +103,65 @@ public class ProfitabilityController : ControllerBase
         if (categoryId.HasValue)
         {
             var categoryIds = await FilterHelper.GetCategoryFamilyIds(_db, categoryId);
-            itemsQ = itemsQ.Where(i => i.Product != null && i.Product.CategoryId.HasValue && categoryIds.Contains(i.Product.CategoryId.Value));
+            itemsQ = itemsQ.Where(i => i.Product!.CategoryId.HasValue && categoryIds.Contains(i.Product.CategoryId.Value));
         }
 
         // Recursive Brand Filter
         if (brandId.HasValue)
         {
             var brandIds = await FilterHelper.GetBrandFamilyIds(_db, brandId);
-            itemsQ = itemsQ.Where(i => i.Product != null && i.Product.BrandId.HasValue && brandIds.Contains(i.Product.BrandId.Value));
+            itemsQ = itemsQ.Where(i => i.Product!.BrandId.HasValue && brandIds.Contains(i.Product.BrandId.Value));
         }
 
         // Color/Size Filter
         if (!string.IsNullOrEmpty(color))
-            itemsQ = itemsQ.Where(i => i.Product != null && i.Product.Variants.Any(v => v.Color == color || v.ColorAr == color));
+            itemsQ = itemsQ.Where(i => i.Product!.Variants.Any(v => v.Color == color || v.ColorAr == color));
 
         if (!string.IsNullOrEmpty(size))
-            itemsQ = itemsQ.Where(i => i.Product != null && i.Product.Variants.Any(v => v.Size == size));
+            itemsQ = itemsQ.Where(i => i.Product!.Variants.Any(v => v.Size == size));
 
         // فلتر بمنتج محدد
         if (productId.HasValue)
             itemsQ = itemsQ.Where(i => i.ProductId == productId.Value);
             
         if (hasCost)
-            itemsQ = itemsQ.Where(i => i.Product != null && i.Product.CostPrice.HasValue && i.Product.CostPrice > 0);
+            itemsQ = itemsQ.Where(i => i.Product!.CostPrice.HasValue && i.Product.CostPrice > 0);
         if (missingCost)
-            itemsQ = itemsQ.Where(i => i.Product == null || !i.Product.CostPrice.HasValue || i.Product.CostPrice <= 0);
+            itemsQ = itemsQ.Where(i => !i.Product!.CostPrice.HasValue || i.Product.CostPrice <= 0);
 
-        var items = await itemsQ.ToListAsync();
+        var items = await itemsQ
+            .Select(i => new {
+                i.OrderId,
+                OrderNumber = i.Order.OrderNumber,
+                ProductId = i.ProductId!.Value,
+                i.Quantity,
+                i.ReturnedQuantity,
+                i.OriginalUnitPrice,
+                i.UnitPrice,
+                ProductNameAr = i.Product!.NameAr,
+                ProductNameEn = i.Product!.NameEn,
+                SKU = i.Product!.SKU,
+                CategoryName = i.Product!.Category != null ? i.Product!.Category.NameAr : "",
+                ListPrice = i.Product!.Price,
+                DiscountPrice = i.Product!.DiscountPrice,
+                CostPrice = i.Product!.CostPrice
+            })
+            .ToListAsync();
+
+        var prodIds = items.Select(i => i.ProductId).Distinct().ToList();
+        var mainImageMap = prodIds.Count == 0
+            ? new Dictionary<int, string?>()
+            : await _db.Products
+                .AsNoTracking()
+                .Where(p => prodIds.Contains(p.Id))
+                .Select(p => new {
+                    p.Id,
+                    ImageUrl = p.Images.Where(img => img.IsMain).Select(img => img.ImageUrl).FirstOrDefault()
+                })
+                .ToDictionaryAsync(x => x.Id, x => x.ImageUrl);
 
         // 1. Resolve Account Mappings for Sales (4101), Discounts (410101), and COGS (51101)
-        var maps = await _db.AccountSystemMappings.ToDictionaryAsync(m => m.Key.ToLower(), m => m.AccountId);
+        var maps = await _db.AccountSystemMappings.AsNoTracking().ToDictionaryAsync(m => m.Key.ToLower(), m => m.AccountId);
         
         var salesRevAccId = maps.GetValueOrDefault("salesaccountid") ?? maps.GetValueOrDefault("salesrevenueaccountid");
         if (!salesRevAccId.HasValue)
@@ -164,9 +190,9 @@ public class ProfitabilityController : ControllerBase
                 .FirstOrDefaultAsync();
         }
 
-        // 2. Fetch posted GL entries from General Ledger for these orders
+        // 2. Fetch posted GL entries from General Ledger for these orders (aggregated in SQL)
         var orderIds = items.Select(i => i.OrderId).Distinct().ToList();
-        var orderNumbers = items.Select(i => i.Order.OrderNumber).Where(r => !string.IsNullOrEmpty(r)).Distinct().ToList();
+        var orderNumbers = items.Select(i => i.OrderNumber).Where(r => !string.IsNullOrEmpty(r)).Distinct().ToList();
 
         var salesMapByOrderId = new Dictionary<int, decimal>();
         var salesMapByRef = new Dictionary<string, decimal>();
@@ -180,7 +206,7 @@ public class ProfitabilityController : ControllerBase
         if (salesDiscAccId.HasValue) targetAccIds.Add(salesDiscAccId.Value);
         if (cogsAccId.HasValue) targetAccIds.Add(cogsAccId.Value);
 
-        if (targetAccIds.Any())
+        if (targetAccIds.Any() && (orderIds.Count > 0 || orderNumbers.Count > 0))
         {
             var glLines = await _db.JournalLines.AsNoTracking()
                 .Where(l => targetAccIds.Contains(l.AccountId)
@@ -189,12 +215,17 @@ public class ProfitabilityController : ControllerBase
                          && ((l.OrderId.HasValue && orderIds.Contains(l.OrderId.Value)) 
                              || (l.JournalEntry.OrderId.HasValue && orderIds.Contains(l.JournalEntry.OrderId.Value)) 
                              || (l.JournalEntry.Reference != null && orderNumbers.Contains(l.JournalEntry.Reference))))
-                .Select(l => new {
+                .GroupBy(l => new {
                     OrderId = l.OrderId ?? l.JournalEntry.OrderId ?? 0,
                     Ref = l.JournalEntry.Reference,
-                    l.AccountId,
-                    l.Debit,
-                    l.Credit
+                    l.AccountId
+                })
+                .Select(g => new {
+                    g.Key.OrderId,
+                    g.Key.Ref,
+                    g.Key.AccountId,
+                    Debit = g.Sum(l => l.Debit),
+                    Credit = g.Sum(l => l.Credit)
                 })
                 .ToListAsync();
 
@@ -220,55 +251,48 @@ public class ProfitabilityController : ControllerBase
             }
         }
 
-        // 3. Precompute Order-Level Accounting Financials for exact item attribution
-        var allOrderItemsForOrders = await _db.OrderItems.AsNoTracking()
-            .Where(x => orderIds.Contains(x.OrderId))
-            .Select(x => new {
-                x.OrderId,
-                OrderNumber = x.Order.OrderNumber,
-                x.Order.DiscountAmount,
-                x.Order.LoyaltyDiscountAmount,
-                x.Quantity,
-                x.OriginalUnitPrice,
-                x.UnitPrice,
-                x.TotalPrice,
-                CostPrice = x.Product != null ? (x.Product.CostPrice ?? 0m) : 0m
-            })
-            .ToListAsync();
-        var orderItemsGrouped = allOrderItemsForOrders.GroupBy(i => i.OrderId).ToDictionary(g => g.Key, g => g.ToList());
+        // 3. Precompute Order-Level Accounting Financials via SQL GroupBy (eliminates downloading all OrderItems)
+        var orderAggs = orderIds.Count == 0
+            ? new()
+            : await _db.OrderItems.AsNoTracking()
+                .Where(x => orderIds.Contains(x.OrderId))
+                .GroupBy(x => new { x.OrderId, x.Order.OrderNumber, x.Order.DiscountAmount, x.Order.LoyaltyDiscountAmount })
+                .Select(g => new {
+                    g.Key.OrderId,
+                    g.Key.OrderNumber,
+                    g.Key.DiscountAmount,
+                    g.Key.LoyaltyDiscountAmount,
+                    OrderGross = g.Sum(x => (decimal)x.Quantity * (x.OriginalUnitPrice > 0 ? x.OriginalUnitPrice : x.UnitPrice)),
+                    OrderActual = g.Sum(x => x.TotalPrice),
+                    OrderBaseCost = g.Sum(x => (decimal)x.Quantity * (x.Product != null ? (x.Product.CostPrice ?? 0m) : 0m))
+                })
+                .ToListAsync();
+
         var orderSummaryMap = new Dictionary<int, (decimal OrderGross, decimal OrderBaseCost, decimal PostedSales, decimal PostedDisc, decimal PostedCogs)>();
 
-        foreach (var (oId, oItems) in orderItemsGrouped)
+        foreach (var oa in orderAggs)
         {
-            var first = oItems[0];
-            string refNum = first.OrderNumber;
+            int oId = oa.OrderId;
+            string refNum = oa.OrderNumber;
 
-            decimal orderGross = oItems.Sum(x => x.Quantity * (x.OriginalUnitPrice > 0 ? x.OriginalUnitPrice : x.UnitPrice));
-            decimal orderActual = oItems.Sum(x => x.TotalPrice);
-            decimal orderBaseCost = oItems.Sum(x => x.Quantity * x.CostPrice);
-
-            decimal lineDiff = Math.Max(0, orderGross - orderActual);
-            decimal unallocDisc = Math.Max(0, (first.DiscountAmount + first.LoyaltyDiscountAmount) - lineDiff);
+            decimal lineDiff = Math.Max(0, oa.OrderGross - oa.OrderActual);
+            decimal unallocDisc = Math.Max(0, (oa.DiscountAmount + oa.LoyaltyDiscountAmount) - lineDiff);
             decimal calcDisc = lineDiff + unallocDisc;
 
-            decimal postedSales = salesMapByOrderId.TryGetValue(oId, out var sVal) || (!string.IsNullOrEmpty(refNum) && salesMapByRef.TryGetValue(refNum, out sVal)) ? sVal : orderGross;
+            decimal postedSales = salesMapByOrderId.TryGetValue(oId, out var sVal) || (!string.IsNullOrEmpty(refNum) && salesMapByRef.TryGetValue(refNum, out sVal)) ? sVal : oa.OrderGross;
             decimal postedDisc = discMapByOrderId.TryGetValue(oId, out var dVal) || (!string.IsNullOrEmpty(refNum) && discMapByRef.TryGetValue(refNum, out dVal)) ? dVal : calcDisc;
-            decimal postedCogs = cogsMapByOrderId.TryGetValue(oId, out var cVal) || (!string.IsNullOrEmpty(refNum) && cogsMapByRef.TryGetValue(refNum, out cVal)) ? cVal : orderBaseCost;
+            decimal postedCogs = cogsMapByOrderId.TryGetValue(oId, out var cVal) || (!string.IsNullOrEmpty(refNum) && cogsMapByRef.TryGetValue(refNum, out cVal)) ? cVal : oa.OrderBaseCost;
 
-            orderSummaryMap[oId] = (orderGross, orderBaseCost, postedSales, postedDisc, postedCogs);
+            orderSummaryMap[oId] = (oa.OrderGross, oa.OrderBaseCost, postedSales, postedDisc, postedCogs);
         }
 
         // --- تجميع حسب المنتج ----------------------------
         var grouped = items
-            .Where(i => i.ProductId.HasValue)
-            .GroupBy(i => i.ProductId!.Value)
+            .GroupBy(i => i.ProductId)
             .Select(g =>
             {
                 var firstItem = g.First();
-                var product   = firstItem.Product;
-                if (product == null) return null;
-
-                var mainImage = product.Images.FirstOrDefault()?.ImageUrl;
+                var mainImage = mainImageMap.GetValueOrDefault(g.Key);
                 
                 var netUnits = g.Sum(i => i.Quantity - i.ReturnedQuantity);
                 if (netUnits < 0) netUnits = 0;
@@ -293,10 +317,7 @@ public class ProfitabilityController : ControllerBase
                     decimal itemDisc = os.OrderGross > 0 ? (itemGross / os.OrderGross) * os.PostedDisc : 0;
                     totalDiscounts += itemDisc;
 
-                    decimal itemCogs = i.Quantity * (i.Product?.CostPrice ?? 0m);
-
-
-
+                    decimal itemCogs = i.Quantity * (i.CostPrice ?? 0m);
 
                     int netUnitsLine = Math.Max(0, i.Quantity - i.ReturnedQuantity);
                     decimal qtyFactor = i.Quantity > 0 ? (decimal)netUnitsLine / i.Quantity : 0;
@@ -313,14 +334,14 @@ public class ProfitabilityController : ControllerBase
 
                 return new ProductProfitRow(
                     ProductId:        g.Key,
-                    ProductNameAr:    product.NameAr,
-                    ProductNameEn:    product.NameEn ?? "",
-                    SKU:              product.SKU,
-                    CategoryName:     product.Category?.NameAr ?? "",
+                    ProductNameAr:    firstItem.ProductNameAr,
+                    ProductNameEn:    firstItem.ProductNameEn ?? "",
+                    SKU:              firstItem.SKU,
+                    CategoryName:     firstItem.CategoryName,
                     Image:            mainImage,
-                    ListPrice:        product.Price,
-                    DiscountPrice:    product.DiscountPrice,
-                    CostPrice:        product.CostPrice,
+                    ListPrice:        firstItem.ListPrice,
+                    DiscountPrice:    firstItem.DiscountPrice,
+                    CostPrice:        firstItem.CostPrice,
                     AvgSellingPrice:  netUnits > 0 ? Math.Round(totalNetRevenue / netUnits, 2) : 0,
                     UnitsSold:        g.Sum(i => i.Quantity),
                     ReturnedUnits:    g.Sum(i => i.ReturnedQuantity),
@@ -335,8 +356,6 @@ public class ProfitabilityController : ControllerBase
                     OrderCount:       g.Select(i => i.OrderId).Distinct().Count()
                 );
             })
-            .Where(x => x != null)
-            .Cast<ProductProfitRow>()
             .ToList();
 
         // ترتيب
@@ -378,6 +397,11 @@ public class ProfitabilityController : ControllerBase
         if (excel) return ExcelProfitability(grouped, summary, from, to);
 
         return Ok(new { from, to, summary, products = grouped });
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     // ======================================================================
@@ -594,9 +618,12 @@ public class ProfitabilityController : ControllerBase
         var startRange = from.Date;
         var endRange   = to.Date.AddDays(1).AddTicks(-1);
 
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         // 1. Fetch product-to-supplier mapping and unit purchase costs from PurchaseInvoiceItems
         var purchaseItemsQuery = _db.PurchaseInvoiceItems
-            .Include(pii => pii.Invoice)
+            .AsNoTracking()
             .Where(pii => pii.ProductId.HasValue && pii.Invoice.Status != PurchaseInvoiceStatus.Cancelled);
 
         if (supplierId.HasValue)
@@ -630,19 +657,14 @@ public class ProfitabilityController : ControllerBase
 
         var relevantProductIds = productSupplierMap.Select(m => m.ProductId).Distinct().ToList();
 
-        // 2. Query sales orders containing items of these products in the date range (Sold items only)
+        // 2. Query sales orders containing items of these products in the date range using flat projection (avoids Order.Items Cartesian join)
         var itemsQ = _db.OrderItems
-            .Include(i => i.Order)
-                .ThenInclude(o => o.Customer)
-            .Include(i => i.Order)
-                .ThenInclude(o => o.Items)
-            .Include(i => i.Product)
+            .AsNoTracking()
             .Where(i => i.Order.Status != OrderStatus.Cancelled
                      && i.Order.CreatedAt >= from
                      && i.Order.CreatedAt <= to
                      && i.ProductId.HasValue
                      && relevantProductIds.Contains(i.ProductId.Value)
-                     
                      && i.UnitPrice > 0
                      && i.TotalPrice > 0
                      && i.Quantity > 0);
@@ -652,11 +674,47 @@ public class ProfitabilityController : ControllerBase
             itemsQ = itemsQ.Where(i => i.Order.BranchId == branchId.Value);
         }
 
-        var rawItems = await itemsQ.ToListAsync();
-        var items = rawItems.Where(IsSoldItem).ToList();
+        var items = relevantProductIds.Count == 0
+            ? new()
+            : await itemsQ
+                .Select(i => new {
+                    i.OrderId,
+                    ProductId = i.ProductId!.Value,
+                    i.Quantity,
+                    i.ReturnedQuantity,
+                    i.UnitPrice,
+                    i.TotalPrice,
+                    i.ProductNameAr,
+                    i.SKU,
+                    OrderNumber = i.Order.OrderNumber,
+                    OrderCreatedAt = i.Order.CreatedAt,
+                    CustomerName = i.Order.Customer != null
+                        ? i.Order.Customer.FullName
+                        : (!string.IsNullOrEmpty(i.Order.SalesPersonId) ? "POS Walk-in" : "عميل نقدي"),
+                    OrderSource = i.Order.Source,
+                    OrderDiscountAmount = i.Order.DiscountAmount,
+                    OrderTemporalDiscount = i.Order.TemporalDiscount,
+                    OrderLoyaltyDiscountAmount = i.Order.LoyaltyDiscountAmount,
+                    ProdNameAr = i.Product != null ? i.Product.NameAr : null,
+                    ProdNameEn = i.Product != null ? i.Product.NameEn : null,
+                    ProdSKU = i.Product != null ? i.Product.SKU : null,
+                    ProdCostPrice = i.Product != null ? i.Product.CostPrice : null
+                })
+                .ToListAsync();
+
+        var soldOrderIds = items.Select(i => i.OrderId).Distinct().ToList();
+        var orderSoldTotals = soldOrderIds.Count == 0
+            ? new Dictionary<int, decimal>()
+            : await _db.OrderItems
+                .AsNoTracking()
+                .Where(x => soldOrderIds.Contains(x.OrderId) && x.UnitPrice > 0 && x.TotalPrice > 0 && x.Quantity > 0)
+                .GroupBy(x => x.OrderId)
+                .Select(g => new { OrderId = g.Key, Total = g.Sum(x => x.TotalPrice) })
+                .ToDictionaryAsync(x => x.OrderId, x => x.Total);
 
         // Fetch purchases amount and discounts in period per supplier
         var purchasesInPeriodData = await _db.PurchaseInvoices
+            .AsNoTracking()
             .Where(pi => pi.InvoiceDate >= startRange && pi.InvoiceDate <= endRange && pi.Status != PurchaseInvoiceStatus.Cancelled)
             .GroupBy(pi => pi.SupplierId)
             .Select(g => new { 
@@ -671,33 +729,38 @@ public class ProfitabilityController : ControllerBase
 
         // Fetch manual/settlement journal entry discounts for suppliers (Account 420102 / PurchaseDiscount)
         var mappedDiscountAcctId = await _db.AccountSystemMappings
+            .AsNoTracking()
             .Where(m => m.Key == MappingKeys.PurchaseDiscount)
             .Select(m => (int?)m.AccountId)
             .FirstOrDefaultAsync();
 
         var discountAccountIds = await _db.Accounts
+            .AsNoTracking()
             .Where(a => a.Code == "420102" || a.NameAr.Contains("خصم مكتسب") || (mappedDiscountAcctId.HasValue && a.Id == mappedDiscountAcctId.Value))
             .Select(a => a.Id)
             .ToListAsync();
 
-        var journalDiscountsRaw = await _db.JournalLines
-            .Include(jl => jl.JournalEntry)
-            .Where(jl => discountAccountIds.Contains(jl.AccountId)
-                      && jl.JournalEntry.EntryDate >= startRange
-                      && jl.JournalEntry.EntryDate <= endRange
-                      && jl.JournalEntry.Status == JournalEntryStatus.Posted
-                      && jl.JournalEntry.Type != JournalEntryType.PurchaseInvoice
-                      && jl.JournalEntry.Type != JournalEntryType.PurchaseReturn)
-            .Select(jl => new {
-                jl.JournalEntryId,
-                DirectSupplierId = jl.SupplierId,
-                Amount = jl.Credit - jl.Debit
-            })
-            .ToListAsync();
+        var journalDiscountsRaw = discountAccountIds.Count == 0
+            ? new()
+            : await _db.JournalLines
+                .AsNoTracking()
+                .Where(jl => discountAccountIds.Contains(jl.AccountId)
+                          && jl.JournalEntry.EntryDate >= startRange
+                          && jl.JournalEntry.EntryDate <= endRange
+                          && jl.JournalEntry.Status == JournalEntryStatus.Posted
+                          && jl.JournalEntry.Type != JournalEntryType.PurchaseInvoice
+                          && jl.JournalEntry.Type != JournalEntryType.PurchaseReturn)
+                .Select(jl => new {
+                    jl.JournalEntryId,
+                    DirectSupplierId = jl.SupplierId,
+                    Amount = jl.Credit - jl.Debit
+                })
+                .ToListAsync();
 
         var entriesNeedingSupplier = journalDiscountsRaw.Where(j => !j.DirectSupplierId.HasValue).Select(j => j.JournalEntryId).Distinct().ToList();
         var siblingSuppliers = entriesNeedingSupplier.Any()
             ? await _db.JournalLines
+                .AsNoTracking()
                 .Where(jl => entriesNeedingSupplier.Contains(jl.JournalEntryId) && jl.SupplierId.HasValue)
                 .GroupBy(jl => jl.JournalEntryId)
                 .Select(g => new { EntryId = g.Key, SupplierId = g.First().SupplierId!.Value })
@@ -721,9 +784,13 @@ public class ProfitabilityController : ControllerBase
             .Distinct()
             .ToList();
 
-        var suppliers = await _db.Suppliers
-            .Where(s => targetSupplierIds.Contains(s.Id))
-            .ToDictionaryAsync(s => s.Id);
+        var suppliers = targetSupplierIds.Count == 0
+            ? new Dictionary<int, (string Name, string? CompanyName, string? Phone, decimal Balance)>()
+            : await _db.Suppliers
+                .AsNoTracking()
+                .Where(s => targetSupplierIds.Contains(s.Id))
+                .Select(s => new { s.Id, s.Name, s.CompanyName, Phone = (string?)s.Phone, s.Balance })
+                .ToDictionaryAsync(s => s.Id, s => (s.Name, s.CompanyName, s.Phone, s.Balance));
 
         // 3. Compute profitability per supplier based on sales invoices
         var supplierRows = new List<SupplierProfitRow>();
@@ -737,19 +804,18 @@ public class ProfitabilityController : ControllerBase
                 .Select(m => m.ProductId)
                 .ToHashSet();
 
-            var suppItems = items.Where(i => suppProdIdSet.Contains(i.ProductId!.Value)).ToList();
+            var suppItems = items.Where(i => suppProdIdSet.Contains(i.ProductId)).ToList();
 
             // A. Compute Sales Invoices Breakdown for this Supplier
             var orderGroups = suppItems.GroupBy(i => i.OrderId);
             var supplierInvoices = orderGroups.Select(og =>
             {
                 var firstItem = og.First();
-                var order = firstItem.Order;
                 var orderId = og.Key;
-                var orderNumber = order.OrderNumber;
-                var orderDate = order.CreatedAt;
-                var customerName = order.Customer != null ? order.Customer.FullName : (!string.IsNullOrEmpty(order.SalesPersonId) ? "POS Walk-in" : "عميل نقدي");
-                var source = order.Source == OrderSource.POS ? "POS" : "Website";
+                var orderNumber = firstItem.OrderNumber;
+                var orderDate = firstItem.OrderCreatedAt;
+                var customerName = firstItem.CustomerName;
+                var source = firstItem.OrderSource == OrderSource.POS ? "POS" : "Website";
 
                 decimal invSales = 0;
                 decimal invDiscounts = 0;
@@ -757,7 +823,8 @@ public class ProfitabilityController : ControllerBase
                 decimal invCost = 0;
                 var itemNames = new List<string>();
 
-                var orderSoldItemsTotal = order.Items.Where(IsSoldItem).Sum(x => x.TotalPrice);
+                var orderSoldItemsTotal = orderSoldTotals.GetValueOrDefault(orderId, 0m);
+                decimal orderTotalDiscount = firstItem.OrderDiscountAmount + firstItem.OrderTemporalDiscount + firstItem.OrderLoyaltyDiscountAmount;
 
                 foreach (var i in og)
                 {
@@ -766,7 +833,6 @@ public class ProfitabilityController : ControllerBase
 
                     var lineSubtotal = i.TotalPrice;
                     decimal lineOrderDiscountShare = 0;
-                    decimal orderTotalDiscount = order.DiscountAmount + order.TemporalDiscount + order.LoyaltyDiscountAmount;
                     if (orderSoldItemsTotal > 0 && orderTotalDiscount > 0)
                     {
                         var ratio = lineSubtotal / orderSoldItemsTotal;
@@ -781,18 +847,18 @@ public class ProfitabilityController : ControllerBase
 
                     // Purchase invoice unit cost from this supplier
                     decimal unitCost = 0;
-                    if (supplierProductCostDict.TryGetValue((suppId, i.ProductId!.Value), out var sCost) && sCost > 0)
+                    if (supplierProductCostDict.TryGetValue((suppId, i.ProductId), out var sCost) && sCost > 0)
                     {
                         unitCost = sCost;
                     }
-                    else if (i.Product?.CostPrice.HasValue == true)
+                    else if (i.ProdCostPrice.HasValue)
                     {
-                        unitCost = i.Product.CostPrice.Value;
+                        unitCost = i.ProdCostPrice.Value;
                     }
 
                     invCost += unitCost * netQty;
 
-                    var pName = i.Product?.NameAr ?? i.Product?.NameEn ?? (!string.IsNullOrEmpty(i.ProductNameAr) ? i.ProductNameAr : $"#{i.ProductId}");
+                    var pName = i.ProdNameAr ?? i.ProdNameEn ?? (!string.IsNullOrEmpty(i.ProductNameAr) ? i.ProductNameAr : $"#{i.ProductId}");
                     if (netQty > 0)
                     {
                         itemNames.Add($"{pName} ({netQty})");
@@ -822,11 +888,11 @@ public class ProfitabilityController : ControllerBase
             .ToList();
 
             // B. Compute Products Breakdown for this Supplier
-            var productGroups = suppItems.GroupBy(i => i.ProductId!.Value);
+            var productGroups = suppItems.GroupBy(i => i.ProductId);
             var relevantProfits = productGroups.Select(g =>
             {
                 int prodId = g.Key;
-                var prod = g.First().Product;
+                var firstProd = g.First();
                 var netUnits = g.Sum(i => i.Quantity - i.ReturnedQuantity);
                 if (netUnits < 0) netUnits = 0;
 
@@ -840,9 +906,9 @@ public class ProfitabilityController : ControllerBase
                 {
                     unitCost = sCost;
                 }
-                else if (prod?.CostPrice.HasValue == true)
+                else if (firstProd.ProdCostPrice.HasValue)
                 {
-                    unitCost = prod.CostPrice.Value;
+                    unitCost = firstProd.ProdCostPrice.Value;
                 }
 
                 foreach (var i in g)
@@ -851,12 +917,12 @@ public class ProfitabilityController : ControllerBase
                     if (lineNetQty <= 0) continue;
 
                     var lineSubtotal = i.TotalPrice;
-                    var orderSoldItemsTotal = i.Order.Items.Where(IsSoldItem).Sum(x => x.TotalPrice);
+                    var orderSoldItemsTotal = orderSoldTotals.GetValueOrDefault(i.OrderId, 0m);
                     decimal lineOrderDiscountShare = 0;
-                    if (orderSoldItemsTotal > 0 && i.Order.DiscountAmount > 0)
+                    if (orderSoldItemsTotal > 0 && i.OrderDiscountAmount > 0)
                     {
                         var ratio = lineSubtotal / orderSoldItemsTotal;
-                        lineOrderDiscountShare = ratio * i.Order.DiscountAmount;
+                        lineOrderDiscountShare = ratio * i.OrderDiscountAmount;
                     }
 
                     decimal qtyFactor = (decimal)lineNetQty / i.Quantity;
@@ -870,8 +936,8 @@ public class ProfitabilityController : ControllerBase
 
                 return new SupplierProductProfitDetail(
                     ProductId: prodId,
-                    ProductName: !string.IsNullOrEmpty(prod?.NameAr) ? prod.NameAr : (!string.IsNullOrEmpty(prod?.NameEn) ? prod.NameEn : (!string.IsNullOrEmpty(g.First().ProductNameAr) ? g.First().ProductNameAr : $"Product #{prodId}")),
-                    Sku: prod?.SKU ?? g.First().SKU,
+                    ProductName: !string.IsNullOrEmpty(firstProd.ProdNameAr) ? firstProd.ProdNameAr : (!string.IsNullOrEmpty(firstProd.ProdNameEn) ? firstProd.ProdNameEn : (!string.IsNullOrEmpty(firstProd.ProductNameAr) ? firstProd.ProductNameAr : $"Product #{prodId}")),
+                    Sku: firstProd.ProdSKU ?? firstProd.SKU,
                     UnitsSold: g.Sum(i => i.Quantity),
                     ReturnedUnits: g.Sum(i => i.ReturnedQuantity),
                     NetUnits: netUnits,
@@ -962,6 +1028,11 @@ public class ProfitabilityController : ControllerBase
         if (excel) return ExcelSupplierProfitability(supplierRows, summary, from, to);
 
         return Ok(new { from, to, summary, suppliers = supplierRows });
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     private IActionResult ExcelSupplierProfitability(

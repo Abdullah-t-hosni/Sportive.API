@@ -52,7 +52,9 @@ public record CustomerLookupDto(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("fullName")] string FullName,
     [property: JsonPropertyName("phone")] string? Phone,
-    [property: JsonPropertyName("mainAccountId")] int? MainAccountId
+    [property: JsonPropertyName("mainAccountId")] int? MainAccountId,
+    [property: JsonPropertyName("supplierId")] int? SupplierId = null,
+    [property: JsonPropertyName("supplierName")] string? SupplierName = null
 );
 
 public record CustomerDetailDto(

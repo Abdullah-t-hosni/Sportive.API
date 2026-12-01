@@ -227,12 +227,25 @@ public class CustomerService : ICustomerService
 
     public async Task<List<CustomerLookupDto>> GetCustomerLookupAsync(string? search = null, bool? hasLedgerActivity = null)
     {
+        var cacheKey = string.IsNullOrWhiteSpace(search)
+            ? $"CustomerLookup_{_db.Database.GetDbConnection().Database}_{hasLedgerActivity}"
+            : null;
+        if (cacheKey != null && _cache.TryGetValue(cacheKey, out List<CustomerLookupDto>? cached) && cached != null)
+        {
+            return cached;
+        }
+
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         var staffRoleIds = await _db.Roles
+            .AsNoTracking()
             .Where(r => r.Name != null && AppRoles.StaffRoles.Contains(r.Name))
             .Select(r => r.Id)
             .ToListAsync();
 
         var staffUserIds = await _db.UserRoles
+            .AsNoTracking()
             .Where(ur => staffRoleIds.Contains(ur.RoleId))
             .Select(ur => ur.UserId)
             .ToListAsync();
@@ -289,16 +302,32 @@ public class CustomerService : ICustomerService
                 c.Id,
                 c.FullName,
                 c.PhoneEncrypted,
-                c.MainAccountId
+                c.MainAccountId,
+                c.SupplierId,
+                SupplierName = c.Supplier != null ? c.Supplier.Name : null
             })
             .ToListAsync();
 
-        return raw.Select(c => new CustomerLookupDto(
+        var result = raw.Select(c => new CustomerLookupDto(
             c.Id,
             c.FullName,
             c.PhoneEncrypted != null ? _encryptionHelper.Decrypt(c.PhoneEncrypted) : null,
-            c.MainAccountId
+            c.MainAccountId,
+            c.SupplierId,
+            c.SupplierName
         )).ToList();
+
+        if (cacheKey != null)
+        {
+            _cache.Set(cacheKey, result, TimeSpan.FromSeconds(60));
+        }
+
+        return result;
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     public async Task<List<CustomerRfmDto>> GetRfmDataAsync(
@@ -308,12 +337,24 @@ public class CustomerService : ICustomerService
         DateTime? fromDate = null,
         DateTime? toDate = null)
     {
+        var tenantKey = _db.Database.GetDbConnection().Database ?? "";
+        var cacheKey = $"RfmData_{tenantKey}_{branchId}_{categoryId}_{source}_{fromDate?.Ticks}_{toDate?.Ticks}";
+        if (_cache.TryGetValue(cacheKey, out List<CustomerRfmDto>? cachedRfm) && cachedRfm != null)
+        {
+            return cachedRfm;
+        }
+
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         var staffRoleIds = await _db.Roles
+            .AsNoTracking()
             .Where(r => r.Name != null && AppRoles.StaffRoles.Contains(r.Name))
             .Select(r => r.Id)
             .ToListAsync();
 
         var staffUserIds = await _db.UserRoles
+            .AsNoTracking()
             .Where(ur => staffRoleIds.Contains(ur.RoleId))
             .Select(ur => ur.UserId)
             .ToListAsync();
@@ -338,10 +379,11 @@ public class CustomerService : ICustomerService
         }
 
         var accountSets = await PartnerLedgerHelper.ResolvePartnerAccountSetsAsync(_db);
-        var custAccIds = accountSets.CustomerAccountIds.ToList();
-        var cashAccIds = accountSets.CashAndWalletAccountIds.ToList();
+        var custAccSet = accountSets.CustomerAccountIds.ToHashSet();
+        var cashAccSet = accountSets.CashAndWalletAccountIds.ToHashSet();
 
-        var data = await custQuery
+        // 1. Lightweight customer base query (zero correlated Order / JournalLine subqueries)
+        var customers = await custQuery
             .OrderByDescending(c => c.CreatedAt)
             .Select(c => new
             {
@@ -352,37 +394,50 @@ public class CustomerService : ICustomerService
                 c.CategoryId,
                 CategoryName = c.Category != null ? c.Category.NameAr : null,
                 c.LoyaltyPointsBalance,
-                OpeningBalance = (c.MainAccount != null && c.MainAccount.Code != "1107" && c.MainAccountId != accountSets.CustomerControlAccountId && (c.MainAccount.Code != null && c.MainAccount.Code.Length > 4)) ? c.MainAccount.OpeningBalance : 0,
-                TotalOrders = c.Orders.Count(o => o.Status != OrderStatus.Cancelled 
-                    && (!branchId.HasValue || o.BranchId == branchId.Value)
-                    && (!source.HasValue || o.Source == source.Value)
-                    && (!fromDate.HasValue || o.CreatedAt >= fromDate.Value)
-                    && (!toDate.HasValue || o.CreatedAt <= toDate.Value)),
-                TotalSpent = c.Orders.Where(o => o.Status != OrderStatus.Cancelled 
-                    && (!branchId.HasValue || o.BranchId == branchId.Value)
-                    && (!source.HasValue || o.Source == source.Value)
-                    && (!fromDate.HasValue || o.CreatedAt >= fromDate.Value)
-                    && (!toDate.HasValue || o.CreatedAt <= toDate.Value)).Sum(o => (decimal?)o.TotalAmount) ?? 0,
-                LastOrderDate = c.Orders.Where(o => o.Status != OrderStatus.Cancelled 
-                    && (!branchId.HasValue || o.BranchId == branchId.Value)
-                    && (!source.HasValue || o.Source == source.Value)
-                    && (!fromDate.HasValue || o.CreatedAt >= fromDate.Value)
-                    && (!toDate.HasValue || o.CreatedAt <= toDate.Value)).Max(o => (DateTime?)o.CreatedAt),
-                LastOrderAmount = c.Orders.Where(o => o.Status != OrderStatus.Cancelled 
-                    && (!branchId.HasValue || o.BranchId == branchId.Value)
-                    && (!source.HasValue || o.Source == source.Value)
-                    && (!fromDate.HasValue || o.CreatedAt >= fromDate.Value)
-                    && (!toDate.HasValue || o.CreatedAt <= toDate.Value))
-                    .OrderByDescending(o => o.CreatedAt)
-                    .Select(o => (decimal?)o.TotalAmount).FirstOrDefault() ?? 0,
-                JournalNet = _db.JournalLines
-                    .Where(l => l.CustomerId == c.Id && l.JournalEntry.Status != JournalEntryStatus.Draft)
-                    .Where(l => custAccIds.Contains(l.AccountId) || (c.MainAccountId.HasValue && !cashAccIds.Contains(c.MainAccountId.Value) && l.AccountId == c.MainAccountId.Value))
-                    .Sum(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0
+                c.MainAccountId,
+                OpeningBalance = (c.MainAccount != null && c.MainAccount.Code != "1107" && c.MainAccountId != accountSets.CustomerControlAccountId && (c.MainAccount.Code != null && c.MainAccount.Code.Length > 4)) ? c.MainAccount.OpeningBalance : 0
             })
             .ToListAsync();
 
-        return data.Select(c =>
+        // 2. Single lightweight flat Order projection sorted DESC to derive count, total, last date, last amount
+        var ordersQ = _db.Orders
+            .AsNoTracking()
+            .Where(o => o.CustomerId > 0 && o.Status != OrderStatus.Cancelled);
+
+        if (branchId.HasValue) ordersQ = ordersQ.Where(o => o.BranchId == branchId.Value);
+        if (source.HasValue) ordersQ = ordersQ.Where(o => o.Source == source.Value);
+        if (fromDate.HasValue) ordersQ = ordersQ.Where(o => o.CreatedAt >= fromDate.Value);
+        if (toDate.HasValue) ordersQ = ordersQ.Where(o => o.CreatedAt <= toDate.Value);
+
+        var ordersList = await ordersQ
+            .OrderByDescending(o => o.CreatedAt)
+            .Select(o => new { o.CustomerId, o.CreatedAt, o.TotalAmount })
+            .ToListAsync();
+
+        var orderStats = new Dictionary<int, (int Count, decimal TotalSpent, DateTime? LastDate, decimal LastAmount)>(customers.Count);
+        foreach (var o in ordersList)
+        {
+            if (orderStats.TryGetValue(o.CustomerId, out var st))
+            {
+                orderStats[o.CustomerId] = (st.Count + 1, st.TotalSpent + o.TotalAmount, st.LastDate, st.LastAmount);
+            }
+            else
+            {
+                orderStats[o.CustomerId] = (1, o.TotalAmount, o.CreatedAt, o.TotalAmount);
+            }
+        }
+
+        // 3. Single SQL GroupBy on JournalLines by (CustomerId, AccountId)
+        var jlAggs = await _db.JournalLines
+            .AsNoTracking()
+            .Where(l => l.CustomerId.HasValue && l.JournalEntry.Status != JournalEntryStatus.Draft)
+            .GroupBy(l => new { CustomerId = l.CustomerId!.Value, l.AccountId })
+            .Select(g => new { g.Key.CustomerId, g.Key.AccountId, Net = g.Sum(l => l.Debit - l.Credit) })
+            .ToListAsync();
+
+        var jlLookup = jlAggs.ToLookup(x => x.CustomerId);
+
+        var rfmResult = customers.Select(c =>
         {
             string? phone = null;
             if (!string.IsNullOrEmpty(c.PhoneEncrypted))
@@ -390,16 +445,27 @@ public class CustomerService : ICustomerService
                 phone = _encryptionHelper != null ? _encryptionHelper.Decrypt(c.PhoneEncrypted) : c.PhoneEncrypted;
             }
 
+            orderStats.TryGetValue(c.Id, out var st);
+
+            decimal journalNet = 0m;
+            foreach (var jl in jlLookup[c.Id])
+            {
+                if (custAccSet.Contains(jl.AccountId) || (c.MainAccountId.HasValue && !cashAccSet.Contains(c.MainAccountId.Value) && jl.AccountId == c.MainAccountId.Value))
+                {
+                    journalNet += jl.Net;
+                }
+            }
+
             return new CustomerRfmDto(
                 c.Id,
                 c.FullName,
                 phone,
-                c.TotalOrders,
-                c.TotalSpent,
+                st.Count,
+                st.TotalSpent,
                 c.CreatedAt,
-                c.LastOrderDate,
-                c.LastOrderAmount,
-                c.OpeningBalance + c.JournalNet,
+                st.LastDate,
+                st.LastAmount,
+                c.OpeningBalance + journalNet,
                 false,
                 null,
                 c.CategoryName,
@@ -407,6 +473,14 @@ public class CustomerService : ICustomerService
                 c.CategoryId
             );
         }).ToList();
+
+        _cache.Set(cacheKey, rfmResult, TimeSpan.FromSeconds(60));
+        return rfmResult;
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     public async Task<CustomerDetailDto?> GetCustomerByIdAsync(int id)

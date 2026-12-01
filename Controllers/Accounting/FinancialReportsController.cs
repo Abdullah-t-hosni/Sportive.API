@@ -36,30 +36,25 @@ public class FinancialReportsController : ControllerBase
     private async Task<List<AccountBalance>> GetBalances(DateTime from, DateTime to, OrderSource? source = null, int? isolatedBranchId = null)
     {
         var accounts = await _db.Accounts
+            .AsNoTracking()
             .OrderBy(a => a.Code)
             .ToListAsync();
 
-        // 1. Get transaction movements for the period (Server-side GroupBy)
+        // 1. Consolidate period + opening movements into 1 Server-side GroupBy query
         var query = _db.JournalLines
+            .AsNoTracking()
             .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
-                     && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to);
-
-        var openingQuery = _db.JournalLines
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
-                     && l.JournalEntry.EntryDate < from);
 
         if (source.HasValue)
         {
             if (source.Value == OrderSource.Website)
             {
                 query = query.Where(l => l.CostCenter == OrderSource.Website || l.BranchId == 5);
-                openingQuery = openingQuery.Where(l => l.CostCenter == OrderSource.Website || l.BranchId == 5);
             }
             else
             {
                 query = query.Where(l => l.CostCenter == source.Value);
-                openingQuery = openingQuery.Where(l => l.CostCenter == source.Value);
             }
         }
 
@@ -68,30 +63,30 @@ public class FinancialReportsController : ControllerBase
             if (isolatedBranchId.Value == 5)
             {
                 query = query.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
-                openingQuery = openingQuery.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             }
             else
             {
                 query = query.Where(l => l.BranchId == isolatedBranchId.Value);
-                openingQuery = openingQuery.Where(l => l.BranchId == isolatedBranchId.Value);
             }
         }
 
-        var periodBalances = await query
+        var groupedBalances = await query
             .GroupBy(l => l.AccountId)
-            .Select(g => new { AccountId = g.Key, Dr = g.Sum(l => l.Debit), Cr = g.Sum(l => l.Credit) })
-            .ToListAsync();
-
-        var openingBalances = await openingQuery
-            .GroupBy(l => l.AccountId)
-            .Select(g => new { AccountId = g.Key, Dr = g.Sum(l => l.Debit), Cr = g.Sum(l => l.Credit) })
+            .Select(g => new
+            {
+                AccountId = g.Key,
+                OpenDr    = g.Sum(l => l.JournalEntry.EntryDate < from ? l.Debit : 0m),
+                OpenCr    = g.Sum(l => l.JournalEntry.EntryDate < from ? l.Credit : 0m),
+                PeriodDr  = g.Sum(l => l.JournalEntry.EntryDate >= from ? l.Debit : 0m),
+                PeriodCr  = g.Sum(l => l.JournalEntry.EntryDate >= from ? l.Credit : 0m)
+            })
             .ToListAsync();
 
         // 3. Create dictionaries for fast lookup
-        var periodDrMap = periodBalances.ToDictionary(x => x.AccountId, x => x.Dr);
-        var periodCrMap = periodBalances.ToDictionary(x => x.AccountId, x => x.Cr);
-        var openDrMap   = openingBalances.ToDictionary(x => x.AccountId, x => x.Dr);
-        var openCrMap   = openingBalances.ToDictionary(x => x.AccountId, x => x.Cr);
+        var periodDrMap = groupedBalances.ToDictionary(x => x.AccountId, x => x.PeriodDr);
+        var periodCrMap = groupedBalances.ToDictionary(x => x.AccountId, x => x.PeriodCr);
+        var openDrMap   = groupedBalances.ToDictionary(x => x.AccountId, x => x.OpenDr);
+        var openCrMap   = groupedBalances.ToDictionary(x => x.AccountId, x => x.OpenCr);
 
         var accountDict = accounts.ToDictionary(a => a.Id);
 
@@ -339,11 +334,9 @@ public class FinancialReportsController : ControllerBase
             .Select(b => new BalanceSheetRow(b.Code, b.NameAr, b.Level, b.ClosingBal))
             .ToList();
 
-        // صافي الربح للفترة يضاف لحقوق الملكية ونظهره في القائمة للشفافية
-        var incomeFrom = from; 
-        var incomeBals = await GetBalances(incomeFrom, to, source, isolatedBranchId);
-        var totalRev   = incomeBals.Where(b => (b.Type == AccountType.Revenue || b.Code.StartsWith("4")) && b.Level == 1).Sum(b => b.ClosingBal);
-        var totalExp   = incomeBals.Where(b => (b.Type == AccountType.Expense || b.Code.StartsWith("5")) && !b.Code.StartsWith("4") && b.Level == 1).Sum(b => b.ClosingBal);
+        // صافي الربح للفترة يضاف لحقوق الملكية ونظهره في القائمة للشفافية (reuse already computed balances!)
+        var totalRev   = balances.Where(b => (b.Type == AccountType.Revenue || b.Code.StartsWith("4")) && b.Level == 1).Sum(b => b.ClosingBal);
+        var totalExp   = balances.Where(b => (b.Type == AccountType.Expense || b.Code.StartsWith("5")) && !b.Code.StartsWith("4") && b.Level == 1).Sum(b => b.ClosingBal);
         var netProfit  = totalRev - totalExp;
 
         if (netProfit != 0)
@@ -390,19 +383,15 @@ public class FinancialReportsController : ControllerBase
         var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
  
         var q = _db.JournalLines
-            .Include(l => l.JournalEntry)
-            .Include(l => l.Account)
-            .Include(l => l.Customer)
-            .Include(l => l.Supplier)
-            .Include(l => l.Employee)
+            .AsNoTracking()
             .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to);
 
         bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = !canViewAll ? User.GetBranchId() : null;
         if (!canViewAll)
         {
-            int? isolatedBranchId = User.GetBranchId();
             if (isolatedBranchId.HasValue)
             {
                 if (isolatedBranchId.Value == 5)
@@ -441,55 +430,82 @@ public class FinancialReportsController : ControllerBase
         if (employeeId.HasValue)
             q = q.Where(l => l.EmployeeId == employeeId.Value);
 
-        var lines = await q.ToListAsync();
-        lines = lines.OrderBy(l => l.JournalEntry.EntryDate)
-                     .ThenBy(l => l.JournalEntry.CreatedAt)
-                     .ThenBy(l => l.JournalEntryId)
-                     .ThenBy(l => l.Id)
-                     .ToList();
+        var lines = await q
+            .OrderBy(l => l.JournalEntry.EntryDate)
+            .ThenBy(l => l.JournalEntry.CreatedAt)
+            .ThenBy(l => l.JournalEntryId)
+            .ThenBy(l => l.Id)
+            .Select(l => new
+            {
+                l.Id,
+                l.AccountId,
+                AccountCode = l.Account.Code,
+                AccountName = l.Account.NameAr,
+                l.JournalEntryId,
+                EntryDate = l.JournalEntry.EntryDate,
+                EntryCreatedAt = l.JournalEntry.CreatedAt,
+                EntryNumber = l.JournalEntry.EntryNumber,
+                EntryType = l.JournalEntry.Type,
+                EntryDescription = l.JournalEntry.Description,
+                LineDescription = l.Description,
+                l.Debit,
+                l.Credit,
+                Reference = l.JournalEntry.Reference,
+                OrderId = l.JournalEntry.OrderId,
+                PurchaseInvoiceId = l.JournalEntry.PurchaseInvoiceId,
+                SupplierName = l.Supplier != null ? l.Supplier.Name : null,
+                CustomerName = l.Customer != null ? l.Customer.FullName : null,
+                EmployeeName = l.Employee != null ? l.Employee.Name : null
+            })
+            .ToListAsync();
 
-        // الرصيد الافتتاحي لكل حساب
+        // الرصيد الافتتاحي لكل حساب — consolidated into 1 GroupBy query instead of N+1 loop!
         var accountIds = lines.Select(l => l.AccountId).Distinct().ToList();
         var openingMap = new Dictionary<int, decimal>();
 
-        foreach (var aId in accountIds)
-        {
-            var acct = await _db.Accounts.FindAsync(aId);
-            if (acct == null) continue;
+        var accountMap = accountIds.Count == 0
+            ? new Dictionary<int, (AccountNature Nature, decimal OpeningBalance)>()
+            : await _db.Accounts.AsNoTracking()
+                .Where(a => accountIds.Contains(a.Id))
+                .ToDictionaryAsync(a => a.Id, a => (a.Nature, a.OpeningBalance));
 
-            var openQ = _db.JournalLines
-                .Include(l => l.JournalEntry)
-                .Where(l => l.AccountId == aId
+        if (accountIds.Count > 0)
+        {
+            var openQ = _db.JournalLines.AsNoTracking()
+                .Where(l => accountIds.Contains(l.AccountId)
                          && l.JournalEntry.Status != JournalEntryStatus.Draft
                          && l.JournalEntry.EntryDate < from);
 
-            if (!canViewAll)
+            if (!canViewAll && isolatedBranchId.HasValue)
             {
-                int? isolatedBranchId = User.GetBranchId();
-                if (isolatedBranchId.HasValue)
-                {
-                    openQ = openQ.Where(l => l.BranchId == isolatedBranchId.Value);
-                }
+                openQ = openQ.Where(l => l.BranchId == isolatedBranchId.Value);
             }
 
-            var openLines = await openQ.ToListAsync();
+            var openSums = await openQ
+                .GroupBy(l => l.AccountId)
+                .Select(g => new { AccountId = g.Key, Dr = g.Sum(l => l.Debit), Cr = g.Sum(l => l.Credit) })
+                .ToDictionaryAsync(x => x.AccountId, x => (x.Dr, x.Cr));
 
-            var openDr = openLines.Sum(l => l.Debit)  + (acct.Nature == AccountNature.Debit  ? acct.OpeningBalance : 0);
-            var openCr = openLines.Sum(l => l.Credit) + (acct.Nature == AccountNature.Credit ? acct.OpeningBalance : 0);
-            openingMap[aId] = acct.Nature == AccountNature.Debit ? openDr - openCr : openCr - openDr;
+            foreach (var aId in accountIds)
+            {
+                if (!accountMap.TryGetValue(aId, out var acct)) continue;
+                var sums = openSums.GetValueOrDefault(aId);
+                var openDr = sums.Dr + (acct.Nature == AccountNature.Debit ? acct.OpeningBalance : 0m);
+                var openCr = sums.Cr + (acct.Nature == AccountNature.Credit ? acct.OpeningBalance : 0m);
+                openingMap[aId] = acct.Nature == AccountNature.Debit ? openDr - openCr : openCr - openDr;
+            }
         }
 
         // بناء السجلات مع الرصيد المتراكم — مرتبة حسب التاريخ ثم رقم القيد
-        var ledgerRows = new List<LedgerRow>();
+        var ledgerRows = new List<LedgerRow>(lines.Count);
         var balanceMap = new Dictionary<int, decimal>(openingMap);
 
         foreach (var line in lines)
         {
+            if (!accountMap.TryGetValue(line.AccountId, out var acct)) continue;
+
             if (!balanceMap.ContainsKey(line.AccountId))
                 balanceMap[line.AccountId] = 0;
-
-            var acct = await _db.Accounts.FindAsync(line.AccountId);
-            if (acct == null) continue;
 
             if (acct.Nature == AccountNature.Debit)
                 balanceMap[line.AccountId] += line.Debit - line.Credit;
@@ -497,17 +513,17 @@ public class FinancialReportsController : ControllerBase
                 balanceMap[line.AccountId] += line.Credit - line.Debit;
 
             ledgerRows.Add(new LedgerRow(
-                line.AccountId, line.Account.Code, line.Account.NameAr,
-                line.JournalEntry.EntryDate, line.JournalEntry.EntryNumber,
-                line.JournalEntry.Type.ToString(),
-                line.JournalEntry.Description ?? line.Description ?? "",
+                line.AccountId, line.AccountCode, line.AccountName,
+                line.EntryDate, line.EntryNumber,
+                line.EntryType.ToString(),
+                line.EntryDescription ?? line.LineDescription ?? "",
                 line.Debit, line.Credit, balanceMap[line.AccountId],
-                line.JournalEntry.Reference, line.JournalEntry.Id,
-                line.JournalEntry.Type == JournalEntryType.AssetDepreciation || line.JournalEntry.Type == JournalEntryType.AssetDisposal
-                    ? line.JournalEntry.Reference
-                    : (line.Supplier?.Name ?? line.Customer?.FullName ?? line.Employee?.Name),
-                line.JournalEntry.OrderId, line.JournalEntry.PurchaseInvoiceId,
-                line.JournalEntry.CreatedAt
+                line.Reference, line.JournalEntryId,
+                line.EntryType == JournalEntryType.AssetDepreciation || line.EntryType == JournalEntryType.AssetDisposal
+                    ? line.Reference
+                    : (line.SupplierName ?? line.CustomerName ?? line.EmployeeName),
+                line.OrderId, line.PurchaseInvoiceId,
+                line.EntryCreatedAt
             ));
         }
 
@@ -646,7 +662,7 @@ public class FinancialReportsController : ControllerBase
             return BadRequest(new { message = _t.Get("Reports.SelectAccountOrEntity") });
         }
 
-        var acct = await _db.Accounts.FirstOrDefaultAsync(a => a.Id == targetId);
+        var acct = await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == targetId);
         if (acct == null)
         {
             return NotFound(new { message = _t.Get("Reports.AccountNotFound") });
@@ -655,14 +671,14 @@ public class FinancialReportsController : ControllerBase
         var targetAccountIds = new List<int> { targetId };
         if (!acct.IsLeaf)
         {
-            targetAccountIds = await _db.Accounts.Where(a => a.Code.StartsWith(acct.Code)).Select(a => a.Id).ToListAsync();
+            targetAccountIds = await _db.Accounts.AsNoTracking().Where(a => a.Code.StartsWith(acct.Code)).Select(a => a.Id).ToListAsync();
         }
 
         if (employeeId.HasValue)
         {
-            var emp = await _db.Employees.FindAsync(employeeId.Value);
+            var emp = await _db.Employees.AsNoTracking().FirstOrDefaultAsync(e => e.Id == employeeId.Value);
             var empRelatedCodes = new List<string> { "2102", "1105", "2103" };
-            var empRelatedAccIds = await _db.Accounts
+            var empRelatedAccIds = await _db.Accounts.AsNoTracking()
                 .Where(a => empRelatedCodes.Any(c => a.Code.StartsWith(c)))
                 .Select(a => a.Id)
                 .ToListAsync();
@@ -676,15 +692,15 @@ public class FinancialReportsController : ControllerBase
         }
 
  
-        var openQ = _db.JournalLines.Include(l => l.JournalEntry)
+        var openQ = _db.JournalLines.AsNoTracking()
             .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft && l.JournalEntry.EntryDate < from);
   
         if (source.HasValue) openQ = openQ.Where(l => l.CostCenter == source.Value);
 
         bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = !canViewAll ? User.GetBranchId() : null;
         if (!canViewAll)
         {
-            int? isolatedBranchId = User.GetBranchId();
             if (isolatedBranchId.HasValue)
             {
                 if (isolatedBranchId.Value == 5)
@@ -718,9 +734,12 @@ public class FinancialReportsController : ControllerBase
             openQ = openQ.Where(l => targetAccountIds.Contains(l.AccountId));
         }
  
-        var openLines = await openQ.ToListAsync();
-        var openDr  = openLines.Sum(l => l.Debit);
-        var openCr  = openLines.Sum(l => l.Credit);
+        var openTotals = await openQ
+            .GroupBy(_ => 1)
+            .Select(g => new { Dr = g.Sum(l => l.Debit), Cr = g.Sum(l => l.Credit) })
+            .FirstOrDefaultAsync();
+        var openDr = openTotals?.Dr ?? 0m;
+        var openCr = openTotals?.Cr ?? 0m;
         
         var openBal = acct.Nature == AccountNature.Debit ? openDr - openCr : openCr - openDr;
 
@@ -730,17 +749,16 @@ public class FinancialReportsController : ControllerBase
         }
         else if (!customerId.HasValue && !supplierId.HasValue && !employeeId.HasValue)
         {
-            var openingSum = await _db.Accounts.Where(a => a.Code.StartsWith(acct.Code))
+            var openingSum = await _db.Accounts.AsNoTracking().Where(a => a.Code.StartsWith(acct.Code))
                 .SumAsync(a => (decimal?)a.OpeningBalance) ?? 0;
             openBal += openingSum;
         }
 
-        var q = _db.JournalLines.Include(l => l.JournalEntry).Include(l => l.Customer).Include(l => l.Supplier).Include(l => l.Employee).Include(l => l.Branch)
+        var q = _db.JournalLines.AsNoTracking()
             .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft && l.JournalEntry.EntryDate >= from && l.JournalEntry.EntryDate <= to);
 
         if (!canViewAll)
         {
-            int? isolatedBranchId = User.GetBranchId();
             if (isolatedBranchId.HasValue)
             {
                 if (isolatedBranchId.Value == 5)
@@ -778,36 +796,48 @@ public class FinancialReportsController : ControllerBase
 
         if (!string.IsNullOrEmpty(search)) q = q.Where(l => (l.Description != null && l.Description.Contains(search)) || (l.JournalEntry.Description != null && l.JournalEntry.Description.Contains(search)));
 
-        var periodLines = await q.ToListAsync();
         var desc = sortDir?.Equals("desc", StringComparison.OrdinalIgnoreCase) == true;
-        if (sortBy?.ToLower() == "createdat")
-        {
-            periodLines = periodLines
-                .OrderBy(l => l.JournalEntry.CreatedAt)
-                .ThenBy(l => l.JournalEntry.EntryDate)
-                .ThenBy(l => l.JournalEntryId)
-                .ThenBy(l => l.Id)
-                .ToList();
-        }
-        else
-        {
-            periodLines = periodLines
-                .OrderBy(l => l.JournalEntry.EntryDate)
-                .ThenBy(l => l.JournalEntry.CreatedAt)
-                .ThenBy(l => l.JournalEntryId)
-                .ThenBy(l => l.Id)
-                .ToList();
-        }
+        var orderedQ = sortBy?.ToLower() == "createdat"
+            ? q.OrderBy(l => l.JournalEntry.CreatedAt)
+               .ThenBy(l => l.JournalEntry.EntryDate)
+               .ThenBy(l => l.JournalEntryId)
+               .ThenBy(l => l.Id)
+            : q.OrderBy(l => l.JournalEntry.EntryDate)
+               .ThenBy(l => l.JournalEntry.CreatedAt)
+               .ThenBy(l => l.JournalEntryId)
+               .ThenBy(l => l.Id);
+
+        var periodLines = await orderedQ
+            .Select(l => new
+            {
+                l.JournalEntryId,
+                EntryDate = l.JournalEntry.EntryDate,
+                EntryNumber = l.JournalEntry.EntryNumber,
+                EntryType = l.JournalEntry.Type,
+                EntryDescription = l.JournalEntry.Description,
+                LineDescription = l.Description,
+                l.Debit,
+                l.Credit,
+                Reference = l.JournalEntry.Reference,
+                OrderId = l.JournalEntry.OrderId,
+                PurchaseInvoiceId = l.JournalEntry.PurchaseInvoiceId,
+                EntryCreatedAt = l.JournalEntry.CreatedAt,
+                SupplierName = l.Supplier != null ? l.Supplier.Name : null,
+                CustomerName = l.Customer != null ? l.Customer.FullName : null,
+                EmployeeName = l.Employee != null ? l.Employee.Name : null,
+                BranchName = l.Branch != null ? l.Branch.Name : null
+            })
+            .ToListAsync();
 
         var runBal = openBal;
         var rows = periodLines.Select(l => {
             if (acct.Nature == AccountNature.Debit) runBal += l.Debit - l.Credit; else runBal += l.Credit - l.Debit;
-            return new LedgerRow(targetId, acct.Code, acct.NameAr, l.JournalEntry.EntryDate, l.JournalEntry.EntryNumber, l.JournalEntry.Type.ToString(), l.JournalEntry.Description ?? l.Description ?? "", l.Debit, l.Credit, runBal, l.JournalEntry.Reference, l.JournalEntry.Id, 
-                l.JournalEntry.Type == JournalEntryType.AssetDepreciation || l.JournalEntry.Type == JournalEntryType.AssetDisposal 
-                    ? l.JournalEntry.Reference 
-                    : (l.Supplier?.Name ?? l.Customer?.FullName ?? l.Employee?.Name ?? l.Branch?.Name ?? "فرع المسلة"),
-                l.JournalEntry.OrderId, l.JournalEntry.PurchaseInvoiceId,
-                l.JournalEntry.CreatedAt);
+            return new LedgerRow(targetId, acct.Code, acct.NameAr, l.EntryDate, l.EntryNumber, l.EntryType.ToString(), l.EntryDescription ?? l.LineDescription ?? "", l.Debit, l.Credit, runBal, l.Reference, l.JournalEntryId, 
+                l.EntryType == JournalEntryType.AssetDepreciation || l.EntryType == JournalEntryType.AssetDisposal 
+                    ? l.Reference 
+                    : (l.SupplierName ?? l.CustomerName ?? l.EmployeeName ?? l.BranchName ?? "فرع المسلة"),
+                l.OrderId, l.PurchaseInvoiceId,
+                l.EntryCreatedAt);
         }).ToList();
 
         if (desc)
@@ -880,33 +910,57 @@ public class FinancialReportsController : ControllerBase
         if (source.HasValue)
             cashLinesQuery = cashLinesQuery.Where(l => l.CostCenter == source.Value);
 
-        var cashEntryIds = await cashLinesQuery.Select(l => l.JournalEntryId).Distinct().ToListAsync();
+        var cashEntryIdsQ = cashLinesQuery.Select(l => l.JournalEntryId).Distinct();
 
-        // جلب القيود المحاسبية المعنية بكامل أطرافها
-        var entriesInPeriod = await _db.JournalLines.AsNoTracking()
-            .Include(l => l.Account)
-            .Include(l => l.JournalEntry)
-            .Where(l => cashEntryIds.Contains(l.JournalEntryId))
-            .GroupBy(l => l.JournalEntryId)
-            .Select(g => new { 
-                EntryId = g.Key,
-                EntryDate = g.First().JournalEntry.EntryDate,
-                EntryNumber = g.First().JournalEntry.EntryNumber,
-                EntryType = g.First().JournalEntry.Type,
-                Description = g.First().JournalEntry.Description,
-                Lines = g.Select(l => new { 
-                    l.AccountId, 
-                    l.Account.Code, 
-                    l.Account.NameAr, 
-                    l.Account.Type, 
-                    l.Debit, 
-                    l.Credit, 
-                    l.Description,
-                    l.BranchId,
-                    l.CostCenter
-                }).ToList()
+        // جلب القيود المحاسبية المعنية بكامل أطرافها (flat projection -> group in C# instead of nested GroupBy collection projection)
+        var rawPeriodLines = await _db.JournalLines.AsNoTracking()
+            .Where(l => cashEntryIdsQ.Contains(l.JournalEntryId))
+            .Select(l => new
+            {
+                l.JournalEntryId,
+                EntryDate = l.JournalEntry.EntryDate,
+                EntryNumber = l.JournalEntry.EntryNumber,
+                EntryType = l.JournalEntry.Type,
+                EntryDescription = l.JournalEntry.Description,
+                l.AccountId,
+                l.Account.Code,
+                l.Account.NameAr,
+                l.Account.Type,
+                l.Debit,
+                l.Credit,
+                l.Description,
+                l.BranchId,
+                l.CostCenter
             })
             .ToListAsync();
+
+        var entriesInPeriod = rawPeriodLines
+            .GroupBy(l => l.JournalEntryId)
+            .Select(g =>
+            {
+                var first = g.First();
+                return new
+                {
+                    EntryId = g.Key,
+                    first.EntryDate,
+                    first.EntryNumber,
+                    first.EntryType,
+                    Description = first.EntryDescription,
+                    Lines = g.Select(l => new
+                    {
+                        l.AccountId,
+                        l.Code,
+                        l.NameAr,
+                        l.Type,
+                        l.Debit,
+                        l.Credit,
+                        l.Description,
+                        l.BranchId,
+                        l.CostCenter
+                    }).ToList()
+                };
+            })
+            .ToList();
 
         decimal operating = 0, investing = 0, financing = 0;
         var opItems = new List<CashFlowItem>();
@@ -1017,45 +1071,35 @@ public class FinancialReportsController : ControllerBase
             }
         }
 
-        // الرصيد الافتتاحي للنقدية
-        var openCash = 0m;
-        foreach (var ca in cashAccounts)
-        {
-            var olQuery = _db.JournalLines.AsNoTracking()
-                .Where(l => l.AccountId == ca.Id
-                         && l.JournalEntry.Status == JournalEntryStatus.Posted
-                         && l.JournalEntry.EntryDate < from);
-            if (branchId.HasValue) olQuery = olQuery.Where(l => l.BranchId == branchId.Value);
+        // الرصيد الافتتاحي والنهائي للنقدية — 1 consolidated GroupBy query instead of 2 * N sequential SumAsync queries!
+        var cashBalancesQuery = _db.JournalLines.AsNoTracking()
+            .Where(l => cashIds.Contains(l.AccountId)
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.EntryDate <= to);
+        if (branchId.HasValue) cashBalancesQuery = cashBalancesQuery.Where(l => l.BranchId == branchId.Value);
 
-            var ol = await olQuery.SumAsync(l => l.Debit - l.Credit);
-            
-            if (!branchId.HasValue || ca.BranchId == branchId.Value)
+        var cashBalancesByAccount = await cashBalancesQuery
+            .GroupBy(l => l.AccountId)
+            .Select(g => new
             {
-                openCash += ca.OpeningBalance;
-            }
-            openCash += ol;
-        }
+                AccountId = g.Key,
+                OpenNet = g.Sum(l => l.JournalEntry.EntryDate < from ? (l.Debit - l.Credit) : 0m),
+                ClosingNet = g.Sum(l => l.Debit - l.Credit)
+            })
+            .ToDictionaryAsync(x => x.AccountId, x => (x.OpenNet, x.ClosingNet));
 
-        // الرصيد النهائي الفعلي وتفصيل السيولة من كل الحسابات (البنوك، المحافظ، الخزائن)
+        var openCash = 0m;
         var actualClosingBalance = 0m;
         var cashBreakdown = new List<object>();
 
         foreach (var ca in cashAccounts)
         {
-            var totalMvQuery = _db.JournalLines.AsNoTracking()
-                .Where(l => l.AccountId == ca.Id
-                         && l.JournalEntry.Status == JournalEntryStatus.Posted
-                         && l.JournalEntry.EntryDate <= to);
-            if (branchId.HasValue) totalMvQuery = totalMvQuery.Where(l => l.BranchId == branchId.Value);
+            var mv = cashBalancesByAccount.GetValueOrDefault(ca.Id);
+            decimal openingContrib = (!branchId.HasValue || ca.BranchId == branchId.Value) ? ca.OpeningBalance : 0m;
 
-            var totalMv = await totalMvQuery.SumAsync(l => l.Debit - l.Credit);
+            openCash += openingContrib + mv.OpenNet;
 
-            decimal accBal = 0m;
-            if (!branchId.HasValue || ca.BranchId == branchId.Value)
-            {
-                accBal += ca.OpeningBalance;
-            }
-            accBal += totalMv;
+            decimal accBal = openingContrib + mv.ClosingNet;
             actualClosingBalance += accBal;
 
             if (accBal != 0 || ca.Code == "110101" || ca.Code == "110103" || ca.Code == "110201" || ca.Code.StartsWith("1103"))
@@ -1453,40 +1497,41 @@ public class FinancialReportsController : ControllerBase
         var from = fromDate?.Date ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1);
         var to   = toDate?.Date.AddDays(1).AddTicks(-1) ?? TimeHelper.GetEgyptTime();
 
-        var emp = await _db.Employees.FirstOrDefaultAsync(e => e.Id == employeeId);
+        var emp = await _db.Employees.AsNoTracking().Include(e => e.Account).FirstOrDefaultAsync(e => e.Id == employeeId);
         if (emp == null) return NotFound(new { message = "Employee not found" });
         var jeLines = await _db.JournalLines
+            .AsNoTracking()
             .Include(l => l.JournalEntry)
             .Include(l => l.Account)
             .Where(l => l.EmployeeId == employeeId
                      && l.JournalEntry.Status != JournalEntryStatus.Draft
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to)
+            .OrderBy(l => l.JournalEntry.EntryDate)
+            .ThenBy(l => l.JournalEntry.CreatedAt)
+            .ThenBy(l => l.JournalEntryId)
+            .ThenBy(l => l.Id)
             .ToListAsync();
 
-        jeLines = jeLines.OrderBy(l => l.JournalEntry.EntryDate)
-                     .ThenBy(l => l.JournalEntry.CreatedAt)
-                     .ThenBy(l => l.JournalEntryId)
-                     .ThenBy(l => l.Id)
-                     .ToList();
-
-        var openLines = await _db.JournalLines
-            .Include(l => l.JournalEntry)
+        var openBal = await _db.JournalLines
+            .AsNoTracking()
             .Where(l => l.EmployeeId == employeeId
                      && l.JournalEntry.Status != JournalEntryStatus.Draft
                      && l.JournalEntry.EntryDate < from)
-            .ToListAsync();
-        var openBal = openLines.Sum(l => l.Debit) - openLines.Sum(l => l.Credit);
+            .SumAsync(l => (decimal?)(l.Debit - l.Credit)) ?? 0m;
 
         var advancesList = await _db.EmployeeAdvances
+            .AsNoTracking()
             .Where(a => a.EmployeeId == employeeId)
             .ToDictionaryAsync(a => a.AdvanceNumber, a => new { a.Reason, a.Notes });
 
         var bonusesList = await _db.EmployeeBonuses
+            .AsNoTracking()
             .Where(b => b.EmployeeId == employeeId)
             .ToDictionaryAsync(b => b.BonusNumber, b => new { b.Reason, b.Notes });
 
         var deductionsList = await _db.EmployeeDeductions
+            .AsNoTracking()
             .Where(d => d.EmployeeId == employeeId)
             .ToDictionaryAsync(d => d.DeductionNumber, d => new { d.Reason, d.Notes });
 
@@ -1641,37 +1686,25 @@ public class FinancialReportsController : ControllerBase
         // SALES GRID CALCULATIONS (المبيعات)
         // ==========================================
 
-        // Query all OrderItems within the period
-        var orderItems = await _db.OrderItems
+        // Query aggregated OrderItems totals directly in SQL instead of loading all 12k+ rows
+        var salesAgg = await _db.OrderItems
             .AsNoTracking()
-            .Include(oi => oi.Order)
             .Where(oi => oi.Order.CreatedAt >= from && oi.Order.CreatedAt <= to
                       && oi.Order.Status != OrderStatus.Cancelled)
-            .ToListAsync();
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                Vat14Net  = g.Sum(oi => oi.HasTax && oi.VatRateApplied > 0 ? (oi.TotalPrice - oi.ItemVatAmount) : 0m),
+                Vat14Tax  = g.Sum(oi => oi.HasTax && oi.VatRateApplied > 0 ? oi.ItemVatAmount : 0m),
+                ZeroNet   = g.Sum(oi => oi.HasTax && (oi.VatRateApplied == 0 || oi.ItemVatAmount == 0) ? oi.TotalPrice : 0m),
+                ExemptNet = g.Sum(oi => !oi.HasTax ? oi.TotalPrice : 0m)
+            })
+            .FirstOrDefaultAsync();
 
-        // Categorize OrderItems by tax type
-        decimal salesVat14Net = 0;
-        decimal salesVat14Tax = 0;
-        decimal salesZeroNet = 0;
-        decimal salesExemptNet = 0;
-
-        foreach (var oi in orderItems)
-        {
-            var itemTotalNet = oi.TotalPrice - oi.ItemVatAmount;
-            if (oi.HasTax && oi.VatRateApplied > 0)
-            {
-                salesVat14Net += itemTotalNet;
-                salesVat14Tax += oi.ItemVatAmount;
-            }
-            else if (oi.HasTax && (oi.VatRateApplied == 0 || oi.ItemVatAmount == 0))
-            {
-                salesZeroNet += oi.TotalPrice;
-            }
-            else
-            {
-                salesExemptNet += oi.TotalPrice;
-            }
-        }
+        decimal salesVat14Net = salesAgg?.Vat14Net ?? 0m;
+        decimal salesVat14Tax = salesAgg?.Vat14Tax ?? 0m;
+        decimal salesZeroNet = salesAgg?.ZeroNet ?? 0m;
+        decimal salesExemptNet = salesAgg?.ExemptNet ?? 0m;
 
         // Fetch Sales Returns Adjustments (Net) from SalesReturn account lines in the period
         decimal returnedSalesVat14Net = 0;
@@ -1681,65 +1714,68 @@ public class FinancialReportsController : ControllerBase
         if (salesReturnAccountId.HasValue)
         {
             var salesReturnLines = await _db.JournalLines
-                .Include(l => l.JournalEntry)
                 .AsNoTracking()
                 .Where(l => l.AccountId == salesReturnAccountId.Value
                          && l.JournalEntry.Status != JournalEntryStatus.Draft
                          && l.JournalEntry.EntryDate >= from
                          && l.JournalEntry.EntryDate <= to)
+                .Select(l => new
+                {
+                    l.Debit,
+                    l.Credit,
+                    OrderId = l.JournalEntry.OrderId
+                })
                 .ToListAsync();
 
             // Extract OrderIds for return entries to determine correct tax brackets dynamically
             var orderIds = salesReturnLines
-                .Where(l => l.JournalEntry.OrderId.HasValue)
-                .Select(l => l.JournalEntry.OrderId!.Value)
+                .Where(l => l.OrderId.HasValue)
+                .Select(l => l.OrderId!.Value)
                 .Distinct()
                 .ToList();
 
-            var orderItemsMap = await _db.OrderItems
-                .AsNoTracking()
-                .Where(oi => orderIds.Contains(oi.OrderId))
-                .ToListAsync();
-
-            var orderItemsGrouped = orderItemsMap.GroupBy(oi => oi.OrderId).ToDictionary(g => g.Key, g => g.ToList());
+            var orderItemsGrouped = orderIds.Count == 0
+                ? new Dictionary<int, (bool AllNoTax, bool AllZero)>()
+                : (await _db.OrderItems
+                    .AsNoTracking()
+                    .Where(oi => orderIds.Contains(oi.OrderId))
+                    .GroupBy(oi => oi.OrderId)
+                    .Select(g => new
+                    {
+                        OrderId = g.Key,
+                        AllNoTax = g.All(oi => !oi.HasTax),
+                        AllZero  = g.All(oi => oi.HasTax && (oi.VatRateApplied == 0 || oi.ItemVatAmount == 0))
+                    })
+                    .ToListAsync())
+                    .ToDictionary(x => x.OrderId, x => (x.AllNoTax, x.AllZero));
 
             foreach (var l in salesReturnLines)
             {
                 var netAmount = l.Debit - l.Credit;
-                if (l.JournalEntry.OrderId.HasValue && orderItemsGrouped.TryGetValue(l.JournalEntry.OrderId.Value, out var items))
+                if (l.OrderId.HasValue && orderItemsGrouped.TryGetValue(l.OrderId.Value, out var taxInfo))
                 {
-                    if (items.All(oi => !oi.HasTax))
+                    if (taxInfo.AllNoTax)
                     {
                         returnedSalesExemptNet += netAmount;
                     }
-                    else if (items.All(oi => oi.HasTax && (oi.VatRateApplied == 0 || oi.ItemVatAmount == 0)))
+                    else if (taxInfo.AllZero)
                     {
                         returnedSalesZeroNet += netAmount;
                     }
                     else
                     {
-                        // If there are no active 14% sales in the period, classify returns as Zero-rated (0%)
                         if (salesVat14Net == 0)
-                        {
                             returnedSalesZeroNet += netAmount;
-                        }
                         else
-                        {
                             returnedSalesVat14Net += netAmount;
-                        }
                     }
                 }
                 else
                 {
-                    // Fallback: If there are no active 14% sales in the period, direct returns / unmapped returns go to Zero-rated (0%)
                     if (salesVat14Net == 0)
-                    {
                         returnedSalesZeroNet += netAmount;
-                    }
                     else
-                    {
                         returnedSalesVat14Net += netAmount;
-                    }
                 }
             }
         }
@@ -1748,18 +1784,14 @@ public class FinancialReportsController : ControllerBase
         decimal returnedSalesVat14Tax = 0;
         if (vatOutputId.HasValue)
         {
-            var salesReturnVatLines = await _db.JournalLines
-                .Include(l => l.JournalEntry)
+            returnedSalesVat14Tax = await _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.AccountId == vatOutputId.Value
                          && l.JournalEntry.Status != JournalEntryStatus.Draft
                          && l.JournalEntry.EntryDate >= from
                          && l.JournalEntry.EntryDate <= to
                          && l.JournalEntry.Type == JournalEntryType.SalesReturn)
-                .ToListAsync();
-
-            // When a return is posted, Output VAT is debited to decrease the liability
-            returnedSalesVat14Tax = salesReturnVatLines.Sum(l => l.Debit - l.Credit);
+                .SumAsync(l => (decimal?)(l.Debit - l.Credit)) ?? 0m;
         }
 
         // Fetch Manual Journal Entries for Sales VAT (Disabled per request - only allowed in Purchases)
@@ -1784,55 +1816,45 @@ public class FinancialReportsController : ControllerBase
         // PURCHASES GRID CALCULATIONS (المشتريات)
         // ==========================================
 
-        // Query all PurchaseInvoiceItems within the period (excluding cancelled ones)
-        var purchaseItems = await _db.PurchaseInvoiceItems
+        // Query aggregated PurchaseInvoiceItems totals directly in SQL
+        var purchaseAgg = await _db.PurchaseInvoiceItems
             .AsNoTracking()
-            .Include(pi => pi.Invoice)
             .Where(pi => pi.Invoice.InvoiceDate >= from && pi.Invoice.InvoiceDate <= to
                       && pi.Invoice.Status != PurchaseInvoiceStatus.Cancelled)
-            .ToListAsync();
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                Vat14Net = g.Sum(pi => pi.TaxRate > 0
+                    ? (pi.IsTaxInclusive ? (pi.TotalCost / (1m + (pi.TaxRate / 100m))) : pi.TotalCost)
+                    : 0m),
+                Vat14Tax = g.Sum(pi => pi.TaxRate > 0
+                    ? (pi.IsTaxInclusive ? (pi.TotalCost - (pi.TotalCost / (1m + (pi.TaxRate / 100m)))) : (pi.TotalCost * (pi.TaxRate / 100m)))
+                    : 0m),
+                ZeroNet  = g.Sum(pi => pi.TaxRate <= 0 ? pi.TotalCost : 0m)
+            })
+            .FirstOrDefaultAsync();
 
-        decimal purchaseVat14Net = 0;
-        decimal purchaseVat14Tax = 0;
-        decimal purchaseZeroNet = 0;
+        decimal purchaseVat14Net = purchaseAgg?.Vat14Net ?? 0m;
+        decimal purchaseVat14Tax = purchaseAgg?.Vat14Tax ?? 0m;
+        decimal purchaseZeroNet = purchaseAgg?.ZeroNet ?? 0m;
         decimal purchaseExemptNet = 0;
 
-        foreach (var pi in purchaseItems)
-        {
-            decimal lineVat = 0;
-            decimal lineNet = pi.TotalCost;
-            if (pi.TaxRate > 0)
-            {
-                if (pi.IsTaxInclusive)
-                {
-                    var basePrice = pi.TotalCost / (1 + (pi.TaxRate / 100));
-                    lineVat = pi.TotalCost - basePrice;
-                    lineNet = basePrice;
-                }
-                else
-                {
-                    lineVat = pi.TotalCost * (pi.TaxRate / 100);
-                    lineNet = pi.TotalCost;
-                }
-            }
-
-            if (pi.TaxRate > 0)
-            {
-                purchaseVat14Net += lineNet;
-                purchaseVat14Tax += lineVat;
-            }
-            else
-            {
-                purchaseZeroNet += pi.TotalCost;
-            }
-        }
-
-        // Fetch Purchase Returns from PurchaseReturns table with Items and InvoiceItem loaded
+        // Fetch Purchase Returns from PurchaseReturns table with projected item details
         var purchaseReturns = await _db.PurchaseReturns
             .AsNoTracking()
-            .Include(r => r.Items)
-                .ThenInclude(ri => ri.InvoiceItem)
             .Where(r => r.ReturnDate >= from && r.ReturnDate <= to)
+            .Select(r => new
+            {
+                r.TaxAmount,
+                r.TotalAmount,
+                Items = r.Items.Select(ri => new
+                {
+                    ri.TotalCost,
+                    HasInvoiceItem = ri.InvoiceItem != null,
+                    InvoiceTaxRate = ri.InvoiceItem != null ? ri.InvoiceItem.TaxRate : 0m,
+                    InvoiceTaxInclusive = ri.InvoiceItem != null && ri.InvoiceItem.IsTaxInclusive
+                }).ToList()
+            })
             .ToListAsync();
 
         decimal returnedPurchaseVat14Net = 0;
@@ -1844,15 +1866,15 @@ public class FinancialReportsController : ControllerBase
         {
             foreach (var item in r.Items)
             {
-                decimal rate = item.InvoiceItem?.TaxRate ?? (r.TaxAmount > 0 ? 14m : 0m);
-                bool hasTax = item.InvoiceItem != null ? (item.InvoiceItem.TaxRate > 0) : (r.TaxAmount > 0);
+                decimal rate = item.HasInvoiceItem ? item.InvoiceTaxRate : (r.TaxAmount > 0 ? 14m : 0m);
+                bool hasTax = item.HasInvoiceItem ? (item.InvoiceTaxRate > 0) : (r.TaxAmount > 0);
                 
                 decimal itemNet = item.TotalCost;
                 decimal itemTax = 0;
 
                 if (hasTax)
                 {
-                    if (item.InvoiceItem != null && item.InvoiceItem.IsTaxInclusive)
+                    if (item.HasInvoiceItem && item.InvoiceTaxInclusive)
                     {
                         var baseCost = item.TotalCost / (1 + (rate / 100));
                         itemTax = item.TotalCost - baseCost;
@@ -1869,13 +1891,11 @@ public class FinancialReportsController : ControllerBase
                 }
                 else
                 {
-                    // Non-taxed purchases are zero-rated in our grid
                     returnedPurchaseZeroNet += itemNet;
                 }
             }
 
-            // Fallback for returns without item-level details
-            if (!r.Items.Any())
+            if (r.Items.Count == 0)
             {
                 if (r.TaxAmount > 0)
                 {
@@ -1895,8 +1915,7 @@ public class FinancialReportsController : ControllerBase
 
         if (vatInputId.HasValue)
         {
-            var manualPurchaseLines = await _db.JournalLines
-                .Include(l => l.JournalEntry)
+            var manualVatAmounts = await _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.AccountId == vatInputId.Value
                          && l.JournalEntry.Status != JournalEntryStatus.Draft
@@ -1904,11 +1923,11 @@ public class FinancialReportsController : ControllerBase
                          && l.JournalEntry.EntryDate <= to
                          && l.OrderId == null && l.JournalEntry.OrderId == null
                          && l.PurchaseInvoiceId == null && l.JournalEntry.PurchaseInvoiceId == null)
+                .Select(l => l.Debit - l.Credit)
                 .ToListAsync();
 
-            foreach (var line in manualPurchaseLines)
+            foreach (var vatAmount in manualVatAmounts)
             {
-                var vatAmount = line.Debit - line.Credit;
                 if (vatAmount == 0) continue;
 
                 decimal netAmount = Math.Round(vatAmount / 0.14m, 2);

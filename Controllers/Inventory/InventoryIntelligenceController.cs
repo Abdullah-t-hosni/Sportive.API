@@ -136,8 +136,11 @@ public class InventoryIntelligenceController : ControllerBase
         [FromQuery] int   pageSize   = 50,
         [FromQuery] bool  excel      = false)
     {
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         var q = _db.ProductVariants
-            .Include(v => v.Product).ThenInclude(p => p!.Category)
+            .AsNoTracking()
             .Where(v => v.Product != null
                      && (v.Product.Status == ProductStatus.Active
                       || v.Product.Status == ProductStatus.OutOfStock));
@@ -159,7 +162,16 @@ public class InventoryIntelligenceController : ControllerBase
             q = q.Where(v => v.Product!.BrandId.HasValue && bIds.Contains(v.Product.BrandId.Value));
         }
 
-        var totalAlerts = await q.CountAsync();
+        var counts = await q
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                TotalAlerts    = g.Count(),
+                ZeroStockCount = g.Count(v => v.StockQuantity <= 0),
+                CriticalCount  = g.Count(v => v.StockQuantity == 1)
+            })
+            .FirstOrDefaultAsync();
+        var totalAlerts = counts?.TotalAlerts ?? 0;
         pageSize = Math.Clamp(pageSize, 1, 200);
 
         var variantsQuery = q
@@ -190,8 +202,8 @@ public class InventoryIntelligenceController : ControllerBase
         {
             threshold,
             totalAlerts    = totalAlerts,
-            zeroStockCount = await q.CountAsync(v => v.StockQuantity <= 0),
-            criticalCount  = await q.CountAsync(v => v.StockQuantity == 1),
+            zeroStockCount = counts?.ZeroStockCount ?? 0,
+            criticalCount  = counts?.CriticalCount ?? 0,
             rows           = variants,
             pagination     = new {
                 totalCount = totalAlerts,
@@ -200,6 +212,11 @@ public class InventoryIntelligenceController : ControllerBase
                 totalPages = (int)Math.Ceiling(totalAlerts / (double)pageSize)
             }
         });
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     // 15.  (Daily Cycle Count)
@@ -216,7 +233,11 @@ public class InventoryIntelligenceController : ControllerBase
     {
         var today = TimeHelper.GetEgyptTime().Date;
 
+        await _db.Database.OpenConnectionAsync();
+        try
+        {
         var auditedToday = await _db.InventoryMovements
+            .AsNoTracking()
             .Where(m => m.Type == InventoryMovementType.Audit
                      && m.CreatedAt >= today
                      && m.Reference != null
@@ -226,7 +247,7 @@ public class InventoryIntelligenceController : ControllerBase
             .ToListAsync();
 
         var q = _db.ProductVariants
-            .Include(v => v.Product)
+            .AsNoTracking()
             .Where(v => v.Product != null
                      && v.Product.Status == ProductStatus.Active
                      && !auditedToday.Contains(v.Id));
@@ -254,7 +275,28 @@ public class InventoryIntelligenceController : ControllerBase
             q = q.Where(v => v.Size == size);
         }
 
-        var allVariants = await q.Select(v => new
+        var isFiltered = !string.IsNullOrEmpty(search) || categoryId.HasValue || brandId.HasValue || !string.IsNullOrEmpty(color) || !string.IsNullOrEmpty(size);
+
+        IQueryable<Models.ProductVariant> targetQuery;
+        if (isFiltered)
+        {
+            targetQuery = q;
+        }
+        else
+        {
+            long seed = today.DayOfYear + today.Month * 100 + today.Year;
+            var candidateIds = await q.Select(v => v.Id).ToListAsync();
+            var pickedIds = candidateIds
+                .OrderBy(id => (id * 314159L + seed) % 1000000007)
+                .Take(count)
+                .ToList();
+
+            targetQuery = _db.ProductVariants
+                .AsNoTracking()
+                .Where(v => pickedIds.Contains(v.Id));
+        }
+
+        var variants = await targetQuery.Select(v => new
         {
             VariantId   = v.Id,
             ProductId   = v.ProductId,
@@ -266,19 +308,10 @@ public class InventoryIntelligenceController : ControllerBase
             CostPrice   = v.Product!.CostPrice ?? 0
         }).ToListAsync();
 
-        var isFiltered = !string.IsNullOrEmpty(search) || categoryId.HasValue || brandId.HasValue || !string.IsNullOrEmpty(color) || !string.IsNullOrEmpty(size);
-        
-        IEnumerable<object> picked;
-        if (isFiltered)
-        {
-            picked = allVariants;
-        }
-        else
-        {
-            long seed = today.DayOfYear + today.Month * 100 + today.Year;
-            picked = allVariants.OrderBy(v => (v.VariantId * 314159L + seed) % 1000000007).Take(count);
-        }
-        
+        IEnumerable<object> picked = isFiltered
+            ? variants
+            : variants.OrderBy(v => (v.VariantId * 314159L + (today.DayOfYear + today.Month * 100 + today.Year)) % 1000000007);
+
         var pickedList = picked.ToList();
 
         return Ok(new
@@ -287,6 +320,11 @@ public class InventoryIntelligenceController : ControllerBase
             count = pickedList.Count,
             items = pickedList
         });
+        }
+        finally
+        {
+            await _db.Database.CloseConnectionAsync();
+        }
     }
 
     [HttpPost("cycle-count-submit")]
