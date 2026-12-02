@@ -7,6 +7,7 @@ using Sportive.API.Models;
 using Sportive.API.Utils;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Hangfire;
 
 namespace Sportive.API.Services;
@@ -166,47 +167,50 @@ public class OrderService : IOrderService
             query = query.OrderByDescending(o => o.CreatedAt);
         }
 
-        var items = await query
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .Select(o => new OrderSummaryDto(
-                o.Id,
-                o.OrderNumber,
-                o.Customer.FullName,
-                o.Customer.Phone ?? "",
-                o.Status.ToString(),
-                o.FulfillmentType.ToString(),
-                o.TotalAmount,
-                (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned) ? 0 : o.PaidAmount,
-                o.CreatedAt,
-                o.Items.Count,
-                o.Source.ToString(),
-                o.PaymentMethod.ToString(),
-                o.PaymentStatus.ToString(),
-                o.CustomerId,
-                o.AdminNotes,
-                o.CouponCode,
-                o.Payments.Select(p => new OrderDetailPaymentDto(p.Method.ToString(), p.Amount, null, null, p.CreatedAt)).ToList(),
-                o.Items.Sum(i => (decimal?)i.ReturnedQuantity * i.UnitPrice) ?? 0,
-                o.SalesPersonId,
-                o.DiscountAmount,
-                o.TemporalDiscount,
-                o.UpdatedAt,
-                o.TaxAuthorityQrCode,
-                o.DeliveryAddress != null ? o.DeliveryAddress.City : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : null),
-                o.JournalEntries.Where(j => j.Type == JournalEntryType.SalesInvoice && j.Status != JournalEntryStatus.Reversed).Select(j => (int?)j.Id).FirstOrDefault(),
-                o.Items.Any(i => i.ReviewRequested), // HasReviewRequested column added via startup migration
-                o.StatusHistory.Where(h => h.Status == o.Status).OrderByDescending(h => h.CreatedAt).Select(h => (DateTime?)h.CreatedAt).FirstOrDefault() ?? o.UpdatedAt ?? o.CreatedAt,
-                o.StatusHistory.OrderByDescending(h => h.CreatedAt).Select(h => new OrderStatusHistoryDto(h.Status.ToString(), h.Note, h.CreatedAt, h.ChangedByName)).ToList(),
-                o.LoyaltyDiscountAmount,
-                o.LoyaltyPointsRedeemed,
-                o.DeliveryFee,
-                o.SubTotal,
-                o.PrepaidDiscount
-            ))
-            .ToListAsync();
+        var items = await ProjectOrderSummary(
+            query.Skip((page - 1) * pageSize).Take(pageSize)
+        ).ToListAsync();
 
         return new PaginatedResult<OrderSummaryDto>(items, total, page, pageSize, (int)Math.Ceiling(total / (double)pageSize));
+    }
+
+    private static IQueryable<OrderSummaryDto> ProjectOrderSummary(IQueryable<Order> query)
+    {
+        return query.Select(o => new OrderSummaryDto(
+            o.Id,
+            o.OrderNumber,
+            o.Customer.FullName,
+            o.Customer.Phone ?? "",
+            o.Status.ToString(),
+            o.FulfillmentType.ToString(),
+            o.TotalAmount,
+            (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned) ? 0 : o.PaidAmount,
+            o.CreatedAt,
+            o.Items.Count,
+            o.Source.ToString(),
+            o.PaymentMethod.ToString(),
+            o.PaymentStatus.ToString(),
+            o.CustomerId,
+            o.AdminNotes,
+            o.CouponCode,
+            o.Payments.Select(p => new OrderDetailPaymentDto(p.Method.ToString(), p.Amount, null, null, p.CreatedAt)).ToList(),
+            o.Items.Sum(i => (decimal?)i.ReturnedQuantity * i.UnitPrice) ?? 0,
+            o.SalesPersonId,
+            o.DiscountAmount,
+            o.TemporalDiscount,
+            o.UpdatedAt,
+            o.TaxAuthorityQrCode,
+            o.DeliveryAddress != null ? o.DeliveryAddress.City : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : null),
+            o.JournalEntries.Where(j => j.Type == JournalEntryType.SalesInvoice && j.Status != JournalEntryStatus.Reversed).Select(j => (int?)j.Id).FirstOrDefault(),
+            o.Items.Any(i => i.ReviewRequested), // HasReviewRequested column added via startup migration
+            o.StatusHistory.Where(h => h.Status == o.Status).OrderByDescending(h => h.CreatedAt).Select(h => (DateTime?)h.CreatedAt).FirstOrDefault() ?? o.UpdatedAt ?? o.CreatedAt,
+            o.StatusHistory.OrderByDescending(h => h.CreatedAt).Select(h => new OrderStatusHistoryDto(h.Status.ToString(), h.Note, h.CreatedAt, h.ChangedByName)).ToList(),
+            o.LoyaltyDiscountAmount,
+            o.LoyaltyPointsRedeemed,
+            o.DeliveryFee,
+            o.SubTotal,
+            o.PrepaidDiscount
+        ));
     }
 
     public async Task<OrderDetailDto?> GetOrderByIdAsync(int id)
@@ -4414,6 +4418,934 @@ public class OrderService : IOrderService
             current = allCategories.GetValueOrDefault(current.Value);
         }
         return false;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // ONLINE STORE DASHBOARD: SERVER-SIDE FILTERED QUERY, SUMMARY & FACETS
+    // ════════════════════════════════════════════════════════════════════════
+
+    private static readonly Regex CancelReasonPrefixRegex = new(@"^سبب الإلغاء:\s*", RegexOptions.Compiled);
+    private static readonly Regex ReturnReasonExplicitRegex = new(@"(?:سبب (?:المرتجع|الإرجاع|الاسترجاع)):\s*([^\n\r|]+)", RegexOptions.Compiled);
+    private static readonly Regex ReturnReqRefRegex = new(@"طلب (?:استرجاع )?#(\d+)", RegexOptions.Compiled);
+
+    private sealed record ReturnReqLite(int Id, int OrderId, string Reason, string? CustomerNotes);
+
+    public async Task<PaginatedResult<OrderSummaryDto>> QueryOnlineStoreOrdersAsync(OnlineOrderQueryRequest request, int? isolatedBranchId = null)
+    {
+        int page = Math.Max(1, request.Page);
+        int pageSize = Math.Clamp(request.PageSize, 1, 500);
+
+        var query = await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: true);
+        var total = await query.CountAsync();
+
+        bool isReturnStatusFilter = string.Equals(request.Status, "Returned", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(request.Status, "PartiallyReturned", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(request.Status, "ReturnInShipping", StringComparison.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrEmpty(request.OrderBy) && request.OrderBy.Equals("updatedAt", StringComparison.OrdinalIgnoreCase))
+        {
+            query = request.Descending
+                ? query.OrderByDescending(o => o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt)
+                : query.OrderBy(o => o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt);
+        }
+        else if (isReturnStatusFilter)
+        {
+            query = query.OrderByDescending(o => o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt);
+        }
+        else
+        {
+            query = query.OrderByDescending(o => o.CreatedAt);
+        }
+
+        var items = await ProjectOrderSummary(
+            query.Skip((page - 1) * pageSize).Take(pageSize)
+        ).ToListAsync();
+
+        return new PaginatedResult<OrderSummaryDto>(items, total, page, pageSize, Math.Max(1, (int)Math.Ceiling(total / (double)pageSize)));
+    }
+
+    public async Task<OnlineStoreDashboardSummaryDto> GetOnlineStoreDashboardSummaryAsync(OnlineOrderQueryRequest request, int? isolatedBranchId = null)
+    {
+        var filteredQuery = await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: true);
+
+        bool hasStatusPill = (!string.IsNullOrWhiteSpace(request.Status) && !request.Status.Equals("all", StringComparison.OrdinalIgnoreCase))
+                             || request.FulfillmentType.HasValue;
+
+        var nonStatusQuery = hasStatusPill
+            ? await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: false)
+            : filteredQuery;
+
+        var now = TimeHelper.GetEgyptTime();
+        var slaDelayedCutoff = now.AddHours(-24);
+        var slaWarningCutoff = now.AddHours(-12);
+
+        // 1. Flat SQL Aggregation on Orders table (fast, index-friendly)
+        var orderAgg = await filteredQuery
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                TotalOrdersCount = g.Count(),
+                TotalAmountSum = g.Sum(o => (decimal?)o.TotalAmount) ?? 0m,
+                GrossProductFromSubTotal = g.Sum(o => o.Status != OrderStatus.Cancelled && o.SubTotal > 0 ? o.SubTotal : 0m),
+                DeliveryRevenue = g.Sum(o => o.Status != OrderStatus.Cancelled ? o.DeliveryFee : 0m),
+                SalesReturnsFromSubTotal = g.Sum(o => (o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping) && o.SubTotal > 0 ? o.SubTotal : 0m),
+                TotalDiscount = g.Sum(o => (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.OutForDelivery || o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Pending)
+                    ? (o.DiscountAmount + o.TemporalDiscount)
+                    : 0m),
+                OrdersWithDiscountCount = g.Count(o => o.DiscountAmount > 0 || o.TemporalDiscount > 0 || o.LoyaltyDiscountAmount > 0),
+
+                DeliveredCount = g.Count(o => o.Status == OrderStatus.Delivered),
+                DeliveredAmount = g.Sum(o => o.Status == OrderStatus.Delivered ? o.TotalAmount : 0m),
+                CancelledCount = g.Count(o => o.Status == OrderStatus.Cancelled),
+                CancelledAmount = g.Sum(o => o.Status == OrderStatus.Cancelled ? o.TotalAmount : 0m),
+                ReturnedCount = g.Count(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping),
+                ReturnedOrdersAmount = g.Sum(o => (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping) ? o.TotalAmount : 0m),
+                InTransitCount = g.Count(o => o.Status == OrderStatus.OutForDelivery),
+                InTransitAmount = g.Sum(o => o.Status == OrderStatus.OutForDelivery ? o.TotalAmount : 0m),
+
+                CodCount = g.Count(o => o.PaymentMethod == PaymentMethod.Cash),
+                CodAmount = g.Sum(o => o.PaymentMethod == PaymentMethod.Cash ? o.TotalAmount : 0m),
+                PrepaidCount = g.Count(o => o.PaymentMethod != PaymentMethod.Cash),
+                PrepaidAmount = g.Sum(o => o.PaymentMethod != PaymentMethod.Cash ? o.TotalAmount : 0m),
+
+                SlaDelayedCount = g.Count(o => o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt <= slaDelayedCutoff),
+                SlaWarningCount = g.Count(o => o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt > slaDelayedCutoff && o.CreatedAt <= slaWarningCutoff)
+            })
+            .FirstOrDefaultAsync();
+
+        int totalOrdersCount = orderAgg?.TotalOrdersCount ?? 0;
+
+        // 2. OrderItems aggregation (total line items + fallback SubTotal sum when Order.SubTotal == 0)
+        var filteredOrderIds = filteredQuery.Select(o => o.Id);
+        var itemAgg = totalOrdersCount == 0
+            ? null
+            : await _db.OrderItems
+                .AsNoTracking()
+                .Where(i => filteredOrderIds.Contains(i.OrderId))
+                .GroupBy(_ => 1)
+                .Select(g => new
+                {
+                    TotalItemsCount = g.Count(),
+                    MissingSubTotalNonCancelled = g.Sum(i => (i.Order.SubTotal <= 0 && i.Order.Status != OrderStatus.Cancelled) ? i.TotalPrice : 0m),
+                    MissingSubTotalReturns = g.Sum(i => (i.Order.SubTotal <= 0 && (i.Order.Status == OrderStatus.Returned || i.Order.Status == OrderStatus.ReturnInShipping)) ? i.TotalPrice : 0m)
+                })
+                .FirstOrDefaultAsync();
+
+        decimal grossProductSales = (orderAgg?.GrossProductFromSubTotal ?? 0m) + (itemAgg?.MissingSubTotalNonCancelled ?? 0m);
+        decimal deliveryRevenue = orderAgg?.DeliveryRevenue ?? 0m;
+        decimal grossSales = grossProductSales + deliveryRevenue;
+        decimal salesReturnsAmount = (orderAgg?.SalesReturnsFromSubTotal ?? 0m) + (itemAgg?.MissingSubTotalReturns ?? 0m);
+        decimal totalDiscount = orderAgg?.TotalDiscount ?? 0m;
+        decimal netSales = grossProductSales - salesReturnsAmount - totalDiscount;
+
+        int deliveredCount = orderAgg?.DeliveredCount ?? 0;
+        decimal deliveredAmount = orderAgg?.DeliveredAmount ?? 0m;
+        int cancelledCount = orderAgg?.CancelledCount ?? 0;
+        decimal cancelledAmount = orderAgg?.CancelledAmount ?? 0m;
+        int returnedCount = orderAgg?.ReturnedCount ?? 0;
+        decimal returnedOrdersAmount = orderAgg?.ReturnedOrdersAmount ?? 0m;
+        int inTransitCount = orderAgg?.InTransitCount ?? 0;
+        decimal inTransitAmount = orderAgg?.InTransitAmount ?? 0m;
+
+        int activePipelineCount = Math.Max(0, totalOrdersCount - deliveredCount - returnedCount - cancelledCount);
+        decimal activePipelineAmount = Math.Max(0m, grossSales - netSales - salesReturnsAmount);
+
+        // 3. Partial/Full returns breakdown (only scans orders with returns or returned items)
+        int partialReturnsCount = 0;
+        decimal partialReturnsAmount = 0m;
+        int returnFullCount = 0;
+        decimal returnFullAmount = 0m;
+        int returnPartialCount = 0;
+        decimal returnPartialAmount = 0m;
+
+        if (totalOrdersCount > 0)
+        {
+            var returnAwareRows = await filteredQuery
+                .Where(o => o.Status == OrderStatus.Returned ||
+                            o.Status == OrderStatus.PartiallyReturned ||
+                            o.Status == OrderStatus.ReturnInShipping ||
+                            o.Items.Any(i => i.ReturnedQuantity > 0))
+                .Select(o => new
+                {
+                    o.TotalAmount,
+                    RetAmt = o.Items.Sum(i => (decimal?)i.ReturnedQuantity * i.UnitPrice) ?? 0m
+                })
+                .ToListAsync();
+
+            foreach (var r in returnAwareRows)
+            {
+                if (r.RetAmt > 0)
+                {
+                    partialReturnsCount++;
+                    partialReturnsAmount += r.RetAmt;
+                }
+
+                if (r.RetAmt <= 0)
+                {
+                    returnFullCount++;
+                    returnFullAmount += r.TotalAmount;
+                }
+                else if (r.RetAmt < r.TotalAmount)
+                {
+                    returnPartialCount++;
+                    returnPartialAmount += r.RetAmt;
+                }
+                else
+                {
+                    returnFullCount++;
+                    returnFullAmount += r.RetAmt;
+                }
+            }
+        }
+
+        // 4. Status Pill Counts (non-status filtered)
+        var statusCountsRaw = await nonStatusQuery
+            .GroupBy(o => o.Status)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync();
+
+        var pickupCount = await nonStatusQuery.CountAsync(o => o.FulfillmentType == FulfillmentType.Pickup);
+        int totalStoreOrdersCount = statusCountsRaw.Sum(s => s.Count);
+
+        var statusCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["all"] = totalStoreOrdersCount,
+            ["StorePickup"] = pickupCount
+        };
+        foreach (var sc in statusCountsRaw)
+        {
+            statusCounts[sc.Status.ToString()] = sc.Count;
+        }
+
+        // 5. Top 3 Governorates (from filteredQuery)
+        var topGovernorates = totalOrdersCount == 0
+            ? new List<OnlineStoreGovernorateStatDto>()
+            : await filteredQuery
+                .Select(o => new
+                {
+                    Gov = (o.DeliveryAddress != null && o.DeliveryAddress.City != null && o.DeliveryAddress.City != "")
+                        ? o.DeliveryAddress.City
+                        : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "غير محدد"),
+                    o.TotalAmount
+                })
+                .GroupBy(x => x.Gov)
+                .Select(g => new OnlineStoreGovernorateStatDto(
+                    g.Key,
+                    g.Count(),
+                    g.Sum(x => x.TotalAmount)
+                ))
+                .OrderByDescending(g => g.Count)
+                .ThenByDescending(g => g.TotalSales)
+                .Take(3)
+                .ToListAsync();
+
+        // 6. Top 3 Payment Methods (from filteredQuery)
+        var topPaymentMethods = totalOrdersCount == 0
+            ? new List<OnlineStorePaymentStatDto>()
+            : await filteredQuery
+                .GroupBy(o => o.PaymentMethod)
+                .Select(g => new OnlineStorePaymentStatDto(
+                    g.Key.ToString(),
+                    g.Count(),
+                    g.Sum(o => o.TotalAmount)
+                ))
+                .OrderByDescending(p => p.Count)
+                .ThenByDescending(p => p.TotalAmount)
+                .Take(3)
+                .ToListAsync();
+
+        // 7. Top Cancellation Reasons (when Cancelled orders are targeted)
+        var topCancelReasons = new List<OnlineStoreCancelReasonStatDto>();
+        bool isCancelledView = string.Equals(request.Status, "Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                               (request.Statuses != null && request.Statuses.Any(s => string.Equals(s, "Cancelled", StringComparison.OrdinalIgnoreCase)));
+        if (isCancelledView && cancelledCount > 0)
+        {
+            var cancelledOrdersLite = await filteredQuery
+                .Where(o => o.Status == OrderStatus.Cancelled)
+                .Select(o => new
+                {
+                    o.Id,
+                    o.Status,
+                    o.TotalAmount,
+                    o.AdminNotes,
+                    History = o.StatusHistory
+                        .OrderByDescending(h => h.CreatedAt)
+                        .Select(h => new { h.Status, h.Note })
+                        .ToList()
+                })
+                .ToListAsync();
+
+            var reasonAgg = new Dictionary<string, (int Count, decimal Amount)>();
+            foreach (var co in cancelledOrdersLite)
+            {
+                var histTuples = co.History.Select(h => (h.Status, h.Note));
+                var reason = ExtractOrderReasonText(co.Status, co.AdminNotes, histTuples, null, null);
+                var key = string.IsNullOrEmpty(reason) || reason == "N/A" ? "__UNSPECIFIED__" : reason;
+
+                if (!reasonAgg.TryGetValue(key, out var cur))
+                    cur = (0, 0m);
+                cur.Count++;
+                cur.Amount += co.TotalAmount;
+                reasonAgg[key] = cur;
+            }
+
+            int totalCancelled = Math.Max(1, cancelledOrdersLite.Count);
+            topCancelReasons = reasonAgg
+                .Select(kvp => new OnlineStoreCancelReasonStatDto(
+                    kvp.Key,
+                    kvp.Value.Count,
+                    kvp.Value.Amount,
+                    Math.Round((double)kvp.Value.Count / totalCancelled * 100, 0).ToString("0") + "%"
+                ))
+                .OrderByDescending(r => r.Count)
+                .ThenByDescending(r => r.Amount)
+                .Take(5)
+                .ToList();
+        }
+
+        return new OnlineStoreDashboardSummaryDto(
+            TotalOrdersCount: totalOrdersCount,
+            TotalStoreOrdersCount: totalStoreOrdersCount,
+            TotalAmountSum: orderAgg?.TotalAmountSum ?? 0m,
+            TotalItemsCount: itemAgg?.TotalItemsCount ?? 0,
+            GrossProductSales: grossProductSales,
+            DeliveryRevenue: deliveryRevenue,
+            GrossSales: grossSales,
+            SalesReturnsAmount: salesReturnsAmount,
+            TotalDiscount: totalDiscount,
+            NetSales: netSales,
+            OrdersWithDiscountCount: orderAgg?.OrdersWithDiscountCount ?? 0,
+            DeliveredCount: deliveredCount,
+            DeliveredAmount: deliveredAmount,
+            CancelledCount: cancelledCount,
+            CancelledAmount: cancelledAmount,
+            ReturnedCount: returnedCount,
+            ReturnedOrdersAmount: returnedOrdersAmount,
+            InTransitCount: inTransitCount,
+            InTransitAmount: inTransitAmount,
+            ActivePipelineCount: activePipelineCount,
+            ActivePipelineAmount: activePipelineAmount,
+            PartialReturnsCount: partialReturnsCount,
+            PartialReturnsAmount: partialReturnsAmount,
+            ReturnFullCount: returnFullCount,
+            ReturnFullAmount: returnFullAmount,
+            ReturnPartialCount: returnPartialCount,
+            ReturnPartialAmount: returnPartialAmount,
+            CodCount: orderAgg?.CodCount ?? 0,
+            CodAmount: orderAgg?.CodAmount ?? 0m,
+            PrepaidCount: orderAgg?.PrepaidCount ?? 0,
+            PrepaidAmount: orderAgg?.PrepaidAmount ?? 0m,
+            SlaDelayedCount: orderAgg?.SlaDelayedCount ?? 0,
+            SlaWarningCount: orderAgg?.SlaWarningCount ?? 0,
+            StatusCounts: statusCounts,
+            TopGovernorates: topGovernorates,
+            TopPaymentMethods: topPaymentMethods,
+            TopCancelReasons: topCancelReasons
+        );
+    }
+
+    public async Task<OnlineOrderFacetResponse> GetOnlineStoreFilterFacetsAsync(OnlineOrderFacetRequest request, int? isolatedBranchId = null)
+    {
+        var column = (request.Column ?? string.Empty).Trim();
+        int limit = Math.Clamp(request.Limit, 20, 1000);
+        string search = request.Search?.Trim() ?? string.Empty;
+
+        // Apply all active filters EXCEPT the column currently being inspected (Excel cascading UX)
+        var query = await BuildOnlineStoreFilteredQueryAsync(request.Filter, isolatedBranchId, applyStatusPill: true, excludeColumnFilter: column);
+
+        var values = new List<string>();
+        bool hasMore = false;
+        int totalDistinct = 0;
+
+        switch (column)
+        {
+            case "status":
+            {
+                var raw = await query.Select(o => o.Status).Distinct().ToListAsync();
+                values = raw.Select(s => s.ToString()).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+                totalDistinct = values.Count;
+                break;
+            }
+            case "paymentMethod":
+            {
+                var raw = await query.Select(o => o.PaymentMethod).Distinct().ToListAsync();
+                values = raw.Select(m => m.ToString()).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+                totalDistinct = values.Count;
+                break;
+            }
+            case "governorate":
+            {
+                var raw = await query
+                    .Select(o => (o.DeliveryAddress != null && o.DeliveryAddress.City != null && o.DeliveryAddress.City != "")
+                        ? o.DeliveryAddress.City
+                        : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "N/A"))
+                    .Distinct()
+                    .ToListAsync();
+                values = raw.OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase).ToList();
+                totalDistinct = values.Count;
+                break;
+            }
+            case "orderNumber":
+            {
+                var q = query.Select(o => o.OrderNumber).Distinct();
+                if (!string.IsNullOrEmpty(search))
+                    q = q.Where(x => x.Contains(search));
+                totalDistinct = await q.CountAsync();
+                values = await q.OrderByDescending(x => x).Take(limit).ToListAsync();
+                hasMore = totalDistinct > limit;
+                break;
+            }
+            case "customerName":
+            {
+                var q = query
+                    .Select(o => (o.Customer != null && o.Customer.FullName != null && o.Customer.FullName != "")
+                        ? o.Customer.FullName
+                        : "__BLANK__")
+                    .Distinct();
+                if (!string.IsNullOrEmpty(search))
+                    q = q.Where(x => x.Contains(search));
+                totalDistinct = await q.CountAsync();
+                values = await q.OrderBy(x => x).Take(limit).ToListAsync();
+                hasMore = totalDistinct > limit;
+                break;
+            }
+            case "subTotal":
+            {
+                var q = query
+                    .Select(o => o.SubTotal > 0
+                        ? o.SubTotal
+                        : ((o.TotalAmount + o.DiscountAmount + o.TemporalDiscount - o.DeliveryFee) > 0
+                            ? (o.TotalAmount + o.DiscountAmount + o.TemporalDiscount - o.DeliveryFee)
+                            : 0m))
+                    .Distinct();
+                (values, hasMore, totalDistinct) = await ResolveNumericFacetAsync(q, search, limit);
+                break;
+            }
+            case "deliveryFee":
+            {
+                var q = query.Select(o => o.DeliveryFee).Distinct();
+                (values, hasMore, totalDistinct) = await ResolveNumericFacetAsync(q, search, limit);
+                break;
+            }
+            case "discountAmount":
+            {
+                var q = query.Select(o => o.DiscountAmount + o.TemporalDiscount).Distinct();
+                (values, hasMore, totalDistinct) = await ResolveNumericFacetAsync(q, search, limit);
+                break;
+            }
+            case "totalAmount":
+            {
+                var q = query.Select(o => o.TotalAmount).Distinct();
+                (values, hasMore, totalDistinct) = await ResolveNumericFacetAsync(q, search, limit);
+                break;
+            }
+            case "cancelReason":
+            {
+                var orderIdsQ = query.Select(o => o.Id);
+                var reqLookup = await LoadReturnRequestLookupAsync(orderIdsQ);
+                var reqOrderIds = reqLookup.ByOrderId.Keys.ToList();
+
+                bool hasNonReasonOrders = await query.AnyAsync(o =>
+                    o.Status != OrderStatus.Cancelled &&
+                    o.Status != OrderStatus.Returned &&
+                    o.Status != OrderStatus.PartiallyReturned &&
+                    o.Status != OrderStatus.ReturnInShipping &&
+                    !reqOrderIds.Contains(o.Id));
+
+                var reasonEligible = await query
+                    .Where(o => o.Status == OrderStatus.Cancelled ||
+                                o.Status == OrderStatus.Returned ||
+                                o.Status == OrderStatus.PartiallyReturned ||
+                                o.Status == OrderStatus.ReturnInShipping ||
+                                reqOrderIds.Contains(o.Id))
+                    .Select(o => new
+                    {
+                        o.Id,
+                        o.Status,
+                        o.AdminNotes,
+                        History = o.StatusHistory.OrderByDescending(h => h.CreatedAt).Select(h => new { h.Status, h.Note }).ToList()
+                    })
+                    .ToListAsync();
+
+                var distinctReasons = new HashSet<string>(StringComparer.Ordinal);
+                if (hasNonReasonOrders) distinctReasons.Add("N/A");
+
+                foreach (var o in reasonEligible)
+                {
+                    reqLookup.ByOrderId.TryGetValue(o.Id, out var reqInfo);
+                    var reason = ExtractOrderReasonText(o.Status, o.AdminNotes, o.History.Select(h => (h.Status, h.Note)), reqInfo, reqLookup.ByReqId);
+                    distinctReasons.Add(reason);
+                }
+
+                values = distinctReasons.OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase).ToList();
+                totalDistinct = values.Count;
+                break;
+            }
+        }
+
+        return new OnlineOrderFacetResponse(column, values, hasMore, totalDistinct);
+    }
+
+    private static string FormatFacetDecimal(decimal val)
+    {
+        return val.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<(List<string> Values, bool HasMore, int TotalDistinct)> ResolveNumericFacetAsync(
+        IQueryable<decimal> distinctQuery,
+        string search,
+        int limit)
+    {
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var clean = search.Replace(",", "").Trim();
+            int distinctCount = await distinctQuery.CountAsync();
+            if (distinctCount <= 5000)
+            {
+                var allVals = await distinctQuery.OrderBy(x => x).ToListAsync();
+                var matched = allVals
+                    .Select(FormatFacetDecimal)
+                    .Where(s => s.Contains(clean, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                return (matched.Take(limit).ToList(), matched.Count > limit, matched.Count);
+            }
+
+            if (decimal.TryParse(clean, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            {
+                var exactQ = distinctQuery.Where(x => x == parsed || (x >= parsed && x < parsed + 1m));
+                var matched = await exactQ.OrderBy(x => x).Take(limit + 1).ToListAsync();
+                bool more = matched.Count > limit;
+                int total = more ? await exactQ.CountAsync() : matched.Count;
+                return (matched.Take(limit).Select(FormatFacetDecimal).ToList(), more, total);
+            }
+        }
+
+        var rawAll = await distinctQuery.OrderBy(x => x).Take(limit + 1).ToListAsync();
+        bool hasMore = rawAll.Count > limit;
+        int totalDistinct = hasMore ? await distinctQuery.CountAsync() : rawAll.Count;
+        return (rawAll.Take(limit).Select(FormatFacetDecimal).ToList(), hasMore, totalDistinct);
+    }
+
+    private async Task<IQueryable<Order>> BuildOnlineStoreFilteredQueryAsync(
+        OnlineOrderQueryRequest request,
+        int? isolatedBranchId,
+        bool applyStatusPill = true,
+        string? excludeColumnFilter = null)
+    {
+        var query = _db.Orders.AsNoTracking();
+
+        var source = request.Source ?? OrderSource.Website;
+        query = query.Where(o => o.Source == source);
+
+        if (isolatedBranchId.HasValue)
+            query = query.Where(o => o.BranchId == isolatedBranchId.Value);
+        if (request.WarehouseId.HasValue)
+            query = query.Where(o => o.WarehouseId == request.WarehouseId.Value);
+
+        // Hide courier settlement dummy return orders (-RTN) unless explicitly searched
+        if (string.IsNullOrWhiteSpace(request.Search) || !request.Search.Trim().EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
+        {
+            query = query.Where(o => !o.OrderNumber.EndsWith("-RTN"));
+        }
+
+        // Top status pill filter
+        bool isReturnStatusFilter = false;
+        if (applyStatusPill && !string.IsNullOrWhiteSpace(request.Status) && !request.Status.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            if (request.Status.Equals("StorePickup", StringComparison.OrdinalIgnoreCase))
+            {
+                query = query.Where(o => o.FulfillmentType == FulfillmentType.Pickup);
+            }
+            else if (request.Status.Equals("Returned", StringComparison.OrdinalIgnoreCase))
+            {
+                isReturnStatusFilter = true;
+                query = query.Where(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned);
+            }
+            else if (request.Status.Equals("ReturnInShipping", StringComparison.OrdinalIgnoreCase))
+            {
+                isReturnStatusFilter = true;
+                query = query.Where(o => o.Status == OrderStatus.ReturnInShipping);
+            }
+            else if (Enum.TryParse<OrderStatus>(request.Status, true, out var parsedPillStatus))
+            {
+                isReturnStatusFilter = parsedPillStatus == OrderStatus.Returned || parsedPillStatus == OrderStatus.PartiallyReturned || parsedPillStatus == OrderStatus.ReturnInShipping;
+                query = query.Where(o => o.Status == parsedPillStatus);
+            }
+        }
+
+        if (applyStatusPill && request.FulfillmentType.HasValue)
+        {
+            query = query.Where(o => o.FulfillmentType == request.FulfillmentType.Value);
+        }
+
+        // Top global date filter (2 AM business day cutoff)
+        if (request.FromDate.HasValue)
+        {
+            var startDate = request.FromDate.Value.Date.AddHours(TimeHelper.GetBusinessDayEndHour());
+            if (isReturnStatusFilter)
+            {
+                query = query.Where(o => (o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt) >= startDate);
+            }
+            else
+            {
+                query = query.Where(o => o.CreatedAt >= startDate);
+            }
+        }
+        if (request.ToDate.HasValue)
+        {
+            var endOfBusinessDay = request.ToDate.Value.Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+            if (isReturnStatusFilter)
+            {
+                query = query.Where(o => (o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt) <= endOfBusinessDay);
+            }
+            else
+            {
+                query = query.Where(o => o.CreatedAt <= endOfBusinessDay);
+            }
+        }
+
+        // Column CreatedAt date range filter
+        if (request.CreatedFrom.HasValue)
+        {
+            var cStart = request.CreatedFrom.Value.Date;
+            query = query.Where(o => o.CreatedAt >= cStart);
+        }
+        if (request.CreatedTo.HasValue)
+        {
+            var cEnd = request.CreatedTo.Value.Date.AddDays(1);
+            query = query.Where(o => o.CreatedAt < cEnd);
+        }
+
+        // Column StatusChangedAt date range filter
+        if (request.StatusFrom.HasValue)
+        {
+            var sStart = request.StatusFrom.Value.Date;
+            query = query.Where(o => (o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt) >= sStart);
+        }
+        if (request.StatusTo.HasValue)
+        {
+            var sEnd = request.StatusTo.Value.Date.AddDays(1);
+            query = query.Where(o => (o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt) < sEnd);
+        }
+
+        // Search filter
+        if (!string.IsNullOrWhiteSpace(request.Search))
+        {
+            var s = request.Search.Trim().TrimStart('#').Trim();
+            var isNumeric = int.TryParse(s, out var numericId);
+            var phoneHash = _encryptionHelper.ComputeSearchHash(s);
+            var matchingCustomerIds = await _customerService.SearchCustomerIdsAsync(s);
+
+            if (matchingCustomerIds.Count > 0)
+            {
+                query = query.Where(o =>
+                    o.OrderNumber.Contains(s) ||
+                    (isNumeric && o.Id == numericId) ||
+                    (o.Customer != null && o.Customer.FullName.Contains(s)) ||
+                    (o.Customer != null && o.Customer.PhoneHash != null && o.Customer.PhoneHash == phoneHash) ||
+                    matchingCustomerIds.Contains(o.CustomerId));
+            }
+            else
+            {
+                query = query.Where(o =>
+                    o.OrderNumber.Contains(s) ||
+                    (isNumeric && o.Id == numericId) ||
+                    (o.Customer != null && o.Customer.FullName.Contains(s)) ||
+                    (o.Customer != null && o.Customer.PhoneHash != null && o.Customer.PhoneHash == phoneHash));
+            }
+        }
+
+        // Excel Column Filters
+        if (excludeColumnFilter != "orderNumber" && request.OrderNumbers is { Count: > 0 })
+        {
+            var nums = request.OrderNumbers.Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct().ToList();
+            if (nums.Count > 0)
+                query = query.Where(o => nums.Contains(o.OrderNumber));
+        }
+
+        if (excludeColumnFilter != "status" && request.Statuses is { Count: > 0 })
+        {
+            var stEnums = request.Statuses
+                .Select(s => Enum.TryParse<OrderStatus>(s, true, out var parsed) ? (OrderStatus?)parsed : null)
+                .Where(s => s.HasValue)
+                .Select(s => s!.Value)
+                .Distinct()
+                .ToList();
+            if (stEnums.Count > 0)
+                query = query.Where(o => stEnums.Contains(o.Status));
+        }
+
+        if (excludeColumnFilter != "customerName" && request.CustomerNames is { Count: > 0 })
+        {
+            bool includeBlank = request.CustomerNames.Any(c => string.IsNullOrWhiteSpace(c) || c == "__BLANK__");
+            var names = request.CustomerNames
+                .Where(c => !string.IsNullOrWhiteSpace(c) && c != "__BLANK__")
+                .Select(c => c.Trim())
+                .Distinct()
+                .ToList();
+
+            query = query.Where(o =>
+                (includeBlank && (o.Customer == null || o.Customer.FullName == null || o.Customer.FullName == "")) ||
+                (names.Count > 0 && o.Customer != null && names.Contains(o.Customer.FullName)));
+        }
+
+        if (excludeColumnFilter != "governorate" && request.Governorates is { Count: > 0 })
+        {
+            bool includeNA = request.Governorates.Any(g => g == "N/A" || string.IsNullOrWhiteSpace(g));
+            bool includePickup = request.Governorates.Any(g => g == "استلام من الفرع");
+            var cities = request.Governorates
+                .Where(g => !string.IsNullOrWhiteSpace(g) && g != "N/A" && g != "استلام من الفرع")
+                .Distinct()
+                .ToList();
+
+            query = query.Where(o =>
+                (includeNA && (o.DeliveryAddress == null || o.DeliveryAddress.City == null || o.DeliveryAddress.City == "") && o.FulfillmentType != FulfillmentType.Pickup) ||
+                (includePickup && (((o.DeliveryAddress == null || o.DeliveryAddress.City == null || o.DeliveryAddress.City == "") && o.FulfillmentType == FulfillmentType.Pickup) || (o.DeliveryAddress != null && o.DeliveryAddress.City == "استلام من الفرع"))) ||
+                (cities.Count > 0 && o.DeliveryAddress != null && o.DeliveryAddress.City != null && cities.Contains(o.DeliveryAddress.City)));
+        }
+
+        if (excludeColumnFilter != "paymentMethod" && request.PaymentMethods is { Count: > 0 })
+        {
+            var pmEnums = request.PaymentMethods
+                .Select(m => Enum.TryParse<PaymentMethod>(m, true, out var parsed) ? (PaymentMethod?)parsed : null)
+                .Where(m => m.HasValue)
+                .Select(m => m!.Value)
+                .Distinct()
+                .ToList();
+            if (pmEnums.Count > 0)
+                query = query.Where(o => pmEnums.Contains(o.PaymentMethod));
+        }
+
+        if (excludeColumnFilter != "subTotal" && request.SubTotals is { Count: > 0 })
+        {
+            var targets = request.SubTotals.Distinct().ToList();
+            query = query.Where(o => targets.Contains(
+                o.SubTotal > 0
+                    ? o.SubTotal
+                    : ((o.TotalAmount + o.DiscountAmount + o.TemporalDiscount - o.DeliveryFee) > 0
+                        ? (o.TotalAmount + o.DiscountAmount + o.TemporalDiscount - o.DeliveryFee)
+                        : 0m)));
+        }
+
+        if (excludeColumnFilter != "deliveryFee" && request.DeliveryFees is { Count: > 0 })
+        {
+            var targets = request.DeliveryFees.Distinct().ToList();
+            query = query.Where(o => targets.Contains(o.DeliveryFee));
+        }
+
+        if (excludeColumnFilter != "discountAmount" && request.DiscountAmounts is { Count: > 0 })
+        {
+            var targets = request.DiscountAmounts.Distinct().ToList();
+            query = query.Where(o => targets.Contains(o.DiscountAmount + o.TemporalDiscount));
+        }
+
+        if (excludeColumnFilter != "totalAmount" && request.TotalAmounts is { Count: > 0 })
+        {
+            var targets = request.TotalAmounts.Distinct().ToList();
+            query = query.Where(o => targets.Contains(o.TotalAmount));
+        }
+
+        if (excludeColumnFilter != "cancelReason" && request.CancelReasons is { Count: > 0 })
+        {
+            query = await ApplyCancelReasonFilterAsync(query, request.CancelReasons);
+        }
+
+        return query;
+    }
+
+    private async Task<(Dictionary<int, ReturnReqLite> ByOrderId, Dictionary<int, ReturnReqLite> ByReqId)> LoadReturnRequestLookupAsync(IQueryable<int> orderIdsQuery)
+    {
+        var reqs = await _db.ReturnExchangeRequests
+            .AsNoTracking()
+            .Where(r => orderIdsQuery.Contains(r.OrderId))
+            .OrderByDescending(r => r.CreatedAt)
+            .Select(r => new ReturnReqLite(r.Id, r.OrderId, r.Reason, r.CustomerNotes))
+            .ToListAsync();
+
+        var byOrder = new Dictionary<int, ReturnReqLite>();
+        var byReq = new Dictionary<int, ReturnReqLite>();
+        foreach (var r in reqs)
+        {
+            byOrder.TryAdd(r.OrderId, r);
+            byReq.TryAdd(r.Id, r);
+        }
+        return (byOrder, byReq);
+    }
+
+    private async Task<IQueryable<Order>> ApplyCancelReasonFilterAsync(IQueryable<Order> query, List<string> selectedReasons)
+    {
+        var targetSet = selectedReasons.Select(r => r.Trim()).ToHashSet(StringComparer.Ordinal);
+        bool includeNA = targetSet.Contains("N/A");
+
+        var orderIdsQ = query.Select(o => o.Id);
+        var reqLookup = await LoadReturnRequestLookupAsync(orderIdsQ);
+        var reqOrderIds = reqLookup.ByOrderId.Keys.ToList();
+
+        var reasonEligible = await query
+            .Where(o => o.Status == OrderStatus.Cancelled ||
+                        o.Status == OrderStatus.Returned ||
+                        o.Status == OrderStatus.PartiallyReturned ||
+                        o.Status == OrderStatus.ReturnInShipping ||
+                        reqOrderIds.Contains(o.Id))
+            .Select(o => new
+            {
+                o.Id,
+                o.Status,
+                o.AdminNotes,
+                History = o.StatusHistory.OrderByDescending(h => h.CreatedAt).Select(h => new { h.Status, h.Note }).ToList()
+            })
+            .ToListAsync();
+
+        var matchedEligibleIds = new List<int>();
+        foreach (var o in reasonEligible)
+        {
+            reqLookup.ByOrderId.TryGetValue(o.Id, out var reqInfo);
+            var reason = ExtractOrderReasonText(o.Status, o.AdminNotes, o.History.Select(h => (h.Status, h.Note)), reqInfo, reqLookup.ByReqId);
+            if (targetSet.Contains(reason))
+            {
+                matchedEligibleIds.Add(o.Id);
+            }
+        }
+
+        if (includeNA)
+        {
+            return query.Where(o =>
+                matchedEligibleIds.Contains(o.Id) ||
+                (o.Status != OrderStatus.Cancelled &&
+                 o.Status != OrderStatus.Returned &&
+                 o.Status != OrderStatus.PartiallyReturned &&
+                 o.Status != OrderStatus.ReturnInShipping &&
+                 !reqOrderIds.Contains(o.Id)));
+        }
+
+        return query.Where(o => matchedEligibleIds.Contains(o.Id));
+    }
+
+    private static string ExtractOrderReasonText(
+        OrderStatus status,
+        string? adminNotes,
+        IEnumerable<(OrderStatus Status, string? Note)> statusHistory,
+        ReturnReqLite? returnReq,
+        Dictionary<int, ReturnReqLite>? reqById)
+    {
+        string? ExtractReturnReason()
+        {
+            if (returnReq != null)
+            {
+                var r = (returnReq.Reason ?? string.Empty).Trim();
+                var cn = (returnReq.CustomerNotes ?? string.Empty).Trim();
+                if (cn.StartsWith("[طلب إداري]:")) cn = cn["[طلب إداري]:".Length..].Trim();
+                else if (cn.StartsWith("[طلب إداري يدوي]:")) cn = cn["[طلب إداري يدوي]:".Length..].Trim();
+
+                if (!string.IsNullOrEmpty(r) && r != "سبب آخر") return r;
+                if (!string.IsNullOrEmpty(cn)) return cn;
+                if (!string.IsNullOrEmpty(r)) return r;
+            }
+
+            foreach (var h in statusHistory)
+            {
+                if (h.Status != OrderStatus.Returned && h.Status != OrderStatus.ReturnInShipping && h.Status != OrderStatus.PartiallyReturned)
+                    continue;
+                if (string.IsNullOrWhiteSpace(h.Note)) continue;
+                var note = h.Note.Trim();
+
+                if (note.Contains("[Website Action]:"))
+                {
+                    var idx = note.LastIndexOf("[Website Action]:", StringComparison.Ordinal);
+                    var extracted = note[(idx + "[Website Action]:".Length)..].Trim();
+                    if (!string.IsNullOrEmpty(extracted)) return extracted;
+                }
+
+                var m = ReturnReasonExplicitRegex.Match(note);
+                if (m.Success && !string.IsNullOrWhiteSpace(m.Groups[1].Value))
+                    return m.Groups[1].Value.Trim();
+
+                if (reqById != null)
+                {
+                    var reqMatch = ReturnReqRefRegex.Match(note);
+                    if (reqMatch.Success && int.TryParse(reqMatch.Groups[1].Value, out int reqId) && reqById.TryGetValue(reqId, out var linkedReq))
+                    {
+                        var r = (linkedReq.Reason ?? string.Empty).Trim();
+                        var cn = (linkedReq.CustomerNotes ?? string.Empty).Trim();
+                        if (cn.StartsWith("[طلب إداري]:")) cn = cn["[طلب إداري]:".Length..].Trim();
+                        else if (cn.StartsWith("[طلب إداري يدوي]:")) cn = cn["[طلب إداري يدوي]:".Length..].Trim();
+
+                        if (!string.IsNullOrEmpty(r) && r != "سبب آخر") return r;
+                        if (!string.IsNullOrEmpty(cn)) return cn;
+                        if (!string.IsNullOrEmpty(r)) return r;
+                    }
+                }
+
+                if (!note.StartsWith("[مرتجع كامل]:") &&
+                    !note.StartsWith("[مرتجع جزئي]:") &&
+                    !note.StartsWith("تم الموافقة المبدئية") &&
+                    !note.StartsWith("تم إنشاء الطلب"))
+                {
+                    var clean = note;
+                    if (clean.StartsWith("سبب المرتجع:")) clean = clean["سبب المرتجع:".Length..].Trim();
+                    else if (clean.StartsWith("سبب الإرجاع:")) clean = clean["سبب الإرجاع:".Length..].Trim();
+
+                    if (!string.IsNullOrEmpty(clean) && !clean.StartsWith("[اشتري الان") && !clean.StartsWith("[Quick Order"))
+                        return clean;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(adminNotes))
+            {
+                var m = ReturnReasonExplicitRegex.Match(adminNotes);
+                if (m.Success && !string.IsNullOrWhiteSpace(m.Groups[1].Value))
+                    return m.Groups[1].Value.Trim();
+            }
+
+            return null;
+        }
+
+        string? ExtractCancelReason()
+        {
+            foreach (var h in statusHistory)
+            {
+                if (h.Status != OrderStatus.Cancelled || string.IsNullOrWhiteSpace(h.Note))
+                    continue;
+                if (h.Note.Trim() == "تم إنشاء الطلب") continue;
+                var clean = CancelReasonPrefixRegex.Replace(h.Note.Trim(), "").Trim();
+                if (!string.IsNullOrEmpty(clean) && !clean.StartsWith("[اشتري الان") && !clean.StartsWith("[Quick Order"))
+                    return clean;
+            }
+
+            if (!string.IsNullOrWhiteSpace(adminNotes))
+            {
+                var parts = adminNotes.Split('|', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(p => p.Trim())
+                    .Where(p => !string.IsNullOrEmpty(p) &&
+                                !p.StartsWith("[اشتري الان") &&
+                                !p.StartsWith("[Quick Order") &&
+                                !p.StartsWith("[طلب إداري") &&
+                                !p.StartsWith("[CostSale]"))
+                    .ToList();
+                if (parts.Count > 0)
+                    return CancelReasonPrefixRegex.Replace(parts[^1], "").Trim();
+            }
+
+            return null;
+        }
+
+        if (status == OrderStatus.Returned || status == OrderStatus.ReturnInShipping || status == OrderStatus.PartiallyReturned)
+        {
+            return ExtractReturnReason() ?? "__UNSPECIFIED__";
+        }
+
+        if (status == OrderStatus.Cancelled)
+        {
+            return ExtractCancelReason() ?? "__UNSPECIFIED__";
+        }
+
+        var retR = ExtractReturnReason();
+        if (!string.IsNullOrEmpty(retR)) return retR;
+
+        var canR = ExtractCancelReason();
+        if (!string.IsNullOrEmpty(canR)) return canR;
+
+        return "N/A";
     }
 }
 

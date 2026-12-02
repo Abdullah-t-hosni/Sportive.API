@@ -97,6 +97,46 @@ public class OrdersController : ControllerBase
         return Ok(result);
     }
 
+    [HttpPost("online-query")]
+    [RequirePermission(ModuleKeys.Orders + "," + ModuleKeys.OrdersMain + "," + ModuleKeys.OnlineStore + "," + ModuleKeys.OnlineOrders)]
+    [AllowPosAccess]
+    public async Task<ActionResult<PaginatedResult<OrderSummaryDto>>> QueryOnlineStoreOrders([FromBody] OnlineOrderQueryRequest request)
+    {
+        request ??= new OnlineOrderQueryRequest();
+        bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = canViewAll ? request.BranchId : User.GetBranchId();
+
+        var result = await _orderService.QueryOnlineStoreOrdersAsync(request, isolatedBranchId);
+        return Ok(result);
+    }
+
+    [HttpPost("online-dashboard-summary")]
+    [RequirePermission(ModuleKeys.Orders + "," + ModuleKeys.OrdersMain + "," + ModuleKeys.OnlineStore + "," + ModuleKeys.OnlineOrders)]
+    [AllowPosAccess]
+    public async Task<ActionResult<OnlineStoreDashboardSummaryDto>> GetOnlineStoreDashboardSummary([FromBody] OnlineOrderQueryRequest request)
+    {
+        request ??= new OnlineOrderQueryRequest();
+        bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = canViewAll ? request.BranchId : User.GetBranchId();
+
+        var result = await _orderService.GetOnlineStoreDashboardSummaryAsync(request, isolatedBranchId);
+        return Ok(result);
+    }
+
+    [HttpPost("online-filter-facets")]
+    [RequirePermission(ModuleKeys.Orders + "," + ModuleKeys.OrdersMain + "," + ModuleKeys.OnlineStore + "," + ModuleKeys.OnlineOrders)]
+    [AllowPosAccess]
+    public async Task<ActionResult<OnlineOrderFacetResponse>> GetOnlineStoreFilterFacets([FromBody] OnlineOrderFacetRequest request)
+    {
+        request ??= new OnlineOrderFacetRequest();
+        request.Filter ??= new OnlineOrderQueryRequest();
+        bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = canViewAll ? request.Filter.BranchId : User.GetBranchId();
+
+        var result = await _orderService.GetOnlineStoreFilterFacetsAsync(request, isolatedBranchId);
+        return Ok(result);
+    }
+
     [HttpGet("store-pickups")]
     [AllowPosAccess]
     public async Task<ActionResult<List<StorePickupOrderDto>>> GetStorePickupOrders(
