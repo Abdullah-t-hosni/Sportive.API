@@ -4492,24 +4492,24 @@ public class OrderService : IOrderService
                 TotalDiscount = g.Sum(o => (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.OutForDelivery || o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Pending)
                     ? (o.DiscountAmount + o.TemporalDiscount)
                     : 0m),
-                OrdersWithDiscountCount = g.Count(o => o.DiscountAmount > 0 || o.TemporalDiscount > 0 || o.LoyaltyDiscountAmount > 0),
+                OrdersWithDiscountCount = g.Sum(o => (o.DiscountAmount > 0 || o.TemporalDiscount > 0 || o.LoyaltyDiscountAmount > 0) ? 1 : 0),
 
-                DeliveredCount = g.Count(o => o.Status == OrderStatus.Delivered),
+                DeliveredCount = g.Sum(o => o.Status == OrderStatus.Delivered ? 1 : 0),
                 DeliveredAmount = g.Sum(o => o.Status == OrderStatus.Delivered ? o.TotalAmount : 0m),
-                CancelledCount = g.Count(o => o.Status == OrderStatus.Cancelled),
+                CancelledCount = g.Sum(o => o.Status == OrderStatus.Cancelled ? 1 : 0),
                 CancelledAmount = g.Sum(o => o.Status == OrderStatus.Cancelled ? o.TotalAmount : 0m),
-                ReturnedCount = g.Count(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping),
+                ReturnedCount = g.Sum(o => (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping) ? 1 : 0),
                 ReturnedOrdersAmount = g.Sum(o => (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping) ? o.TotalAmount : 0m),
-                InTransitCount = g.Count(o => o.Status == OrderStatus.OutForDelivery),
+                InTransitCount = g.Sum(o => o.Status == OrderStatus.OutForDelivery ? 1 : 0),
                 InTransitAmount = g.Sum(o => o.Status == OrderStatus.OutForDelivery ? o.TotalAmount : 0m),
 
-                CodCount = g.Count(o => o.PaymentMethod == PaymentMethod.Cash),
+                CodCount = g.Sum(o => o.PaymentMethod == PaymentMethod.Cash ? 1 : 0),
                 CodAmount = g.Sum(o => o.PaymentMethod == PaymentMethod.Cash ? o.TotalAmount : 0m),
-                PrepaidCount = g.Count(o => o.PaymentMethod != PaymentMethod.Cash),
+                PrepaidCount = g.Sum(o => o.PaymentMethod != PaymentMethod.Cash ? 1 : 0),
                 PrepaidAmount = g.Sum(o => o.PaymentMethod != PaymentMethod.Cash ? o.TotalAmount : 0m),
 
-                SlaDelayedCount = g.Count(o => o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt <= slaDelayedCutoff),
-                SlaWarningCount = g.Count(o => o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt > slaDelayedCutoff && o.CreatedAt <= slaWarningCutoff)
+                SlaDelayedCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt <= slaDelayedCutoff) ? 1 : 0),
+                SlaWarningCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt > slaDelayedCutoff && o.CreatedAt <= slaWarningCutoff) ? 1 : 0)
             })
             .FirstOrDefaultAsync();
 
@@ -4522,12 +4522,18 @@ public class OrderService : IOrderService
             : await _db.OrderItems
                 .AsNoTracking()
                 .Where(i => filteredOrderIds.Contains(i.OrderId))
+                .Select(i => new
+                {
+                    i.TotalPrice,
+                    OrderSubTotal = i.Order.SubTotal,
+                    OrderStatus = i.Order.Status
+                })
                 .GroupBy(_ => 1)
                 .Select(g => new
                 {
                     TotalItemsCount = g.Count(),
-                    MissingSubTotalNonCancelled = g.Sum(i => (i.Order.SubTotal <= 0 && i.Order.Status != OrderStatus.Cancelled) ? i.TotalPrice : 0m),
-                    MissingSubTotalReturns = g.Sum(i => (i.Order.SubTotal <= 0 && (i.Order.Status == OrderStatus.Returned || i.Order.Status == OrderStatus.ReturnInShipping)) ? i.TotalPrice : 0m)
+                    MissingSubTotalNonCancelled = g.Sum(x => (x.OrderSubTotal <= 0 && x.OrderStatus != OrderStatus.Cancelled) ? x.TotalPrice : 0m),
+                    MissingSubTotalReturns = g.Sum(x => (x.OrderSubTotal <= 0 && (x.OrderStatus == OrderStatus.Returned || x.OrderStatus == OrderStatus.ReturnInShipping)) ? x.TotalPrice : 0m)
                 })
                 .FirstOrDefaultAsync();
 
@@ -4618,41 +4624,62 @@ public class OrderService : IOrderService
         }
 
         // 5. Top 3 Governorates (from filteredQuery)
-        var topGovernorates = totalOrdersCount == 0
-            ? new List<OnlineStoreGovernorateStatDto>()
-            : await filteredQuery
+        var topGovernorates = new List<OnlineStoreGovernorateStatDto>();
+        if (totalOrdersCount > 0)
+        {
+            var govRaw = await filteredQuery
                 .Select(o => new
                 {
-                    Gov = (o.DeliveryAddress != null && o.DeliveryAddress.City != null && o.DeliveryAddress.City != "")
-                        ? o.DeliveryAddress.City
-                        : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "غير محدد"),
+                    City = o.DeliveryAddress != null ? o.DeliveryAddress.City : null,
+                    o.FulfillmentType,
                     o.TotalAmount
                 })
-                .GroupBy(x => x.Gov)
+                .GroupBy(x => new { x.City, x.FulfillmentType })
+                .Select(g => new
+                {
+                    g.Key.City,
+                    g.Key.FulfillmentType,
+                    Count = g.Count(),
+                    TotalSales = g.Sum(x => (decimal?)x.TotalAmount) ?? 0m
+                })
+                .ToListAsync();
+
+            topGovernorates = govRaw
+                .GroupBy(x => !string.IsNullOrWhiteSpace(x.City)
+                    ? x.City.Trim()
+                    : (x.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "غير محدد"))
                 .Select(g => new OnlineStoreGovernorateStatDto(
                     g.Key,
-                    g.Count(),
-                    g.Sum(x => x.TotalAmount)
+                    g.Sum(x => x.Count),
+                    g.Sum(x => x.TotalSales)
                 ))
                 .OrderByDescending(g => g.Count)
                 .ThenByDescending(g => g.TotalSales)
                 .Take(3)
-                .ToListAsync();
+                .ToList();
+        }
 
         // 6. Top 3 Payment Methods (from filteredQuery)
-        var topPaymentMethods = totalOrdersCount == 0
-            ? new List<OnlineStorePaymentStatDto>()
-            : await filteredQuery
+        var topPaymentMethods = new List<OnlineStorePaymentStatDto>();
+        if (totalOrdersCount > 0)
+        {
+            var pmRaw = await filteredQuery
                 .GroupBy(o => o.PaymentMethod)
-                .Select(g => new OnlineStorePaymentStatDto(
-                    g.Key.ToString(),
-                    g.Count(),
-                    g.Sum(o => o.TotalAmount)
-                ))
+                .Select(g => new
+                {
+                    Method = g.Key,
+                    Count = g.Count(),
+                    TotalAmount = g.Sum(o => (decimal?)o.TotalAmount) ?? 0m
+                })
                 .OrderByDescending(p => p.Count)
                 .ThenByDescending(p => p.TotalAmount)
                 .Take(3)
                 .ToListAsync();
+
+            topPaymentMethods = pmRaw
+                .Select(p => new OnlineStorePaymentStatDto(p.Method.ToString(), p.Count, p.TotalAmount))
+                .ToList();
+        }
 
         // 7. Top Cancellation Reasons (when Cancelled orders are targeted)
         var topCancelReasons = new List<OnlineStoreCancelReasonStatDto>();
@@ -4776,12 +4803,20 @@ public class OrderService : IOrderService
             case "governorate":
             {
                 var raw = await query
-                    .Select(o => (o.DeliveryAddress != null && o.DeliveryAddress.City != null && o.DeliveryAddress.City != "")
-                        ? o.DeliveryAddress.City
-                        : (o.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "N/A"))
+                    .Select(o => new
+                    {
+                        City = o.DeliveryAddress != null ? o.DeliveryAddress.City : null,
+                        o.FulfillmentType
+                    })
                     .Distinct()
                     .ToListAsync();
-                values = raw.OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase).ToList();
+                values = raw
+                    .Select(x => !string.IsNullOrWhiteSpace(x.City)
+                        ? x.City.Trim()
+                        : (x.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "N/A"))
+                    .Distinct(StringComparer.CurrentCultureIgnoreCase)
+                    .OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
                 totalDistinct = values.Count;
                 break;
             }
@@ -4797,15 +4832,19 @@ public class OrderService : IOrderService
             }
             case "customerName":
             {
-                var q = query
-                    .Select(o => (o.Customer != null && o.Customer.FullName != null && o.Customer.FullName != "")
-                        ? o.Customer.FullName
-                        : "__BLANK__")
+                var baseNamesQ = query
+                    .Select(o => o.Customer != null ? o.Customer.FullName : null)
+                    .Where(n => n != null && n != "")
+                    .Select(n => n!)
                     .Distinct();
+                bool includeBlank = string.IsNullOrEmpty(search) &&
+                    await query.AnyAsync(o => o.Customer == null || o.Customer.FullName == null || o.Customer.FullName == "");
                 if (!string.IsNullOrEmpty(search))
-                    q = q.Where(x => x.Contains(search));
-                totalDistinct = await q.CountAsync();
-                values = await q.OrderBy(x => x).Take(limit).ToListAsync();
+                    baseNamesQ = baseNamesQ.Where(x => x.Contains(search));
+                totalDistinct = await baseNamesQ.CountAsync() + (includeBlank ? 1 : 0);
+                values = await baseNamesQ.OrderBy(x => x).Take(limit).ToListAsync();
+                if (includeBlank && values.Count < limit)
+                    values.Insert(0, "__BLANK__");
                 hasMore = totalDistinct > limit;
                 break;
             }
