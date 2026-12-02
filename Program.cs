@@ -13,6 +13,7 @@ using Hangfire;
 using Sportive.API.Extensions;
 using Sportive.API.Interfaces;
 using Sportive.API.Services;
+using Sportive.API.Services.Shipping;
 using Sportive.API.Filters;
 using Sportive.API.Models;
 using OpenTelemetry.Resources;
@@ -559,6 +560,14 @@ try
         foreach (var cmd in feeAlterCmds)
         {
             try { await db.Database.ExecuteSqlRawAsync(cmd); } catch { }
+        }
+        try
+        {
+            await CourierSettlementRepairHelper.RepairCorruptedFlagsOncePerTenantAsync(db);
+        }
+        catch (Exception repEx)
+        {
+            Log.Warning(repEx, "Could not run courier settlement flag self-healing at startup.");
         }
     }
     finally

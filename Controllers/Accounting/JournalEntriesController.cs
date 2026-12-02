@@ -663,16 +663,33 @@ public class JournalEntriesController : ControllerBase
             var timestampPart = parts.Length >= 4 ? parts[3] : "";
 
             var settledOrders = await _db.Orders
-                .Where(o => o.IsSettledWithCourier && 
-                       (o.CourierSettlementReference == matchRef || 
-                        (!string.IsNullOrEmpty(timestampPart) && o.CourierSettlementReference != null && o.CourierSettlementReference.Contains(timestampPart))))
+                .Where(o => (o.IsSettledWithCourier && 
+                             (o.CourierSettlementReference == matchRef || 
+                              (!string.IsNullOrEmpty(timestampPart) && o.CourierSettlementReference != null && o.CourierSettlementReference.Contains(timestampPart)))) ||
+                            (o.IsReturnSettledWithCourier &&
+                             (o.ReturnCourierSettlementReference == matchRef ||
+                              (!string.IsNullOrEmpty(timestampPart) && o.ReturnCourierSettlementReference != null && o.ReturnCourierSettlementReference.Contains(timestampPart)))))
                 .ToListAsync();
 
             foreach (var o in settledOrders)
             {
-                o.IsSettledWithCourier = false;
-                o.CourierSettlementDate = null;
-                o.CourierSettlementReference = null;
+                bool matchesDelivery = o.CourierSettlementReference == matchRef ||
+                    (!string.IsNullOrEmpty(timestampPart) && o.CourierSettlementReference != null && o.CourierSettlementReference.Contains(timestampPart));
+                bool matchesReturn = o.ReturnCourierSettlementReference == matchRef ||
+                    (!string.IsNullOrEmpty(timestampPart) && o.ReturnCourierSettlementReference != null && o.ReturnCourierSettlementReference.Contains(timestampPart));
+
+                if (matchesDelivery)
+                {
+                    o.IsSettledWithCourier = false;
+                    o.CourierSettlementDate = null;
+                    o.CourierSettlementReference = null;
+                }
+                if (matchesReturn)
+                {
+                    o.IsReturnSettledWithCourier = false;
+                    o.ReturnCourierSettlementDate = null;
+                    o.ReturnCourierSettlementReference = null;
+                }
             }
         }
 

@@ -1359,6 +1359,14 @@ public class ReturnExchangeRequestsController : ControllerBase
             {
                 existingRtn.Status = targetStatus;
                 existingRtn.UpdatedAt = confirmNow;
+                if (existingRtn.IsSettledWithCourier && req.Order.IsSettledWithCourier && !req.Order.IsReturnSettledWithCourier)
+                {
+                    req.Order.IsReturnSettledWithCourier = true;
+                    req.Order.ReturnCourierSettlementDate ??= existingRtn.CourierSettlementDate;
+                    req.Order.ReturnCourierSettlementReference ??= !string.IsNullOrEmpty(existingRtn.CourierSettlementReference)
+                        ? $"RTN-CHILD:{existingRtn.CourierSettlementReference}"
+                        : null;
+                }
             }
         }
 
