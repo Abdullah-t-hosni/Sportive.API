@@ -2877,6 +2877,11 @@ public class OrderService : IOrderService
         // 🔄 REVERT FROM DELIVERED: If order status changes FROM Delivered to ANY internal non-delivered status (e.g. OutForDelivery, Processing, Pending)
         if (oldStatus == OrderStatus.Delivered && dto.Status != OrderStatus.Delivered && dto.Status != OrderStatus.PartiallyReturned && dto.Status != OrderStatus.Returned)
         {
+            if (dto.Status != OrderStatus.ReturnInShipping)
+            {
+                order.ActualDeliveryDate = null;
+            }
+
             bool isDigitalPrepaid = order.Source != OrderSource.POS &&
                 (order.PaymentMethod == PaymentMethod.Vodafone ||
                  order.PaymentMethod == PaymentMethod.InstaPay ||

@@ -23,6 +23,19 @@ public class ShippingSettlementsController : ControllerBase
         _accountingCore = accountingCore;
     }
 
+    private void RecordOrderStatusHistory(Order order, OrderStatus status, string note, DateTime timestamp)
+    {
+        _db.OrderStatusHistories.Add(new OrderStatusHistory
+        {
+            OrderId = order.Id,
+            Status = status,
+            Note = note,
+            ChangedByUserId = User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? "system",
+            ChangedByName = User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "CourierExcel",
+            CreatedAt = timestamp
+        });
+    }
+
     [HttpGet("pending/{companyId}")]
     public async Task<IActionResult> GetPendingSettlements(int companyId, [FromQuery] string statusFilter = "pending")
     {
@@ -230,6 +243,8 @@ public class ShippingSettlementsController : ControllerBase
                 if (order.Status != OrderStatus.Returned && order.Status != OrderStatus.PartiallyReturned && order.Status != OrderStatus.ReturnInShipping)
                 {
                     order.Status = OrderStatus.Returned;
+                    order.UpdatedAt = egyptNow;
+                    RecordOrderStatusHistory(order, OrderStatus.Returned, $"تحديث حالة الطلب إلى مرتجع من شيت ({company.NameAr})", egyptNow);
                 }
                 order.IsReturnSettledWithCourier = false;
             }
@@ -239,6 +254,8 @@ public class ShippingSettlementsController : ControllerBase
                 {
                     order.Status = OrderStatus.Delivered;
                     order.ActualDeliveryDate ??= egyptNow;
+                    order.UpdatedAt = egyptNow;
+                    RecordOrderStatusHistory(order, OrderStatus.Delivered, $"تحديث حالة الطلب إلى تم التوصيل من شيت ({company.NameAr})", egyptNow);
                 }
                 order.IsSettledWithCourier = false;
             }
@@ -1476,6 +1493,8 @@ public class ShippingSettlementsController : ControllerBase
                         if (matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned)
                         {
                             matchedOrder.Status = OrderStatus.Returned;
+                            matchedOrder.UpdatedAt = now;
+                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Returned, "تحديث حالة الطلب إلى مرتجع من شيت AS", now);
                             updatedStatusCount++;
                         }
                         matchedOrderIds.Add(matchedOrder.Id);
@@ -1506,6 +1525,7 @@ public class ShippingSettlementsController : ControllerBase
                             matchedOrder.Status = OrderStatus.Delivered;
                             matchedOrder.ActualDeliveryDate ??= now;
                             matchedOrder.UpdatedAt = now;
+                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت AS", now);
                             updatedStatusCount++;
                         }
                         if (cod > 0 && Math.Abs(matchedOrder.TotalAmount - cod) > 0.01m)
@@ -1679,6 +1699,7 @@ public class ShippingSettlementsController : ControllerBase
                             matchedOrder.Status = OrderStatus.Delivered;
                             matchedOrder.ActualDeliveryDate ??= now;
                             matchedOrder.UpdatedAt = now;
+                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت بوسطة", now);
                             updatedStatusCount++;
                         }
                         // DO NOT MARK AS SETTLED YET!
@@ -1696,6 +1717,8 @@ public class ShippingSettlementsController : ControllerBase
                         if (matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned)
                         {
                             matchedOrder.Status = OrderStatus.Returned;
+                            matchedOrder.UpdatedAt = now;
+                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Returned, "تحديث حالة الطلب إلى مرتجع من شيت بوسطة", now);
                             updatedStatusCount++;
                         }
                         matchedOrderIds.Add(matchedOrder.Id);

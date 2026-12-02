@@ -54,7 +54,7 @@ public static class CommissionCalculator
         var orders = await FetchPeriodOrdersAsync(db, startOfPeriod, endOfPeriodExclusive);
 
         var rtnParentOrderNumbers = periodRtnOrders
-            .Where(o => (o.Source == OrderSource.Website || o.BranchId == 5) && o.OrderNumber.Length > 4)
+            .Where(o => o.Source == OrderSource.Website && o.OrderNumber.Length > 4)
             .Select(o => o.OrderNumber[..^4])
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -80,7 +80,7 @@ public static class CommissionCalculator
                         .Include(o => o.Items)
                         .Include(o => o.StatusHistory)
                         .Where(o => o.Status != OrderStatus.Cancelled &&
-                                    (o.Source == OrderSource.Website || o.BranchId == 5) &&
+                                    o.Source == OrderSource.Website &&
                                     batchList.Contains(o.OrderNumber))
                         .ToListAsync();
 
@@ -255,10 +255,9 @@ public static class CommissionCalculator
                 (
                     (o.CreatedAt >= startOfPeriod && o.CreatedAt < endOfPeriodExclusive)
                     ||
-                    ((o.Source == OrderSource.Website || o.BranchId == 5) &&
+                    (o.Source == OrderSource.Website &&
                         (
                             (o.ActualDeliveryDate.HasValue && o.ActualDeliveryDate >= startOfPeriod && o.ActualDeliveryDate < endOfPeriodExclusive)
-                            || (o.CourierSettlementDate.HasValue && o.CourierSettlementDate >= startOfPeriod && o.CourierSettlementDate < endOfPeriodExclusive)
                             || ((o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping) &&
                                 o.UpdatedAt.HasValue && o.UpdatedAt >= startOfPeriod && o.UpdatedAt < endOfPeriodExclusive)
                             || o.StatusHistory.Any(h =>
@@ -283,7 +282,7 @@ public static class CommissionCalculator
 
     private static bool IsStoreOrderCandidate(Order o)
         => o.Status != OrderStatus.Cancelled &&
-           (o.Source == OrderSource.Website || o.BranchId == 5) &&
+           o.Source == OrderSource.Website &&
            !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsCourierFullReturnRtn(Order rtn)
@@ -353,8 +352,14 @@ public static class CommissionCalculator
 
         foreach (var o in storeOrders)
         {
+            if (o.Status == OrderStatus.Pending ||
+                o.Status == OrderStatus.Confirmed ||
+                o.Status == OrderStatus.Processing ||
+                o.Status == OrderStatus.ReadyForPickup ||
+                o.Status == OrderStatus.OutForDelivery)
+                continue;
+
             rtnByParentNumber.TryGetValue(o.OrderNumber, out var matchingRtnList);
-            var anyRtn = matchingRtnList?.FirstOrDefault();
             var courierFullReturnRtn = matchingRtnList?
                 .Where(IsCourierFullReturnRtn)
                 .OrderBy(r => r.CreatedAt)
@@ -365,21 +370,38 @@ public static class CommissionCalculator
                 .Select(h => (DateTime?)h.CreatedAt)
                 .Max();
 
+            // Exclude orders mistakenly marked Delivered and later reverted to pre-delivery before returning.
+            DateTime? revertedToPreDeliveryAt = (o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping) && historyDeliveredAt.HasValue
+                ? o.StatusHistory?
+                    .Where(h => h.CreatedAt > historyDeliveredAt.Value &&
+                                (h.Status == OrderStatus.Pending ||
+                                 h.Status == OrderStatus.Confirmed ||
+                                 h.Status == OrderStatus.Processing ||
+                                 h.Status == OrderStatus.ReadyForPickup ||
+                                 h.Status == OrderStatus.OutForDelivery))
+                    .Select(h => (DateTime?)h.CreatedAt)
+                    .Max()
+                : null;
+
+            bool deliveryWasRevertedWithoutRedelivery =
+                revertedToPreDeliveryAt.HasValue &&
+                (!o.ActualDeliveryDate.HasValue || o.ActualDeliveryDate.Value <= revertedToPreDeliveryAt.Value);
+
+            DateTime? validHistoryDeliveredAt = deliveryWasRevertedWithoutRedelivery ? null : historyDeliveredAt;
+            DateTime? validActualDeliveryDate = deliveryWasRevertedWithoutRedelivery ? null : o.ActualDeliveryDate;
+
             bool wasEverDelivered =
                 o.Status == OrderStatus.Delivered ||
                 o.Status == OrderStatus.PartiallyReturned ||
-                o.ActualDeliveryDate.HasValue ||
-                historyDeliveredAt.HasValue ||
-                o.IsSettledWithCourier ||
-                anyRtn != null;
+                validActualDeliveryDate.HasValue ||
+                validHistoryDeliveredAt.HasValue;
 
             if (!wasEverDelivered)
                 continue;
 
             DateTime effectiveDeliveryDate =
-                o.ActualDeliveryDate ??
-                historyDeliveredAt ??
-                o.CourierSettlementDate ??
+                validActualDeliveryDate ??
+                validHistoryDeliveredAt ??
                 o.CreatedAt;
 
             decimal netProductsPaid = Math.Max(0m, o.TotalAmount - o.DeliveryFee);
