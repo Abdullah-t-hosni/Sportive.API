@@ -259,6 +259,11 @@ public class PayrollItem : BaseEntity
     public decimal   PaidAmount           { get; set; } = 0;
     public DateTime? PaidAt               { get; set; }
     public int?      PaymentJournalEntryId { get; set; }
+
+    /// <summary>
+    /// Frozen JSON snapshot of CommissionAuditReportDto captured when payroll run is created/updated/posted.
+    /// </summary>
+    public string?   CommissionSnapshotJson { get; set; }
 }
 
 // ══════════════════════════════════════════════════════

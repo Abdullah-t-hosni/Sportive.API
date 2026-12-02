@@ -34,6 +34,7 @@ public class PayrollController : ControllerBase
         [FromQuery] int? year = null, [FromQuery] int? month = null,
         [FromQuery] int page = 1, [FromQuery] int pageSize = 20)
     {
+        await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
         try { await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `PeriodType` int NOT NULL DEFAULT 1;"); } catch {}
         try { await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `FromDate` datetime NULL;"); } catch {}
         try { await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `ToDate` datetime NULL;"); } catch {}
@@ -83,6 +84,7 @@ public class PayrollController : ControllerBase
     [HttpGet("{id}")]
     public async Task<IActionResult> GetById(int id)
     {
+        await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
         var run = await _db.PayrollRuns
             .Include(p => p.Items).ThenInclude(i => i.Employee).ThenInclude(e => e.Department)
             .FirstOrDefaultAsync(p => p.Id == id);
@@ -511,6 +513,7 @@ public class PayrollController : ControllerBase
             if (dto == null || dto.Items == null || !dto.Items.Any()) 
                 return BadRequest(new { message = _t.Get("HR.PayrollMinOneEmployee") });
 
+            await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
             var lang = Request.Headers["Accept-Language"].ToString().StartsWith("en") ? "en" : "ar";
 
             var existing = await _db.PayrollRuns.FirstOrDefaultAsync(p => 
@@ -545,95 +548,9 @@ public class PayrollController : ControllerBase
                 CreatedByUserId            = UserId
             };
 
-            decimal totalBasic = 0, totalTrans = 0, totalComm = 0, totalBonus = 0, totalFixedAll = 0, totalDed = 0, totalAdv = 0, totalAbsence = 0, totalOvertime = 0;
-            decimal totalCommission = 0;
-
-            DateTime startOfPeriod;
-            DateTime endOfPeriod;
-
-            if (dto.PeriodType == PayrollRunType.Weekly || dto.PeriodType == PayrollRunType.Daily || dto.PeriodType == PayrollRunType.Custom)
-            {
-                startOfPeriod = (dto.FromDate ?? TimeHelper.GetEgyptTime()).Date;
-                endOfPeriod = (dto.ToDate ?? startOfPeriod).Date.AddDays(1).AddTicks(-1);
-            }
-            else
-            {
-                startOfPeriod = new DateTime(dto.PeriodYear, dto.PeriodMonth, 1);
-                endOfPeriod = startOfPeriod.AddMonths(1);
-            }
-            
-            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly) ? (dto.ToDate ?? startOfPeriod).Date.AddDays(1) : startOfPeriod.AddMonths(1);
-            var commContext = await CommissionCalculator.LoadPeriodContextAsync(_db, startOfPeriod, endOfPeriodExclusive);
-
-            foreach (var itemDto in dto.Items)
-            {
-                var emp = await _db.Employees
-                    .Include(e => e.CommissionSetting)
-                    .ThenInclude(s => s != null ? s.Tiers : null)
-                    .FirstOrDefaultAsync(e => e.Id == itemDto.EmployeeId);
-                    
-                if (emp == null) continue;
-
-                var basic = itemDto.OverrideBasicSalary ?? emp.BaseSalary;
-                var trans = itemDto.TransportationAllowance;
-                var comm  = itemDto.CommunicationAllowance;
-                var bonus = itemDto.BonusAmount;
-                var fixAll = itemDto.FixedAllowance;
-
-                // Calculate Commission (respect explicit manual override including 0; only auto-calc when omitted/null)
-                decimal earnedCommission = itemDto.CommissionAmount ?? 0;
-                string? itemNotes = itemDto.Notes;
-                if (!itemDto.CommissionAmount.HasValue)
-                {
-                    var commCalc = commContext.CalculateForEmployee(emp);
-                    earnedCommission = commCalc.EarnedCommission;
-                    if (string.IsNullOrWhiteSpace(itemNotes) && !string.IsNullOrEmpty(commCalc.AuditNote))
-                    {
-                        itemNotes = commCalc.AuditNote;
-                    }
-                }
-
-                totalBasic += basic;
-                totalTrans += trans;
-                totalComm  += comm;
-                totalBonus += bonus;
-                totalFixedAll += fixAll;
-                totalDed   += itemDto.DeductionAmount;
-                totalAdv   += itemDto.AdvanceDeducted;
-                totalAbsence += itemDto.AbsenceDeduction;
-                totalOvertime += itemDto.OvertimeAmount;
-                totalCommission += earnedCommission;
-
-                run.Items.Add(new PayrollItem
-                {
-                    EmployeeId      = emp.Id,
-                    BasicSalary     = basic,
-                    TransportationAllowance = trans,
-                    CommunicationAllowance  = comm,
-                    BonusAmount     = bonus,
-                    FixedAllowance  = fixAll,
-                    DeductionAmount = itemDto.DeductionAmount,
-                    AdvanceDeducted = itemDto.AdvanceDeducted,
-                    AbsenceDays     = itemDto.AbsenceDays,
-                    AbsenceDeduction = itemDto.AbsenceDeduction,
-                    OvertimeHours   = itemDto.OvertimeHours,
-                    OvertimeAmount  = itemDto.OvertimeAmount,
-                    CommissionAmount = earnedCommission,
-                    Notes           = itemNotes,
-                    CreatedAt       = TimeHelper.GetEgyptTime()
-                });
-            }
-
-            run.TotalBasicSalary      = totalBasic;
-            run.TotalTransportation   = totalTrans;
-            run.TotalCommunication    = totalComm;
-            run.TotalBonuses          = totalBonus;
-            run.TotalFixedAllowances  = totalFixedAll;
-            run.TotalOvertimeAmount    = totalOvertime;
-            run.TotalDeductions       = totalDed;
-            run.TotalAbsenceDeduction  = totalAbsence;
-            run.TotalAdvancesDeducted = totalAdv;
-            run.TotalNetPayable       = run.Items.Sum(i => i.NetPayable);
+            var (startOfPeriod, endOfPeriodExclusive) = CommissionAuditBuilder.ResolvePayrollPeriodWindow(
+                dto.PeriodYear, dto.PeriodMonth, dto.PeriodType, dto.FromDate, dto.ToDate);
+            await PopulatePayrollRunItemsAsync(run, dto, startOfPeriod, endOfPeriodExclusive);
 
             _db.PayrollRuns.Add(run);
             await _db.SaveChangesAsync();
@@ -655,6 +572,7 @@ public class PayrollController : ControllerBase
             if (dto == null || dto.Items == null || !dto.Items.Any()) 
                 return BadRequest(new { message = _t.Get("HR.PayrollMinOneEmployee") });
 
+            await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
             var run = await _db.PayrollRuns
                 .Include(p => p.Items)
                 .FirstOrDefaultAsync(p => p.Id == id);
@@ -679,90 +597,9 @@ public class PayrollController : ControllerBase
             _db.PayrollItems.RemoveRange(run.Items);
             run.Items.Clear();
 
-            decimal totalBasic = 0, totalTrans = 0, totalComm = 0, totalBonus = 0, totalFixedAll = 0, totalDed = 0, totalAdv = 0, totalAbsence = 0, totalOvertime = 0;
-            decimal totalCommission = 0;
-
-            DateTime startOfPeriod;
-            if (dto.PeriodType == PayrollRunType.Weekly || dto.PeriodType == PayrollRunType.Daily || dto.PeriodType == PayrollRunType.Custom)
-            {
-                startOfPeriod = (dto.FromDate ?? TimeHelper.GetEgyptTime()).Date;
-            }
-            else
-            {
-                startOfPeriod = new DateTime(dto.PeriodYear, dto.PeriodMonth, 1);
-            }
-            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly) ? (dto.ToDate ?? startOfPeriod).Date.AddDays(1) : startOfPeriod.AddMonths(1);
-            var commContext = await CommissionCalculator.LoadPeriodContextAsync(_db, startOfPeriod, endOfPeriodExclusive);
-
-            foreach (var itemDto in dto.Items)
-            {
-                var emp = await _db.Employees
-                    .Include(e => e.CommissionSetting)
-                    .ThenInclude(s => s != null ? s.Tiers : null)
-                    .FirstOrDefaultAsync(e => e.Id == itemDto.EmployeeId);
-                    
-                if (emp == null) continue;
-
-                var basic = itemDto.OverrideBasicSalary ?? emp.BaseSalary;
-                var trans = itemDto.TransportationAllowance;
-                var comm  = itemDto.CommunicationAllowance;
-                var bonus = itemDto.BonusAmount;
-                var fixAll = itemDto.FixedAllowance;
-
-                // Calculate Commission (respect explicit manual override including 0; only auto-calc when omitted/null)
-                decimal earnedCommission = itemDto.CommissionAmount ?? 0;
-                string? itemNotes = itemDto.Notes;
-                if (!itemDto.CommissionAmount.HasValue)
-                {
-                    var commCalc = commContext.CalculateForEmployee(emp);
-                    earnedCommission = commCalc.EarnedCommission;
-                    if (string.IsNullOrWhiteSpace(itemNotes) && !string.IsNullOrEmpty(commCalc.AuditNote))
-                    {
-                        itemNotes = commCalc.AuditNote;
-                    }
-                }
-
-                totalBasic += basic;
-                totalTrans += trans;
-                totalComm  += comm;
-                totalBonus += bonus;
-                totalFixedAll += fixAll;
-                totalDed   += itemDto.DeductionAmount;
-                totalAdv   += itemDto.AdvanceDeducted;
-                totalAbsence += itemDto.AbsenceDeduction;
-                totalOvertime += itemDto.OvertimeAmount;
-                totalCommission += earnedCommission;
-
-                run.Items.Add(new PayrollItem
-                {
-                    EmployeeId      = emp.Id,
-                    BasicSalary     = basic,
-                    TransportationAllowance = trans,
-                    CommunicationAllowance  = comm,
-                    BonusAmount     = bonus,
-                    FixedAllowance  = fixAll,
-                    DeductionAmount = itemDto.DeductionAmount,
-                    AdvanceDeducted = itemDto.AdvanceDeducted,
-                    AbsenceDays     = itemDto.AbsenceDays,
-                    AbsenceDeduction = itemDto.AbsenceDeduction,
-                    OvertimeHours   = itemDto.OvertimeHours,
-                    OvertimeAmount  = itemDto.OvertimeAmount,
-                    CommissionAmount = earnedCommission,
-                    Notes           = itemNotes,
-                    CreatedAt       = TimeHelper.GetEgyptTime()
-                });
-            }
-
-            run.TotalBasicSalary      = totalBasic;
-            run.TotalTransportation   = totalTrans;
-            run.TotalCommunication    = totalComm;
-            run.TotalBonuses          = totalBonus;
-            run.TotalFixedAllowances  = totalFixedAll;
-            run.TotalOvertimeAmount    = totalOvertime;
-            run.TotalDeductions       = totalDed;
-            run.TotalAbsenceDeduction  = totalAbsence;
-            run.TotalAdvancesDeducted = totalAdv;
-            run.TotalNetPayable       = run.Items.Sum(i => i.NetPayable);
+            var (startOfPeriod, endOfPeriodExclusive) = CommissionAuditBuilder.ResolvePayrollPeriodWindow(
+                dto.PeriodYear, dto.PeriodMonth, run.PeriodType, dto.FromDate ?? run.FromDate, dto.ToDate ?? run.ToDate);
+            await PopulatePayrollRunItemsAsync(run, dto, startOfPeriod, endOfPeriodExclusive);
 
             await _db.SaveChangesAsync();
             try { await _audit.LogAsync("UpdatePayrollRun", "PayrollRun", run.Id.ToString(), $"Updated payroll run {run.PayrollNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
@@ -778,6 +615,7 @@ public class PayrollController : ControllerBase
     [HttpPost("{id}/post")]
     public async Task<IActionResult> Post(int id)
     {
+        await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
         var run = await _db.PayrollRuns
             .Include(p => p.Items).ThenInclude(i => i.Employee)
             .FirstOrDefaultAsync(p => p.Id == id);
@@ -971,6 +809,33 @@ public class PayrollController : ControllerBase
         run.Status    = PayrollStatus.Posted;
         run.UpdatedAt = TimeHelper.GetEgyptTime();
 
+        var itemsNeedingSnapshot = run.Items
+            .Where(i => string.IsNullOrWhiteSpace(i.CommissionSnapshotJson))
+            .ToList();
+
+        if (itemsNeedingSnapshot.Count > 0)
+        {
+            var (postStart, postEndExclusive) = CommissionAuditBuilder.ResolvePayrollPeriodWindow(
+                run.PeriodYear, run.PeriodMonth, run.PeriodType, run.FromDate, run.ToDate);
+            var postBatch = await CommissionAuditBuilder.LoadAuditBatchAsync(_db, postStart, postEndExclusive);
+            var needEmpIds = itemsNeedingSnapshot.Select(i => i.EmployeeId).Distinct().ToList();
+            var empsById = await _db.Employees
+                .AsNoTracking()
+                .Include(e => e.Department)
+                .Include(e => e.CommissionSetting)
+                .ThenInclude(s => s != null ? s.Tiers : null)
+                .Where(e => needEmpIds.Contains(e.Id))
+                .ToDictionaryAsync(e => e.Id);
+            var snapNow = TimeHelper.GetEgyptTime();
+
+            foreach (var item in itemsNeedingSnapshot)
+            {
+                if (!empsById.TryGetValue(item.EmployeeId, out var empFull)) continue;
+                item.CommissionSnapshotJson = CommissionAuditBuilder.BuildPayrollSnapshotJson(
+                    postBatch, empFull, item.CommissionAmount, run.PayrollNumber, (int)run.Status, snapNow);
+            }
+        }
+
         await _db.SaveChangesAsync();
         if (je != null) { run.JournalEntryId = je.Id; await _db.SaveChangesAsync(); }
         try { await _audit.LogAsync("PostPayrollRun", "PayrollRun", run.Id.ToString(), $"Posted payroll run {run.PayrollNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
@@ -981,6 +846,7 @@ public class PayrollController : ControllerBase
     [HttpPost("{id}/pay")]
     public async Task<IActionResult> Pay(int id, [FromBody] PayPayrollDto dto)
     {
+        await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
         var run = await _db.PayrollRuns
             .Include(p => p.Items).ThenInclude(i => i.Employee)
             .FirstOrDefaultAsync(p => p.Id == id);
@@ -1368,11 +1234,98 @@ public class PayrollController : ControllerBase
             i.FixedAllowance,
             i.DeductionAmount, i.AdvanceDeducted, i.AbsenceDays, i.AbsenceDeduction, i.OvertimeHours, i.OvertimeAmount, i.CommissionAmount, i.NetPayable, i.Notes,
             i.IsPaid, i.PaidAt, i.PaymentJournalEntryId,
-            GeneratePayslipHash(i.Id), i.PaidAmount
+            GeneratePayslipHash(i.Id), i.PaidAmount, !string.IsNullOrWhiteSpace(i.CommissionSnapshotJson)
         )).ToList(),
         run.Items.Count(i => i.IsPaid),
         run.Items.Sum(i => i.PaidAmount),
         run.PeriodType, run.FromDate, run.ToDate
     );
+
+    private async Task PopulatePayrollRunItemsAsync(
+        PayrollRun run,
+        CreatePayrollRunDto dto,
+        DateTime startOfPeriod,
+        DateTime endOfPeriodExclusive)
+    {
+        decimal totalBasic = 0, totalTrans = 0, totalComm = 0, totalBonus = 0, totalFixedAll = 0, totalDed = 0, totalAdv = 0, totalAbsence = 0, totalOvertime = 0;
+
+        var auditBatch = await CommissionAuditBuilder.LoadAuditBatchAsync(_db, startOfPeriod, endOfPeriodExclusive);
+        var snapshotNow = TimeHelper.GetEgyptTime();
+
+        var empIds = dto.Items.Select(x => x.EmployeeId).Distinct().ToList();
+        var empsById = await _db.Employees
+            .Include(e => e.Department)
+            .Include(e => e.CommissionSetting)
+            .ThenInclude(s => s != null ? s.Tiers : null)
+            .Where(e => empIds.Contains(e.Id))
+            .ToDictionaryAsync(e => e.Id);
+
+        foreach (var itemDto in dto.Items)
+        {
+            if (!empsById.TryGetValue(itemDto.EmployeeId, out var emp)) continue;
+
+            var basic = itemDto.OverrideBasicSalary ?? emp.BaseSalary;
+            var trans = itemDto.TransportationAllowance;
+            var comm  = itemDto.CommunicationAllowance;
+            var bonus = itemDto.BonusAmount;
+            var fixAll = itemDto.FixedAllowance;
+
+            decimal earnedCommission = itemDto.CommissionAmount ?? 0;
+            string? itemNotes = itemDto.Notes;
+            if (!itemDto.CommissionAmount.HasValue)
+            {
+                var commCalc = auditBatch.CalculateForEmployee(emp);
+                earnedCommission = commCalc.EarnedCommission;
+                if (string.IsNullOrWhiteSpace(itemNotes) && !string.IsNullOrEmpty(commCalc.AuditNote))
+                {
+                    itemNotes = commCalc.AuditNote;
+                }
+            }
+
+            string? commissionSnapshotJson = CommissionAuditBuilder.BuildPayrollSnapshotJson(
+                auditBatch, emp, earnedCommission, run.PayrollNumber, (int)run.Status, snapshotNow);
+
+            totalBasic += basic;
+            totalTrans += trans;
+            totalComm  += comm;
+            totalBonus += bonus;
+            totalFixedAll += fixAll;
+            totalDed   += itemDto.DeductionAmount;
+            totalAdv   += itemDto.AdvanceDeducted;
+            totalAbsence += itemDto.AbsenceDeduction;
+            totalOvertime += itemDto.OvertimeAmount;
+
+            run.Items.Add(new PayrollItem
+            {
+                EmployeeId      = emp.Id,
+                BasicSalary     = basic,
+                TransportationAllowance = trans,
+                CommunicationAllowance  = comm,
+                BonusAmount     = bonus,
+                FixedAllowance  = fixAll,
+                DeductionAmount = itemDto.DeductionAmount,
+                AdvanceDeducted = itemDto.AdvanceDeducted,
+                AbsenceDays     = itemDto.AbsenceDays,
+                AbsenceDeduction = itemDto.AbsenceDeduction,
+                OvertimeHours   = itemDto.OvertimeHours,
+                OvertimeAmount  = itemDto.OvertimeAmount,
+                CommissionAmount = earnedCommission,
+                CommissionSnapshotJson = commissionSnapshotJson,
+                Notes           = itemNotes,
+                CreatedAt       = snapshotNow
+            });
+        }
+
+        run.TotalBasicSalary      = totalBasic;
+        run.TotalTransportation   = totalTrans;
+        run.TotalCommunication    = totalComm;
+        run.TotalBonuses          = totalBonus;
+        run.TotalFixedAllowances  = totalFixedAll;
+        run.TotalOvertimeAmount   = totalOvertime;
+        run.TotalDeductions       = totalDed;
+        run.TotalAbsenceDeduction = totalAbsence;
+        run.TotalAdvancesDeducted = totalAdv;
+        run.TotalNetPayable       = run.Items.Sum(i => i.NetPayable);
+    }
 }
 

@@ -552,7 +552,9 @@ try
             "ALTER TABLE `ReceiptVouchers` ADD COLUMN `FeeAmount` DECIMAL(18, 2) NOT NULL DEFAULT 0;",
             "ALTER TABLE `receiptvouchers` ADD COLUMN `FeeAmount` DECIMAL(18, 2) NOT NULL DEFAULT 0;",
             "ALTER TABLE `ReceiptVouchers` ADD COLUMN `FeeAccountId` INT NULL;",
-            "ALTER TABLE `receiptvouchers` ADD COLUMN `FeeAccountId` INT NULL;"
+            "ALTER TABLE `receiptvouchers` ADD COLUMN `FeeAccountId` INT NULL;",
+            "ALTER TABLE `PayrollItems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
+            "ALTER TABLE `payrollitems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;"
         };
         foreach (var cmd in feeAlterCmds)
         {

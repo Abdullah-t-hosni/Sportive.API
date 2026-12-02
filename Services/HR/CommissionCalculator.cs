@@ -12,16 +12,20 @@ public static class CommissionCalculator
         private readonly IReadOnlyList<StoreOrderLedger> _storeLedgers;
         private readonly IReadOnlyDictionary<int, GroupCommissionShare> _groupCommissions;
         private readonly IReadOnlyDictionary<int, CommissionScheme> _schemesById;
+        private readonly IReadOnlyList<Order> _rtnOrders;
+        private readonly IReadOnlyList<CommissionGroup> _groups;
         private readonly DateTime _startOfPeriod;
         private readonly DateTime _endOfPeriodExclusive;
 
-        internal PeriodContext(
+        public PeriodContext(
             IReadOnlyList<Order> orders,
             IReadOnlyList<StoreOrderLedger> storeLedgers,
             IReadOnlyDictionary<int, GroupCommissionShare> groupCommissions,
             IReadOnlyDictionary<int, CommissionScheme> schemesById,
             DateTime startOfPeriod,
-            DateTime endOfPeriodExclusive)
+            DateTime endOfPeriodExclusive,
+            IReadOnlyList<Order>? rtnOrders = null,
+            IReadOnlyList<CommissionGroup>? groups = null)
         {
             _orders = orders;
             _storeLedgers = storeLedgers;
@@ -29,7 +33,18 @@ public static class CommissionCalculator
             _schemesById = schemesById;
             _startOfPeriod = startOfPeriod;
             _endOfPeriodExclusive = endOfPeriodExclusive;
+            _rtnOrders = rtnOrders ?? Array.Empty<Order>();
+            _groups = groups ?? Array.Empty<CommissionGroup>();
         }
+
+        internal IReadOnlyList<Order> Orders => _orders;
+        internal IReadOnlyList<StoreOrderLedger> StoreLedgers => _storeLedgers;
+        internal IReadOnlyDictionary<int, GroupCommissionShare> GroupCommissions => _groupCommissions;
+        internal IReadOnlyDictionary<int, CommissionScheme> SchemesById => _schemesById;
+        internal IReadOnlyList<Order> RtnOrders => _rtnOrders;
+        internal IReadOnlyList<CommissionGroup> Groups => _groups;
+        internal DateTime StartOfPeriod => _startOfPeriod;
+        internal DateTime EndOfPeriodExclusive => _endOfPeriodExclusive;
 
         public bool HasGroupShare(int employeeId) => _groupCommissions.ContainsKey(employeeId);
 
@@ -167,7 +182,12 @@ public static class CommissionCalculator
         var groupCommissions = BuildGroupCommissionMap(
             groups, orders, storeLedgers, schemesById, startOfPeriod, endOfPeriodExclusive);
 
-        return new PeriodContext(orders, storeLedgers, groupCommissions, schemesById, startOfPeriod, endOfPeriodExclusive);
+        var distinctRtnOrders = allRtnOrders
+            .GroupBy(o => o.Id > 0 ? o.Id.ToString() : o.OrderNumber, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        return new PeriodContext(orders, storeLedgers, groupCommissions, schemesById, startOfPeriod, endOfPeriodExclusive, distinctRtnOrders, groups);
     }
 
     public readonly record struct TierRule(decimal MinAmount, decimal MaxAmount, decimal Rate);
@@ -175,7 +195,10 @@ public static class CommissionCalculator
     public readonly record struct StoreReturnEvent(
         DateTime ReturnDate,
         decimal ReturnedSalesAmount,
-        int ReturnedItemsCount);
+        int ReturnedItemsCount,
+        string ReturnDateSource = "StatusHistory",
+        bool UsedFallbackReturnDate = false,
+        string? ReturnNote = null);
 
     public sealed record StoreOrderLedger(
         Order Order,
@@ -183,7 +206,10 @@ public static class CommissionCalculator
         DateTime EffectiveDeliveryDate,
         decimal NetProductsPaid,
         int TotalItemsCount,
-        IReadOnlyList<StoreReturnEvent> ReturnEvents);
+        IReadOnlyList<StoreReturnEvent> ReturnEvents,
+        string DeliveryDateSource = "ActualDeliveryDate",
+        DateTime? ValidHistoryDeliveredAt = null,
+        DateTime? ValidActualDeliveryDate = null);
 
     public readonly record struct StoreWindowMetrics(
         decimal GrossDeliveredSales,
@@ -288,6 +314,12 @@ public static class CommissionCalculator
     private static bool IsCourierFullReturnRtn(Order rtn)
         => rtn.Status == OrderStatus.Returned &&
            (rtn.TotalAmount <= 0m || string.Equals(rtn.ShippingType, "AS", StringComparison.OrdinalIgnoreCase));
+
+    internal static (DateTime StartInclusive, DateTime EndExclusive)? GetServiceWindow(
+        Employee emp,
+        DateTime periodStart,
+        DateTime periodEndExclusive)
+        => ResolveServiceWindow(emp, periodStart, periodEndExclusive);
 
     private static (DateTime StartInclusive, DateTime EndExclusive)? ResolveServiceWindow(
         Employee emp,
@@ -404,6 +436,12 @@ public static class CommissionCalculator
                 validHistoryDeliveredAt ??
                 o.CreatedAt;
 
+            string deliveryDateSource = validActualDeliveryDate.HasValue
+                ? "ActualDeliveryDate"
+                : validHistoryDeliveredAt.HasValue
+                    ? "StatusHistory(Delivered)"
+                    : "CreatedAt (Fallback)";
+
             decimal netProductsPaid = Math.Max(0m, o.TotalAmount - o.DeliveryFee);
             var items = o.Items?.ToList() ?? new List<OrderItem>();
             decimal itemsSum = items.Sum(i => i.TotalPrice);
@@ -477,7 +515,23 @@ public static class CommissionCalculator
                 {
                     remainingNetSales -= deductedSales;
                     remainingItemsCount -= deductedUnits;
-                    returnEvents.Add(new StoreReturnEvent(ResolveRequestDate(req), deductedSales, deductedUnits));
+                    bool usedReqFallback = req.Status == ReturnExchangeStatus.Approved
+                        ? !historyReturnInShippingAt.HasValue
+                        : (!req.ReceivedAtWarehouseAt.HasValue && !(o.Status == OrderStatus.Returned ? historyReturnedAt.HasValue : historyPartialReturnedAt.HasValue));
+                    string reqSrc = req.Status == ReturnExchangeStatus.Approved
+                        ? (historyReturnInShippingAt.HasValue ? "StatusHistory(ReturnInShipping)" : "ReturnRequest(Approved)")
+                        : (req.ReceivedAtWarehouseAt.HasValue
+                            ? "ReturnRequest(Warehouse)"
+                            : ((o.Status == OrderStatus.Returned ? historyReturnedAt.HasValue : historyPartialReturnedAt.HasValue)
+                                ? "StatusHistory(Return)"
+                                : "ReturnRequest(Fallback)"));
+                    returnEvents.Add(new StoreReturnEvent(
+                        ResolveRequestDate(req),
+                        deductedSales,
+                        deductedUnits,
+                        reqSrc,
+                        usedReqFallback,
+                        "مرتجع جزئي/طلب استرجاع"));
                 }
             }
 
@@ -517,7 +571,20 @@ public static class CommissionCalculator
                         o.UpdatedAt ??
                         effectiveDeliveryDate;
 
-                    returnEvents.Add(new StoreReturnEvent(partialDate, deductedSales, deductedUnits));
+                    bool usedPartialFallback = !historyPartialReturnedAt.HasValue && !historyReturnInShippingAt.HasValue;
+                    string partialSrc = historyPartialReturnedAt.HasValue
+                        ? "StatusHistory(PartiallyReturned)"
+                        : historyReturnInShippingAt.HasValue
+                            ? "StatusHistory(ReturnInShipping)"
+                            : (o.UpdatedAt.HasValue ? "UpdatedAt (Fallback)" : "DeliveryDate (Fallback)");
+
+                    returnEvents.Add(new StoreReturnEvent(
+                        partialDate,
+                        deductedSales,
+                        deductedUnits,
+                        partialSrc,
+                        usedPartialFallback,
+                        "مرتجع جزئي بدون طلب استرجاع"));
                 }
             }
 
@@ -533,9 +600,12 @@ public static class CommissionCalculator
             if (isFullReturn && (remainingNetSales > 0m || remainingItemsCount > 0))
             {
                 DateTime fullReturnDate;
+                string fullReturnSrc;
+                bool usedFullFallback = false;
                 if (isCourierSettledFullReturn)
                 {
                     fullReturnDate = courierFullReturnRtn!.CreatedAt;
+                    fullReturnSrc = $"CourierRtnOrder ({courierFullReturnRtn.OrderNumber})";
                 }
                 else if (o.Status == OrderStatus.ReturnInShipping)
                 {
@@ -543,6 +613,12 @@ public static class CommissionCalculator
                         ? orderReturnReqs.Select(ResolveRequestDate).Max()
                         : null;
                     fullReturnDate = historyReturnInShippingAt ?? reqApprovalDate ?? o.UpdatedAt ?? effectiveDeliveryDate;
+                    fullReturnSrc = historyReturnInShippingAt.HasValue
+                        ? "StatusHistory(ReturnInShipping)"
+                        : reqApprovalDate.HasValue
+                            ? "ReturnRequest"
+                            : (o.UpdatedAt.HasValue ? "UpdatedAt (Fallback)" : "DeliveryDate (Fallback)");
+                    usedFullFallback = !historyReturnInShippingAt.HasValue && !reqApprovalDate.HasValue;
                 }
                 else
                 {
@@ -556,9 +632,27 @@ public static class CommissionCalculator
                         courierFullReturnRtn?.CreatedAt ??
                         o.UpdatedAt ??
                         effectiveDeliveryDate;
+
+                    fullReturnSrc = historyReturnedAt.HasValue
+                        ? "StatusHistory(Returned)"
+                        : reqCompletionDate.HasValue
+                            ? "ReturnRequest"
+                            : historyReturnInShippingAt.HasValue
+                                ? "StatusHistory(ReturnInShipping)"
+                                : courierFullReturnRtn != null
+                                    ? $"CourierRtnOrder ({courierFullReturnRtn.OrderNumber})"
+                                    : (o.UpdatedAt.HasValue ? "UpdatedAt (Fallback)" : "DeliveryDate (Fallback)");
+
+                    usedFullFallback = !historyReturnedAt.HasValue && !reqCompletionDate.HasValue && !historyReturnInShippingAt.HasValue && courierFullReturnRtn == null;
                 }
 
-                returnEvents.Add(new StoreReturnEvent(fullReturnDate, remainingNetSales, remainingItemsCount));
+                returnEvents.Add(new StoreReturnEvent(
+                    fullReturnDate,
+                    remainingNetSales,
+                    remainingItemsCount,
+                    fullReturnSrc,
+                    usedFullFallback,
+                    isCourierSettledFullReturn ? "تسوية شحن مرتجع (-RTN)" : null));
             }
 
             ledgers.Add(new StoreOrderLedger(
@@ -567,7 +661,10 @@ public static class CommissionCalculator
                 EffectiveDeliveryDate: effectiveDeliveryDate,
                 NetProductsPaid: netProductsPaid,
                 TotalItemsCount: totalItemsCount,
-                ReturnEvents: returnEvents));
+                ReturnEvents: returnEvents,
+                DeliveryDateSource: deliveryDateSource,
+                ValidHistoryDeliveredAt: validHistoryDeliveredAt,
+                ValidActualDeliveryDate: validActualDeliveryDate));
         }
 
         return ledgers;
@@ -666,30 +763,32 @@ public static class CommissionCalculator
             .Sum(l => Math.Max(0, l.TotalItemsCount - l.ReturnEvents.Sum(r => r.ReturnedItemsCount)));
     }
 
+    public static decimal CalculateSingleNonStoreOrderContribution(Order o, CommissionBasis basis)
+    {
+        if (o.Status == OrderStatus.Cancelled || o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
+            return 0m;
+
+        decimal baseAmount = basis == CommissionBasis.NetSales ? o.TotalAmount : o.SubTotal;
+        if (o.Status == OrderStatus.Returned)
+            return 0m;
+
+        decimal rawReturned = o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0m);
+        if (rawReturned <= 0m)
+            return Math.Max(0m, baseAmount);
+
+        decimal itemsSum = o.Items.Sum(i => i.TotalPrice);
+        decimal effectiveReturned = (itemsSum > 0m && baseAmount < itemsSum)
+            ? rawReturned * (baseAmount / itemsSum)
+            : rawReturned;
+        return Math.Max(0m, baseAmount - effectiveReturned);
+    }
+
     public static decimal CalculateNonStoreSales(IReadOnlyList<Order> filteredOrders, CommissionBasis basis)
     {
         decimal total = 0m;
         foreach (var o in filteredOrders)
         {
-            if (o.Status == OrderStatus.Cancelled || o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            decimal baseAmount = basis == CommissionBasis.NetSales ? o.TotalAmount : o.SubTotal;
-            if (o.Status == OrderStatus.Returned)
-                continue;
-
-            decimal rawReturned = o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0m);
-            if (rawReturned <= 0m)
-            {
-                total += Math.Max(0m, baseAmount);
-                continue;
-            }
-
-            decimal itemsSum = o.Items.Sum(i => i.TotalPrice);
-            decimal effectiveReturned = (itemsSum > 0m && baseAmount < itemsSum)
-                ? rawReturned * (baseAmount / itemsSum)
-                : rawReturned;
-            total += Math.Max(0m, baseAmount - effectiveReturned);
+            total += CalculateSingleNonStoreOrderContribution(o, basis);
         }
         return total;
     }

@@ -4502,6 +4502,10 @@ public class OrderService : IOrderService
 
                 DeliveredCount = g.Sum(o => o.Status == OrderStatus.Delivered ? 1 : 0),
                 DeliveredAmount = g.Sum(o => o.Status == OrderStatus.Delivered ? o.TotalAmount : 0m),
+                DeliveredProductsNetAmount = g.Sum(o => o.Status == OrderStatus.Delivered
+                    ? (o.TotalAmount > o.DeliveryFee ? o.TotalAmount - o.DeliveryFee : 0m)
+                    : 0m),
+                DeliveredDeliveryFeesAmount = g.Sum(o => o.Status == OrderStatus.Delivered ? o.DeliveryFee : 0m),
                 CancelledCount = g.Sum(o => o.Status == OrderStatus.Cancelled ? 1 : 0),
                 CancelledAmount = g.Sum(o => o.Status == OrderStatus.Cancelled ? o.TotalAmount : 0m),
                 ReturnedCount = g.Sum(o => (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.ReturnInShipping) ? 1 : 0),
@@ -4773,7 +4777,9 @@ public class OrderService : IOrderService
             StatusCounts: statusCounts,
             TopGovernorates: topGovernorates,
             TopPaymentMethods: topPaymentMethods,
-            TopCancelReasons: topCancelReasons
+            TopCancelReasons: topCancelReasons,
+            DeliveredProductsNetAmount: orderAgg?.DeliveredProductsNetAmount ?? 0m,
+            DeliveredDeliveryFeesAmount: orderAgg?.DeliveredDeliveryFeesAmount ?? 0m
         );
     }
 
@@ -5071,6 +5077,32 @@ public class OrderService : IOrderService
         {
             var sEnd = request.StatusTo.Value.Date.AddDays(1);
             query = query.Where(o => (o.StatusHistory.Where(h => h.Status == o.Status).Max(h => (DateTime?)h.CreatedAt) ?? o.UpdatedAt ?? o.CreatedAt) < sEnd);
+        }
+
+        // Delivery date range filter (ActualDeliveryDate ?? Delivered History ?? CreatedAt, excluding pre-delivery and reverted-only orders)
+        if (request.DeliveryFrom.HasValue || request.DeliveryTo.HasValue)
+        {
+            query = query.Where(o =>
+                o.Status == OrderStatus.Delivered ||
+                o.Status == OrderStatus.PartiallyReturned ||
+                o.ActualDeliveryDate.HasValue ||
+                o.StatusHistory.Any(h => h.Status == OrderStatus.Delivered));
+        }
+        if (request.DeliveryFrom.HasValue)
+        {
+            var dStart = request.DeliveryFrom.Value.Date;
+            query = query.Where(o =>
+                (o.ActualDeliveryDate
+                 ?? o.StatusHistory.Where(h => h.Status == OrderStatus.Delivered).Max(h => (DateTime?)h.CreatedAt)
+                 ?? o.CreatedAt) >= dStart);
+        }
+        if (request.DeliveryTo.HasValue)
+        {
+            var dEnd = request.DeliveryTo.Value.Date.AddDays(1);
+            query = query.Where(o =>
+                (o.ActualDeliveryDate
+                 ?? o.StatusHistory.Where(h => h.Status == OrderStatus.Delivered).Max(h => (DateTime?)h.CreatedAt)
+                 ?? o.CreatedAt) < dEnd);
         }
 
         // Search filter

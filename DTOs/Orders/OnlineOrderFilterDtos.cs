@@ -16,6 +16,8 @@ public class OnlineOrderQueryRequest
     public DateTime? CreatedTo { get; set; }
     public DateTime? StatusFrom { get; set; }
     public DateTime? StatusTo { get; set; }
+    public DateTime? DeliveryFrom { get; set; }
+    public DateTime? DeliveryTo { get; set; }
     public string? OrderBy { get; set; }
     public bool Descending { get; set; } = false;
     public int? BranchId { get; set; }
@@ -105,5 +107,7 @@ public record OnlineStoreDashboardSummaryDto(
     Dictionary<string, int> StatusCounts,
     List<OnlineStoreGovernorateStatDto> TopGovernorates,
     List<OnlineStorePaymentStatDto> TopPaymentMethods,
-    List<OnlineStoreCancelReasonStatDto> TopCancelReasons
+    List<OnlineStoreCancelReasonStatDto> TopCancelReasons,
+    decimal DeliveredProductsNetAmount = 0m,
+    decimal DeliveredDeliveryFeesAmount = 0m
 );

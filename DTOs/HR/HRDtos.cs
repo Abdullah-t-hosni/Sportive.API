@@ -246,7 +246,8 @@ public record PayrollItemDto(
     DateTime? PaidAt              = null,
     int?     PaymentJournalEntryId = null,
     string?  ShareHash            = null,
-    decimal  PaidAmount           = 0
+    decimal  PaidAmount           = 0,
+    bool     HasCommissionSnapshot = false
 );
 
 public record PayrollRunSummaryDto(

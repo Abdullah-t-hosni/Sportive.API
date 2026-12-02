@@ -16,7 +16,6 @@ namespace Sportive.API.Controllers;
 
 [ApiController]
 [Route("api/commissions")]
-[RequirePermission(ModuleKeys.HrCommissions)]
 public class EmployeeCommissionsController : ControllerBase
 {
     private readonly AppDbContext _db;
@@ -25,6 +24,7 @@ public class EmployeeCommissionsController : ControllerBase
     public EmployeeCommissionsController(AppDbContext db, ITranslator t, IAuditService audit) { _db = db; _t = t; _audit = audit; }
 
     [HttpGet("{employeeId}")]
+    [RequirePermission(ModuleKeys.HrCommissions)]
     public async Task<ActionResult<CommissionSettingDto>> GetCommissionSetting(int employeeId)
     {
         var setting = await _db.EmployeeCommissionSettings
@@ -48,6 +48,7 @@ public class EmployeeCommissionsController : ControllerBase
     }
 
     [HttpPut("{employeeId}")]
+    [RequirePermission(ModuleKeys.HrCommissions)]
     public async Task<IActionResult> UpdateCommissionSetting(int employeeId, UpdateCommissionSettingDto dto)
     {
         var setting = await _db.EmployeeCommissionSettings
@@ -82,6 +83,7 @@ public class EmployeeCommissionsController : ControllerBase
     }
 
     [HttpGet("summary")]
+    [RequirePermission(ModuleKeys.HrCommissions + "," + ModuleKeys.HrPayroll)]
     public async Task<ActionResult<IEnumerable<EmployeeCommissionSummaryDto>>> GetCommissionsSummary([FromQuery] int? year = null, [FromQuery] int? month = null)
     {
         var egyptTime = TimeHelper.GetEgyptTime();
@@ -144,5 +146,106 @@ public class EmployeeCommissionsController : ControllerBase
         }
 
         return Ok(result);
+    }
+
+    [HttpGet("audit")]
+    [RequirePermission(ModuleKeys.HrCommissions + "," + ModuleKeys.HrPayroll)]
+    public async Task<ActionResult<CommissionAuditReportDto>> GetCommissionAudit(
+        [FromQuery] int employeeId = 0,
+        [FromQuery] int? year = null,
+        [FromQuery] int? month = null,
+        [FromQuery] DateTime? fromDate = null,
+        [FromQuery] DateTime? toDate = null,
+        [FromQuery] int? payrollItemId = null,
+        [FromQuery] bool liveRecalc = false)
+    {
+        await CommissionAuditBuilder.EnsureCommissionSnapshotSchemaAsync(_db);
+
+        if (payrollItemId.HasValue)
+        {
+            var item = await _db.PayrollItems
+                .AsNoTracking()
+                .Include(i => i.PayrollRun)
+                .FirstOrDefaultAsync(i => i.Id == payrollItemId.Value);
+
+            if (item == null)
+                return NotFound(new { message = "Payroll item not found." });
+
+            if (employeeId <= 0)
+                employeeId = item.EmployeeId;
+            else if (employeeId != item.EmployeeId)
+                return BadRequest(new { message = "EmployeeId does not match the specified PayrollItem." });
+
+            var (pStart, pEndExclusive) = CommissionAuditBuilder.ResolvePayrollPeriodWindow(
+                item.PayrollRun.PeriodYear,
+                item.PayrollRun.PeriodMonth,
+                item.PayrollRun.PeriodType,
+                item.PayrollRun.FromDate,
+                item.PayrollRun.ToDate);
+
+            if (!liveRecalc)
+            {
+                var snapshot = CommissionAuditBuilder.TryDeserializeSnapshot(item.CommissionSnapshotJson);
+                if (snapshot != null)
+                {
+                    decimal snapVariance = Math.Round(item.CommissionAmount - (snapshot.LiveEarnedCommission ?? snapshot.EarnedCommission), 2);
+                    return Ok(snapshot with
+                    {
+                        IsSnapshot = true,
+                        PayrollRunId = item.PayrollRunId,
+                        PayrollNumber = item.PayrollRun.PayrollNumber,
+                        PayrollStatus = (int)item.PayrollRun.Status,
+                        PayrollItemId = item.Id,
+                        RecordedPayrollCommission = item.CommissionAmount,
+                        IsManualOverride = Math.Abs(snapVariance) > 0.009m,
+                        LiveEarnedCommission = snapshot.LiveEarnedCommission ?? snapshot.EarnedCommission,
+                        LiveVariance = snapVariance
+                    });
+                }
+            }
+
+            var liveForItem = await CommissionAuditBuilder.BuildAuditReportAsync(_db, employeeId, pStart, pEndExclusive);
+            if (liveForItem == null)
+                return NotFound(new { message = "Employee not found." });
+
+            decimal liveVar = Math.Round(item.CommissionAmount - liveForItem.EarnedCommission, 2);
+            return Ok(liveForItem with
+            {
+                IsSnapshot = false,
+                PayrollRunId = item.PayrollRunId,
+                PayrollNumber = item.PayrollRun.PayrollNumber,
+                PayrollStatus = (int)item.PayrollRun.Status,
+                PayrollItemId = item.Id,
+                RecordedPayrollCommission = item.CommissionAmount,
+                IsManualOverride = Math.Abs(liveVar) > 0.009m,
+                LiveEarnedCommission = liveForItem.EarnedCommission,
+                LiveVariance = liveVar
+            });
+        }
+
+        if (employeeId <= 0)
+            return BadRequest(new { message = "EmployeeId or PayrollItemId is required." });
+
+        DateTime startOfPeriod;
+        DateTime endOfPeriodExclusive;
+        if (fromDate.HasValue || toDate.HasValue)
+        {
+            startOfPeriod = (fromDate ?? toDate)!.Value.Date;
+            endOfPeriodExclusive = (toDate ?? fromDate)!.Value.Date.AddDays(1);
+        }
+        else
+        {
+            var egyptTime = TimeHelper.GetEgyptTime();
+            startOfPeriod = year.HasValue && month.HasValue
+                ? new DateTime(year.Value, month.Value, 1)
+                : new DateTime(egyptTime.Year, egyptTime.Month, 1);
+            endOfPeriodExclusive = startOfPeriod.AddMonths(1);
+        }
+
+        var report = await CommissionAuditBuilder.BuildAuditReportAsync(_db, employeeId, startOfPeriod, endOfPeriodExclusive);
+        if (report == null)
+            return NotFound(new { message = "Employee not found." });
+
+        return Ok(report);
     }
 }

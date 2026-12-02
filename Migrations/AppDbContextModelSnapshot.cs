@@ -4017,6 +4017,9 @@ namespace Sportive.API.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
 
+                    b.Property<string>("CommissionSnapshotJson")
+                        .HasColumnType("longtext");
+
                     b.Property<decimal>("CommunicationAllowance")
                         .HasColumnType("decimal(65,30)");
 
