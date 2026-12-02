@@ -8,6 +8,7 @@ using Sportive.API.Data;
 using Sportive.API.DTOs;
 using Sportive.API.Models;
 using Sportive.API.Services;
+using Sportive.API.Services.HR;
 using Sportive.API.Utils;
 using Sportive.API.Extensions;
 using Sportive.API.Interfaces;
@@ -28,76 +29,6 @@ public class PayrollController : ControllerBase
     public PayrollController(AppDbContext db, SequenceService seq, AccountingCoreService core, ITranslator t, IAuditService audit)
         => (_db, _seq, _core, _t, _audit) = (db, seq, core, t, audit);
     private string UserId => User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "";
-
-    private static bool IsStoreEmployee(Employee? emp)
-        => emp != null && (emp.BranchId == 5 || emp.CostCenter == OrderSource.Website);
-
-    private static bool IsStoreGroup(CommissionGroup g)
-        => g.Members.Any(m => m.BranchId == 5 || m.CostCenter == OrderSource.Website);
-
-    private static bool IsEmployeeEligibleForPayrollPeriod(Employee e, DateTime startOfPeriod, DateTime endOfPeriod)
-    {
-        if (e.HireDate != default && e.HireDate.Date > endOfPeriod.Date)
-            return false;
-
-        if (e.Status == EmployeeStatus.Active)
-            return true;
-
-        if (e.TerminationDate.HasValue && e.TerminationDate.Value.Date >= startOfPeriod.Date)
-            return true;
-
-        return false;
-    }
-
-    private static List<Order> FilterEmployeeOrdersForServiceWindow(
-        IEnumerable<Order> orders,
-        Employee emp,
-        DateTime periodStart,
-        DateTime periodEndExclusive,
-        bool isStoreComm)
-    {
-        var pStart = periodStart.Date;
-        var pEnd = periodEndExclusive.AddDays(-1).Date;
-        var effStart = emp.HireDate != default && emp.HireDate.Date > pStart ? emp.HireDate.Date : pStart;
-        var effEnd = emp.Status != EmployeeStatus.Active && emp.TerminationDate.HasValue && emp.TerminationDate.Value.Date < pEnd
-            ? emp.TerminationDate.Value.Date
-            : pEnd;
-        var effEndExclusive = effEnd.AddDays(1);
-
-        if (isStoreComm)
-        {
-            return orders.Where(o =>
-                (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                ((o.ActualDeliveryDate ?? o.CreatedAt) >= effStart && (o.ActualDeliveryDate ?? o.CreatedAt) < effEndExclusive)
-            ).ToList();
-        }
-
-        return orders.Where(o =>
-            (o.SalesPersonId == emp.AppUserId || o.SalesPersonId == emp.Id.ToString()) &&
-            o.CreatedAt >= effStart && o.CreatedAt < effEndExclusive
-        ).ToList();
-    }
-
-    private static decimal CalculateStoreNetSales(IEnumerable<Order> orders)
-    {
-        return orders
-            .Where(o => (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned))
-            .Sum(o => {
-                var ret = o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0m);
-                return Math.Max(0m, (o.TotalAmount - o.DeliveryFee) - ret);
-            });
-    }
-
-    private static int CalculateStoreDeliveredItemsCount(IEnumerable<Order> orders)
-    {
-        return orders
-            .Where(o => (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned))
-            .Sum(o => o.Items.Sum(i => Math.Max(0, i.Quantity - i.ReturnedQuantity)));
-    }
-
     [HttpGet]
     public async Task<IActionResult> GetAll(
         [FromQuery] int? year = null, [FromQuery] int? month = null,
@@ -222,7 +153,7 @@ public class PayrollController : ControllerBase
         }
 
         var activeEmployees = (await empQuery.ToListAsync())
-            .Where(e => IsEmployeeEligibleForPayrollPeriod(e, periodStartDate, periodEndDate))
+            .Where(e => CommissionCalculator.IsEmployeeEligibleForPayrollPeriod(e, periodStartDate, periodEndDate))
             .ToList();
 
         var attendances = await _db.EmployeeAttendances
@@ -230,171 +161,11 @@ public class PayrollController : ControllerBase
             .ToListAsync();
 
         // Calculate commissions for the period
-        var endOfPeriodExclusive = (fromDate.HasValue && toDate.HasValue) ? toDate.Value.Date.AddDays(1) : startOfPeriod.AddMonths(1);
-        var orders = await _db.Orders
-            .Include(o => o.Items)
-            .Where(o => o.Status != OrderStatus.Cancelled &&
-                (
-                    (o.CreatedAt >= startOfPeriod && o.CreatedAt < endOfPeriodExclusive)
-                    ||
-                    ((o.Source == OrderSource.Website || o.BranchId == 5) &&
-                     (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                     (o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod &&
-                     (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                )
-            )
-            .ToListAsync();
-
-        var groups = await _db.CommissionGroups
-            .Include(g => g.Members)
-            .Include(g => g.Tiers)
-            .Include(g => g.CommissionScheme)
-            .ThenInclude(s => s != null ? s.Tiers : null)
-            .ToListAsync();
-
-        var employeeGroupCommissions = new Dictionary<int, decimal>();
-        foreach (var g in groups)
-        {
-            var memberUserIds = g.Members.Select(m => m.AppUserId).Where(id => !string.IsNullOrEmpty(id)).ToList();
-            var memberIds = g.Members.Select(m => m.Id.ToString()).ToList();
-            
-            bool isStoreGroup = IsStoreGroup(g);
-            List<Order> groupOrders;
-            if (isStoreGroup)
-            {
-                groupOrders = orders.Where(o => 
-                    (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                    (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                    ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                ).ToList();
-            }
-            else
-            {
-                groupOrders = orders.Where(o => 
-                    (o.SalesPersonId != null && memberUserIds.Contains(o.SalesPersonId)) || 
-                    (o.SalesPersonId != null && memberIds.Contains(o.SalesPersonId))
-                ).ToList();
-            }
-            
-            var scheme = g.CommissionSchemeId != null 
-                ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == g.CommissionSchemeId)
-                : null;
-
-            var basis = scheme != null ? scheme.Basis : g.Basis;
-            var type = scheme != null ? scheme.Type : g.Type;
-            var defaultRate = scheme != null ? scheme.DefaultRate : g.DefaultRate;
-            var targetAmount = scheme != null ? scheme.TargetAmount : g.TargetAmount;
-            var tiersList = scheme != null 
-                ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                : g.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-            bool isStoreGrpComm = isStoreGroup || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-            if (isStoreGrpComm)
-            {
-                groupOrders = orders.Where(o => 
-                    (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                    (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                    ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                ).ToList();
-            }
-
-            decimal relevantSales = 0;
-            if (isStoreGrpComm)
-            {
-                relevantSales = CalculateStoreNetSales(groupOrders);
-            }
-            else
-            {
-                var returnsAmount = groupOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                relevantSales = basis == CommissionBasis.NetSales 
-                    ? groupOrders.Sum(o => o.TotalAmount) - returnsAmount
-                    : groupOrders.Sum(o => o.SubTotal) - returnsAmount;
-            }
-
-            decimal earnedGroupCommission = 0;
-
-            if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-            {
-                if (type == CommissionType.PercentageOfSales)
-                {
-                    earnedGroupCommission = relevantSales * (defaultRate / 100);
-                }
-                else if (type == CommissionType.FixedAmountPerItem)
-                {
-                    int itemsCount;
-                    if (isStoreGrpComm)
-                    {
-                        itemsCount = CalculateStoreDeliveredItemsCount(groupOrders);
-                    }
-                    else
-                    {
-                        var orderIds = groupOrders.Select(o => o.Id).ToList();
-                        itemsCount = await _db.OrderItems
-                            .Where(oi => orderIds.Contains(oi.OrderId))
-                            .SumAsync(oi => oi.Quantity);
-                    }
-                    
-                    earnedGroupCommission = itemsCount * defaultRate;
-                }
-                else if (type == CommissionType.TieredPercentage)
-                {
-                    var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                    var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                    
-                    if (applicableTier != null)
-                    {
-                        earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                    }
-                    else
-                    {
-                        var lastTier = sortedTiers.LastOrDefault();
-                        if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                        {
-                            earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                        }
-                        else
-                        {
-                            earnedGroupCommission = relevantSales * (defaultRate / 100);
-                        }
-                    }
-                }
-                else if (type == CommissionType.TargetAchievementTiers)
-                {
-                    var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                    decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                    var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                    
-                    if (applicableTier != null)
-                    {
-                        earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                    }
-                    else
-                    {
-                        var lastTier = sortedTiers.LastOrDefault();
-                        if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                        {
-                            earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                        }
-                        else
-                        {
-                            earnedGroupCommission = relevantSales * (defaultRate / 100);
-                        }
-                    }
-                }
-            }
-
-            var activeMembers = g.Members
-                .Where(m => IsEmployeeEligibleForPayrollPeriod(m, startOfPeriod, endOfPeriod))
-                .ToList();
-            if (activeMembers.Any())
-            {
-                var share = earnedGroupCommission / activeMembers.Count;
-                foreach (var m in activeMembers)
-                {
-                    employeeGroupCommissions[m.Id] = share;
-                }
-            }
-        }
+        // Calculate commissions for the period
+        var endOfPeriodExclusive = (runType == PayrollRunType.Weekly || runType == PayrollRunType.Daily || runType == PayrollRunType.Custom)
+            ? endOfPeriod.Date.AddDays(1)
+            : startOfPeriod.AddMonths(1);
+        var commContext = await CommissionCalculator.LoadPeriodContextAsync(_db, startOfPeriod, endOfPeriodExclusive);
 
         var result = new List<CreatePayrollItemDto>();
 
@@ -421,7 +192,7 @@ public class PayrollController : ControllerBase
             int missingCheckoutDays = 0;
             foreach (var a in empAttendances)
             {
-                bool isVerified = !string.IsNullOrEmpty(a.Notes) && (a.Notes.Contains("[Verified]") || a.Notes.Contains("[معتمد]"));
+                bool isVerified = !string.IsNullOrEmpty(a.Notes) && (a.Notes.Contains("[Verified]") || a.Notes.Contains("[Ù…Ø¹ØªÙ…Ø¯]"));
                 bool isMissingCheckout = !a.IsAbsent && a.CheckIn != null && a.CheckOut == null;
                 bool isToday = a.Date.Date == globalToday;
                 
@@ -433,8 +204,8 @@ public class PayrollController : ControllerBase
 
             if (emp.AttendanceMode == AttendanceMode.MonthlyTotal)
             {
-                // ═══ وضع الإجمالي الشهري ══════════════════════════════════════════════
-                // المستهدف = (أيام العمل الشهرية - أيام الإجازة) × ساعات العمل اليومية
+                // â•â•â• ÙˆØ¶Ø¹ Ø§Ù„Ø¥Ø¬Ù…Ø§Ù„ÙŠ Ø§Ù„Ø´Ù‡Ø±ÙŠ â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+                // Ø§Ù„Ù…Ø³ØªÙ‡Ø¯Ù = (Ø£ÙŠØ§Ù… Ø§Ù„Ø¹Ù…Ù„ Ø§Ù„Ø´Ù‡Ø±ÙŠØ© - Ø£ÙŠØ§Ù… Ø§Ù„Ø¥Ø¬Ø§Ø²Ø©) Ã— Ø³Ø§Ø¹Ø§Øª Ø§Ù„Ø¹Ù…Ù„ Ø§Ù„ÙŠÙˆÙ…ÙŠØ©
                 var workDays     = emp.DaysPerMonth > 0 ? emp.DaysPerMonth : 26;
                 var vacDays      = emp.MonthlyVacationDays >= 0 ? emp.MonthlyVacationDays : 0;
                 
@@ -463,7 +234,7 @@ public class PayrollController : ControllerBase
                     }
                 }
 
-                // إذا لم يكن هناك أي سجل حضور → الموظف غير مسجّل في هذا النظام
+                // Ø¥Ø°Ø§ Ù„Ù… ÙŠÙƒÙ† Ù‡Ù†Ø§Ùƒ Ø£ÙŠ Ø³Ø¬Ù„ Ø­Ø¶ÙˆØ± â†’ Ø§Ù„Ù…ÙˆØ¸Ù ØºÙŠØ± Ù…Ø³Ø¬Ù‘Ù„ ÙÙŠ Ù‡Ø°Ø§ Ø§Ù„Ù†Ø¸Ø§Ù…
                 if (empAttendances.Count == 0)
                 {
                     absenceDays   = 0;
@@ -479,7 +250,7 @@ public class PayrollController : ControllerBase
                         effWorkDays = workDays * targetRatio;
                     }
                     
-                    effWorkDays  = Math.Max(effWorkDays - vacDays, 1m); // لا يقل عن 1
+                    effWorkDays  = Math.Max(effWorkDays - vacDays, 1m); // Ù„Ø§ ÙŠÙ‚Ù„ Ø¹Ù† 1
                     var dailyHours   = emp.WorkHoursPerDay > 0 ? emp.WorkHoursPerDay : 9m;
                     var monthlyTarget = (decimal)effWorkDays * dailyHours;
 
@@ -488,26 +259,26 @@ public class PayrollController : ControllerBase
 
                     overtimeHours = diff > 0 ? diff : 0;
 
-                    // الساعات الناقصة → تحويل لأيام غياب بالتناسب
-                    // ملاحظة: missingCheckoutDays لا يُضاف هنا لأن الساعات تعكس ذلك مباشرةً
+                    // Ø§Ù„Ø³Ø§Ø¹Ø§Øª Ø§Ù„Ù†Ø§Ù‚ØµØ© â†’ ØªØ­ÙˆÙŠÙ„ Ù„Ø£ÙŠØ§Ù… ØºÙŠØ§Ø¨ Ø¨Ø§Ù„ØªÙ†Ø§Ø³Ø¨
+                    // Ù…Ù„Ø§Ø­Ø¸Ø©: missingCheckoutDays Ù„Ø§ ÙŠÙØ¶Ø§Ù Ù‡Ù†Ø§ Ù„Ø£Ù† Ø§Ù„Ø³Ø§Ø¹Ø§Øª ØªØ¹ÙƒØ³ Ø°Ù„Ùƒ Ù…Ø¨Ø§Ø´Ø±Ø©Ù‹
                     var shortHours   = diff < 0 ? Math.Abs(diff) : 0;
                     absenceDays      = dailyHours > 0 ? shortHours / dailyHours : 0;
-                    delayMinutes     = 0; // لا تأخير في هذا الوضع
+                    delayMinutes     = 0; // Ù„Ø§ ØªØ£Ø®ÙŠØ± ÙÙŠ Ù‡Ø°Ø§ Ø§Ù„ÙˆØ¶Ø¹
                 }
             }
             else if (emp.AttendanceMode == AttendanceMode.Daily)
             {
-                // ═══ وضع وردية باليوم (العمالة اليومية) ══════════════════════════════════════════
-                // يُحاسب العامل على أيام الحضور الفعلية فقط (لا يوجد خصم غياب)
+                // â•â•â• ÙˆØ¶Ø¹ ÙˆØ±Ø¯ÙŠØ© Ø¨Ø§Ù„ÙŠÙˆÙ… (Ø§Ù„Ø¹Ù…Ø§Ù„Ø© Ø§Ù„ÙŠÙˆÙ…ÙŠØ©) â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+                // ÙŠÙØ­Ø§Ø³Ø¨ Ø§Ù„Ø¹Ø§Ù…Ù„ Ø¹Ù„Ù‰ Ø£ÙŠØ§Ù… Ø§Ù„Ø­Ø¶ÙˆØ± Ø§Ù„ÙØ¹Ù„ÙŠØ© ÙÙ‚Ø· (Ù„Ø§ ÙŠÙˆØ¬Ø¯ Ø®ØµÙ… ØºÙŠØ§Ø¨)
                 absenceDays = 0;
                 overtimeHours = empAttendances.Sum(a => a.OvertimeHours);
                 delayMinutes = (!emp.IsFlexible && emp.EnableDelayRules) ? empAttendances.Sum(a => a.DelayMinutes) : 0;
             }
             else
             {
-                // ═══ وضع Fixed / Flexible: حساب يومي كالمعتاد ══════════════════════
+                // â•â•â• ÙˆØ¶Ø¹ Fixed / Flexible: Ø­Ø³Ø§Ø¨ ÙŠÙˆÙ…ÙŠ ÙƒØ§Ù„Ù…Ø¹ØªØ§Ø¯ â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-                // حساب الغياب (صريح أو أيام ناقصة)
+                // Ø­Ø³Ø§Ø¨ Ø§Ù„ØºÙŠØ§Ø¨ (ØµØ±ÙŠØ­ Ø£Ùˆ Ø£ÙŠØ§Ù… Ù†Ø§Ù‚ØµØ©)
                 var weekendDays = (emp.WeeklyDaysOff ?? "Friday")
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Select(d => d.Trim().ToLower())
@@ -517,15 +288,15 @@ public class PayrollController : ControllerBase
                 var daysInPeriod = DateTime.DaysInMonth(year, month);
                 var missingDays = 0;
 
-                // نحسب الأيام الناقصة فقط إذا كان الموظف لديه سجلات حضور في الفترة
-                // (موظف بدون أي سجلات يُعتبر غير مسجّل في النظام وليس غائباً)
+                // Ù†Ø­Ø³Ø¨ Ø§Ù„Ø£ÙŠØ§Ù… Ø§Ù„Ù†Ø§Ù‚ØµØ© ÙÙ‚Ø· Ø¥Ø°Ø§ ÙƒØ§Ù† Ø§Ù„Ù…ÙˆØ¸Ù Ù„Ø¯ÙŠÙ‡ Ø³Ø¬Ù„Ø§Øª Ø­Ø¶ÙˆØ± ÙÙŠ Ø§Ù„ÙØªØ±Ø©
+                // (Ù…ÙˆØ¸Ù Ø¨Ø¯ÙˆÙ† Ø£ÙŠ Ø³Ø¬Ù„Ø§Øª ÙŠÙØ¹ØªØ¨Ø± ØºÙŠØ± Ù…Ø³Ø¬Ù‘Ù„ ÙÙŠ Ø§Ù„Ù†Ø¸Ø§Ù… ÙˆÙ„ÙŠØ³ ØºØ§Ø¦Ø¨Ø§Ù‹)
                 if (empAttendances.Count > 0)
                 {
                     for (int day = 1; day <= daysInPeriod; day++)
                     {
                         var date = new DateTime(year, month, day);
                         if (date < empEffectiveStart || date > empEffectiveEnd) continue;
-                        if (date >= today) continue; // تجاهل اليوم الحالي (قد لا يكون سجل بعد)
+                        if (date >= today) continue; // ØªØ¬Ø§Ù‡Ù„ Ø§Ù„ÙŠÙˆÙ… Ø§Ù„Ø­Ø§Ù„ÙŠ (Ù‚Ø¯ Ù„Ø§ ÙŠÙƒÙˆÙ† Ø³Ø¬Ù„ Ø¨Ø¹Ø¯)
 
                         var dayNameAr = date.ToString("dddd", new System.Globalization.CultureInfo("ar-EG")).ToLower();
                         var dayNameEn = date.ToString("dddd", new System.Globalization.CultureInfo("en-US")).ToLower();
@@ -554,8 +325,8 @@ public class PayrollController : ControllerBase
                 var targetDailyHours = emp.WorkHoursPerDay > 0 ? (decimal)emp.WorkHoursPerDay : 9m;
                 var hourlyWage = targetDailyHours > 0 ? (dailyWage / targetDailyHours) : 0m;
 
-                // ═══ العمالة اليومية: احتساب يومية كاملة لكل يوم حضور معتمد ══════════════
-                // كل يوم تم تسجيل حضور فيه (ساعات عمل > 0 أو بصمة دخول مسجلة) ولم يُسجل غائباً = يومية كاملة
+                // â•â•â• Ø§Ù„Ø¹Ù…Ø§Ù„Ø© Ø§Ù„ÙŠÙˆÙ…ÙŠØ©: Ø§Ø­ØªØ³Ø§Ø¨ ÙŠÙˆÙ…ÙŠØ© ÙƒØ§Ù…Ù„Ø© Ù„ÙƒÙ„ ÙŠÙˆÙ… Ø­Ø¶ÙˆØ± Ù…Ø¹ØªÙ…Ø¯ â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+                // ÙƒÙ„ ÙŠÙˆÙ… ØªÙ… ØªØ³Ø¬ÙŠÙ„ Ø­Ø¶ÙˆØ± ÙÙŠÙ‡ (Ø³Ø§Ø¹Ø§Øª Ø¹Ù…Ù„ > 0 Ø£Ùˆ Ø¨ØµÙ…Ø© Ø¯Ø®ÙˆÙ„ Ù…Ø³Ø¬Ù„Ø©) ÙˆÙ„Ù… ÙŠÙØ³Ø¬Ù„ ØºØ§Ø¦Ø¨Ø§Ù‹ = ÙŠÙˆÙ…ÙŠØ© ÙƒØ§Ù…Ù„Ø©
                 var attendedDays = empAttendances
                     .Where(a => !a.IsAbsent && (a.WorkHours > 0 || a.CheckIn != null))
                     .Select(a => a.Date.Date)
@@ -628,15 +399,15 @@ public class PayrollController : ControllerBase
                             {
                                 if (quarterLimit > 0 && att.DelayMinutes <= quarterLimit)
                                 {
-                                    totalDeductedDays += 0.25m; // ربع يوم
+                                    totalDeductedDays += 0.25m; // Ø±Ø¨Ø¹ ÙŠÙˆÙ…
                                 }
                                 else if (halfLimit > 0 && att.DelayMinutes <= halfLimit)
                                 {
-                                    totalDeductedDays += 0.50m; // نصف يوم
+                                    totalDeductedDays += 0.50m; // Ù†ØµÙ ÙŠÙˆÙ…
                                 }
                                 else if (halfLimit > 0 && att.DelayMinutes > halfLimit)
                                 {
-                                    totalDeductedDays += 1.00m; // يوم كامل
+                                    totalDeductedDays += 1.00m; // ÙŠÙˆÙ… ÙƒØ§Ù…Ù„
                                 }
                             }
                         }
@@ -675,12 +446,12 @@ public class PayrollController : ControllerBase
                 var activeServiceDays = Math.Max(0, (empEffectiveEnd - empEffectiveStart).Days + 1);
                 if (empEffectiveEnd < periodEndDate && emp.Status != EmployeeStatus.Active)
                 {
-                    var reasonLabel = emp.Status == EmployeeStatus.Terminated ? "إنهاء الخدمة" : "الإيقاف";
-                    notesList.Add($"احتساب نسبي ({activeServiceDays}/{totalPeriodDays} يوم) حتى تاريخ {reasonLabel} {empEffectiveEnd:yyyy-MM-dd}");
+                    var reasonLabel = emp.Status == EmployeeStatus.Terminated ? "Ø¥Ù†Ù‡Ø§Ø¡ Ø§Ù„Ø®Ø¯Ù…Ø©" : "Ø§Ù„Ø¥ÙŠÙ‚Ø§Ù";
+                    notesList.Add($"Ø§Ø­ØªØ³Ø§Ø¨ Ù†Ø³Ø¨ÙŠ ({activeServiceDays}/{totalPeriodDays} ÙŠÙˆÙ…) Ø­ØªÙ‰ ØªØ§Ø±ÙŠØ® {reasonLabel} {empEffectiveEnd:yyyy-MM-dd}");
                 }
                 else if (empEffectiveStart > periodStartDate)
                 {
-                    notesList.Add($"احتساب نسبي ({activeServiceDays}/{totalPeriodDays} يوم) من تاريخ التعيين {empEffectiveStart:yyyy-MM-dd}");
+                    notesList.Add($"Ø§Ø­ØªØ³Ø§Ø¨ Ù†Ø³Ø¨ÙŠ ({activeServiceDays}/{totalPeriodDays} ÙŠÙˆÙ…) Ù…Ù† ØªØ§Ø±ÙŠØ® Ø§Ù„ØªØ¹ÙŠÙŠÙ† {empEffectiveStart:yyyy-MM-dd}");
                 }
             }
             if (emp.AttendanceMode == AttendanceMode.Daily)
@@ -691,156 +462,21 @@ public class PayrollController : ControllerBase
                     .Select(a => a.Date.Date)
                     .Distinct()
                     .Count();
-                notesList.Add($"عمالة يومية: {attendedDays} يوم حضور × {dailyWage:N0} ج.م/يوم = {overrideBasicSalary} ج.م");
+                notesList.Add($"Ø¹Ù…Ø§Ù„Ø© ÙŠÙˆÙ…ÙŠØ©: {attendedDays} ÙŠÙˆÙ… Ø­Ø¶ÙˆØ± Ã— {dailyWage:N0} Ø¬.Ù…/ÙŠÙˆÙ… = {overrideBasicSalary} Ø¬.Ù…");
             }
             if (delayMinutes > 0)
-                notesList.Add($"خصم تأخير: {(int)delayMinutes} دقيقة بقيمة {delayDeduction} ج.م");
+                notesList.Add($"Ø®ØµÙ… ØªØ£Ø®ÙŠØ±: {(int)delayMinutes} Ø¯Ù‚ÙŠÙ‚Ø© Ø¨Ù‚ÙŠÙ…Ø© {delayDeduction} Ø¬.Ù…");
             if (absenceDays > 0)
-                notesList.Add($"غياب: {absenceDays} أيام بقيمة {absenceDeduction} ج.م");
+                notesList.Add($"ØºÙŠØ§Ø¨: {absenceDays} Ø£ÙŠØ§Ù… Ø¨Ù‚ÙŠÙ…Ø© {absenceDeduction} Ø¬.Ù…");
             if (overtimeHours > 0)
-                notesList.Add($"إضافي: {overtimeHours:F1} ساعة بقيمة {overtimeAmount} ج.م");
+                notesList.Add($"Ø¥Ø¶Ø§ÙÙŠ: {overtimeHours:F1} Ø³Ø§Ø¹Ø© Ø¨Ù‚ÙŠÙ…Ø© {overtimeAmount} Ø¬.Ù…");
 
             // Calculate Commission Amount for Draft
-            decimal earnedCommission = 0;
-            decimal storeNetSales = 0;
-            bool isStoreEmployee = IsStoreEmployee(emp);
-
-            if (employeeGroupCommissions.TryGetValue(emp.Id, out var groupComm))
+            var commCalc = commContext.CalculateForEmployee(emp);
+            decimal earnedCommission = commCalc.EarnedCommission;
+            if (!string.IsNullOrEmpty(commCalc.AuditNote))
             {
-                earnedCommission = Math.Round(groupComm, 2);
-            }
-            else if (emp.CommissionSetting != null)
-            {
-                List<Order> empOrders;
-                if (isStoreEmployee)
-                {
-                    empOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-                else
-                {
-                    empOrders = orders.Where(o => 
-                        o.SalesPersonId == emp.AppUserId || 
-                        o.SalesPersonId == emp.Id.ToString()
-                    ).ToList();
-                }
-
-                var scheme = emp.CommissionSetting.CommissionSchemeId != null 
-                    ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == emp.CommissionSetting.CommissionSchemeId)
-                    : null;
-
-                var basis = scheme != null ? scheme.Basis : emp.CommissionSetting.Basis;
-                var type = scheme != null ? scheme.Type : emp.CommissionSetting.Type;
-                var defaultRate = scheme != null ? scheme.DefaultRate : emp.CommissionSetting.DefaultRate;
-                var targetAmount = scheme != null ? scheme.TargetAmount : emp.CommissionSetting.TargetAmount;
-                var tiersList = scheme != null 
-                    ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                    : emp.CommissionSetting.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-                bool isStoreComm = isStoreEmployee || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-                if (isStoreComm)
-                {
-                    empOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-
-                decimal relevantSales = 0;
-                if (isStoreComm)
-                {
-                    empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, true);
-                    relevantSales = CalculateStoreNetSales(empOrders);
-                    storeNetSales = relevantSales;
-                }
-                else
-                {
-                    empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, false);
-                    var returnsAmount = empOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                    relevantSales = basis == CommissionBasis.NetSales 
-                        ? empOrders.Sum(o => o.TotalAmount) - returnsAmount
-                        : empOrders.Sum(o => o.SubTotal) - returnsAmount;
-                }
-
-                if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-                {
-                    if (type == CommissionType.PercentageOfSales)
-                    {
-                        earnedCommission = relevantSales * (defaultRate / 100);
-                    }
-                    else if (type == CommissionType.FixedAmountPerItem)
-                    {
-                        int itemsCount;
-                        if (isStoreComm)
-                        {
-                            itemsCount = CalculateStoreDeliveredItemsCount(empOrders);
-                        }
-                        else
-                        {
-                            var orderIds = empOrders.Select(o => o.Id).ToList();
-                            itemsCount = await _db.OrderItems
-                                .Where(oi => orderIds.Contains(oi.OrderId))
-                                .SumAsync(oi => oi.Quantity);
-                        }
-                        
-                        earnedCommission = itemsCount * defaultRate;
-                    }
-                    else if (type == CommissionType.TieredPercentage)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                            {
-                                earnedCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                    else if (type == CommissionType.TargetAchievementTiers)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                        var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                            {
-                                earnedCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                }
-                earnedCommission = Math.Round(earnedCommission, 2);
-            }
-
-            if ((isStoreEmployee || storeNetSales > 0) && earnedCommission > 0)
-            {
-                notesList.Add($"عمولة المتجر: {earnedCommission:N2} ج.م (صافي المبيعات: {storeNetSales:N2} ج.م)");
+                notesList.Add(commCalc.AuditNote);
             }
 
             var notes = string.Join(" | ", notesList);
@@ -926,171 +562,8 @@ public class PayrollController : ControllerBase
                 endOfPeriod = startOfPeriod.AddMonths(1);
             }
             
-            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly && dto.ToDate.HasValue) ? dto.ToDate.Value.Date.AddDays(1) : startOfPeriod.AddMonths(1);
-            var orders = await _db.Orders
-                .Include(o => o.Items)
-                .Where(o => o.Status != OrderStatus.Cancelled &&
-                    (
-                        (o.CreatedAt >= startOfPeriod && o.CreatedAt < endOfPeriodExclusive)
-                        ||
-                        ((o.Source == OrderSource.Website || o.BranchId == 5) &&
-                         (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                         (o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod &&
-                         (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    )
-                )
-                .ToListAsync();
-
-            var groups = await _db.CommissionGroups
-                .Include(g => g.Members)
-                .Include(g => g.Tiers)
-                .Include(g => g.CommissionScheme)
-                .ThenInclude(s => s != null ? s.Tiers : null)
-                .ToListAsync();
-
-            var employeeGroupCommissions = new Dictionary<int, decimal>();
-            foreach (var g in groups)
-            {
-                var memberUserIds = g.Members.Select(m => m.AppUserId).Where(id => !string.IsNullOrEmpty(id)).ToList();
-                var memberIds = g.Members.Select(m => m.Id.ToString()).ToList();
-                
-                bool isStoreGroup = IsStoreGroup(g);
-                List<Order> groupOrders;
-                if (isStoreGroup)
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-                else
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.SalesPersonId != null && memberUserIds.Contains(o.SalesPersonId)) || 
-                        (o.SalesPersonId != null && memberIds.Contains(o.SalesPersonId))
-                    ).ToList();
-                }
-                
-                var scheme = g.CommissionSchemeId != null 
-                    ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == g.CommissionSchemeId)
-                    : null;
-
-                var basis = scheme != null ? scheme.Basis : g.Basis;
-                var type = scheme != null ? scheme.Type : g.Type;
-                var defaultRate = scheme != null ? scheme.DefaultRate : g.DefaultRate;
-                var targetAmount = scheme != null ? scheme.TargetAmount : g.TargetAmount;
-                var tiersList = scheme != null 
-                    ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                    : g.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-                bool isStoreGrpComm = isStoreGroup || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-                if (isStoreGrpComm)
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-
-                decimal relevantSales = 0;
-                if (isStoreGrpComm)
-                {
-                    relevantSales = CalculateStoreNetSales(groupOrders);
-                }
-                else
-                {
-                    var returnsAmount = groupOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                    relevantSales = basis == CommissionBasis.NetSales 
-                        ? groupOrders.Sum(o => o.TotalAmount) - returnsAmount
-                        : groupOrders.Sum(o => o.SubTotal) - returnsAmount;
-                }
-
-                decimal earnedGroupCommission = 0;
-
-                if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-                {
-                    if (type == CommissionType.PercentageOfSales)
-                    {
-                        earnedGroupCommission = relevantSales * (defaultRate / 100);
-                    }
-                    else if (type == CommissionType.FixedAmountPerItem)
-                    {
-                        int itemsCount;
-                        if (isStoreGrpComm)
-                        {
-                            itemsCount = CalculateStoreDeliveredItemsCount(groupOrders);
-                        }
-                        else
-                        {
-                            var orderIds = groupOrders.Select(o => o.Id).ToList();
-                            itemsCount = await _db.OrderItems
-                                .Where(oi => orderIds.Contains(oi.OrderId))
-                                .SumAsync(oi => oi.Quantity);
-                        }
-                        
-                        earnedGroupCommission = itemsCount * defaultRate;
-                    }
-                    else if (type == CommissionType.TieredPercentage)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                            {
-                                earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedGroupCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                    else if (type == CommissionType.TargetAchievementTiers)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                        var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                            {
-                                earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedGroupCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                }
-
-                var activeMembers = g.Members
-                    .Where(m => IsEmployeeEligibleForPayrollPeriod(m, startOfPeriod, endOfPeriodExclusive.AddDays(-1)))
-                    .ToList();
-                if (activeMembers.Any())
-                {
-                    var share = earnedGroupCommission / activeMembers.Count;
-                    foreach (var m in activeMembers)
-                    {
-                        employeeGroupCommissions[m.Id] = share;
-                    }
-                }
-            }
+            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly) ? (dto.ToDate ?? startOfPeriod).Date.AddDays(1) : startOfPeriod.AddMonths(1);
+            var commContext = await CommissionCalculator.LoadPeriodContextAsync(_db, startOfPeriod, endOfPeriodExclusive);
 
             foreach (var itemDto in dto.Items)
             {
@@ -1107,143 +580,16 @@ public class PayrollController : ControllerBase
                 var bonus = itemDto.BonusAmount;
                 var fixAll = itemDto.FixedAllowance;
 
-                // Calculate Commission
+                // Calculate Commission (respect explicit manual override including 0; only auto-calc when omitted/null)
                 decimal earnedCommission = itemDto.CommissionAmount ?? 0;
-                if (itemDto.CommissionAmount == null || itemDto.CommissionAmount == 0)
+                string? itemNotes = itemDto.Notes;
+                if (!itemDto.CommissionAmount.HasValue)
                 {
-                    if (employeeGroupCommissions.TryGetValue(emp.Id, out var groupComm))
+                    var commCalc = commContext.CalculateForEmployee(emp);
+                    earnedCommission = commCalc.EarnedCommission;
+                    if (string.IsNullOrWhiteSpace(itemNotes) && !string.IsNullOrEmpty(commCalc.AuditNote))
                     {
-                        earnedCommission = Math.Round(groupComm, 2);
-                    }
-                    else if (emp.CommissionSetting != null)
-                    {
-                        bool isStoreEmployee = IsStoreEmployee(emp);
-                        List<Order> empOrders;
-                        if (isStoreEmployee)
-                        {
-                            empOrders = orders.Where(o => 
-                                (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                                (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                                ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                            ).ToList();
-                        }
-                        else
-                        {
-                            empOrders = orders.Where(o => 
-                                o.SalesPersonId == emp.AppUserId || 
-                                o.SalesPersonId == emp.Id.ToString()
-                            ).ToList();
-                        }
-
-                        var scheme = emp.CommissionSetting.CommissionSchemeId != null 
-                            ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == emp.CommissionSetting.CommissionSchemeId)
-                            : null;
-
-                        var basis = scheme != null ? scheme.Basis : emp.CommissionSetting.Basis;
-                        var type = scheme != null ? scheme.Type : emp.CommissionSetting.Type;
-                        var defaultRate = scheme != null ? scheme.DefaultRate : emp.CommissionSetting.DefaultRate;
-                        var targetAmount = scheme != null ? scheme.TargetAmount : emp.CommissionSetting.TargetAmount;
-                        var tiersList = scheme != null 
-                            ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                            : emp.CommissionSetting.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-                        bool isStoreComm = isStoreEmployee || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-
-                        if (isStoreComm)
-                        {
-                            empOrders = orders.Where(o => 
-                                (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                                (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                                ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                            ).ToList();
-                        }
-
-                        empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, isStoreComm);
-                        decimal relevantSales = 0;
-                        if (isStoreComm)
-                        {
-                            empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, true);
-                    relevantSales = CalculateStoreNetSales(empOrders);
-                        }
-                        else
-                        {
-                            empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, false);
-                    var returnsAmount = empOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                            relevantSales = basis == CommissionBasis.NetSales 
-                                ? empOrders.Sum(o => o.TotalAmount) - returnsAmount
-                                : empOrders.Sum(o => o.SubTotal) - returnsAmount;
-                        }
-
-                        if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-                        {
-                            if (type == CommissionType.PercentageOfSales)
-                            {
-                                earnedCommission = relevantSales * (defaultRate / 100);
-                            }
-                            else if (type == CommissionType.FixedAmountPerItem)
-                            {
-                                int itemsCount;
-                                if (isStoreComm)
-                                {
-                                    itemsCount = CalculateStoreDeliveredItemsCount(empOrders);
-                                }
-                                else
-                                {
-                                    var orderIds = empOrders.Select(o => o.Id).ToList();
-                                    itemsCount = await _db.OrderItems
-                                        .Where(oi => orderIds.Contains(oi.OrderId))
-                                        .SumAsync(oi => oi.Quantity);
-                                }
-                                
-                                earnedCommission = itemsCount * defaultRate;
-                            }
-                            else if (type == CommissionType.TieredPercentage)
-                            {
-                                var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                                var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                                
-                                if (applicableTier != null)
-                                {
-                                    earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                                }
-                                else
-                                {
-                                    var lastTier = sortedTiers.LastOrDefault();
-                                    if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                                    {
-                                        earnedCommission = relevantSales * (lastTier.Rate / 100);
-                                    }
-                                    else
-                                    {
-                                        earnedCommission = relevantSales * (defaultRate / 100);
-                                    }
-                                }
-                            }
-                            else if (type == CommissionType.TargetAchievementTiers)
-                            {
-                                var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                                decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                                var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                                
-                                if (applicableTier != null)
-                                {
-                                    earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                                }
-                                else
-                                {
-                                    var lastTier = sortedTiers.LastOrDefault();
-                                    if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                                    {
-                                        earnedCommission = relevantSales * (lastTier.Rate / 100);
-                                    }
-                                    else
-                                    {
-                                        earnedCommission = relevantSales * (defaultRate / 100);
-                                    }
-                                }
-                            }
-                        }
-                        earnedCommission = Math.Round(earnedCommission, 2);
+                        itemNotes = commCalc.AuditNote;
                     }
                 }
 
@@ -1273,7 +619,7 @@ public class PayrollController : ControllerBase
                     OvertimeHours   = itemDto.OvertimeHours,
                     OvertimeAmount  = itemDto.OvertimeAmount,
                     CommissionAmount = earnedCommission,
-                    Notes           = itemDto.Notes,
+                    Notes           = itemNotes,
                     CreatedAt       = TimeHelper.GetEgyptTime()
                 });
             }
@@ -1345,172 +691,8 @@ public class PayrollController : ControllerBase
             {
                 startOfPeriod = new DateTime(dto.PeriodYear, dto.PeriodMonth, 1);
             }
-            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly && dto.ToDate.HasValue) ? dto.ToDate.Value.Date.AddDays(1) : startOfPeriod.AddMonths(1);
-            
-            var orders = await _db.Orders
-                .Include(o => o.Items)
-                .Where(o => o.Status != OrderStatus.Cancelled &&
-                    (
-                        (o.CreatedAt >= startOfPeriod && o.CreatedAt < endOfPeriodExclusive)
-                        ||
-                        ((o.Source == OrderSource.Website || o.BranchId == 5) &&
-                         (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                         (o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod &&
-                         (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    )
-                )
-                .ToListAsync();
-
-            var groups = await _db.CommissionGroups
-                .Include(g => g.Members)
-                .Include(g => g.Tiers)
-                .Include(g => g.CommissionScheme)
-                .ThenInclude(s => s != null ? s.Tiers : null)
-                .ToListAsync();
-
-            var employeeGroupCommissions = new Dictionary<int, decimal>();
-            foreach (var g in groups)
-            {
-                var memberUserIds = g.Members.Select(m => m.AppUserId).Where(id => !string.IsNullOrEmpty(id)).ToList();
-                var memberIds = g.Members.Select(m => m.Id.ToString()).ToList();
-                
-                bool isStoreGroup = IsStoreGroup(g);
-                List<Order> groupOrders;
-                if (isStoreGroup)
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-                else
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.SalesPersonId != null && memberUserIds.Contains(o.SalesPersonId)) || 
-                        (o.SalesPersonId != null && memberIds.Contains(o.SalesPersonId))
-                    ).ToList();
-                }
-                
-                var scheme = g.CommissionSchemeId != null 
-                    ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == g.CommissionSchemeId)
-                    : null;
-
-                var basis = scheme != null ? scheme.Basis : g.Basis;
-                var type = scheme != null ? scheme.Type : g.Type;
-                var defaultRate = scheme != null ? scheme.DefaultRate : g.DefaultRate;
-                var targetAmount = scheme != null ? scheme.TargetAmount : g.TargetAmount;
-                var tiersList = scheme != null 
-                    ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                    : g.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-                bool isStoreGrpComm = isStoreGroup || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-                if (isStoreGrpComm)
-                {
-                    groupOrders = orders.Where(o => 
-                        (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                        (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                        ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                    ).ToList();
-                }
-
-                decimal relevantSales = 0;
-                if (isStoreGrpComm)
-                {
-                    relevantSales = CalculateStoreNetSales(groupOrders);
-                }
-                else
-                {
-                    var returnsAmount = groupOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                    relevantSales = basis == CommissionBasis.NetSales 
-                        ? groupOrders.Sum(o => o.TotalAmount) - returnsAmount
-                        : groupOrders.Sum(o => o.SubTotal) - returnsAmount;
-                }
-
-                decimal earnedGroupCommission = 0;
-
-                if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-                {
-                    if (type == CommissionType.PercentageOfSales)
-                    {
-                        earnedGroupCommission = relevantSales * (defaultRate / 100);
-                    }
-                    else if (type == CommissionType.FixedAmountPerItem)
-                    {
-                        int itemsCount;
-                        if (isStoreGrpComm)
-                        {
-                            itemsCount = CalculateStoreDeliveredItemsCount(groupOrders);
-                        }
-                        else
-                        {
-                            var orderIds = groupOrders.Select(o => o.Id).ToList();
-                            itemsCount = await _db.OrderItems
-                                .Where(oi => orderIds.Contains(oi.OrderId))
-                                .SumAsync(oi => oi.Quantity);
-                        }
-                        
-                        earnedGroupCommission = itemsCount * defaultRate;
-                    }
-                    else if (type == CommissionType.TieredPercentage)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                            {
-                                earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedGroupCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                    else if (type == CommissionType.TargetAchievementTiers)
-                    {
-                        var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                        decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                        var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                        
-                        if (applicableTier != null)
-                        {
-                            earnedGroupCommission = relevantSales * (applicableTier.Rate / 100);
-                        }
-                        else
-                        {
-                            var lastTier = sortedTiers.LastOrDefault();
-                            if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                            {
-                                earnedGroupCommission = relevantSales * (lastTier.Rate / 100);
-                            }
-                            else
-                            {
-                                earnedGroupCommission = relevantSales * (defaultRate / 100);
-                            }
-                        }
-                    }
-                }
-
-                var activeMembers = g.Members
-                    .Where(m => IsEmployeeEligibleForPayrollPeriod(m, startOfPeriod, endOfPeriodExclusive.AddDays(-1)))
-                    .ToList();
-                if (activeMembers.Any())
-                {
-                    var share = earnedGroupCommission / activeMembers.Count;
-                    foreach (var m in activeMembers)
-                    {
-                        employeeGroupCommissions[m.Id] = share;
-                    }
-                }
-            }
+            var endOfPeriodExclusive = (dto.PeriodType != PayrollRunType.Monthly) ? (dto.ToDate ?? startOfPeriod).Date.AddDays(1) : startOfPeriod.AddMonths(1);
+            var commContext = await CommissionCalculator.LoadPeriodContextAsync(_db, startOfPeriod, endOfPeriodExclusive);
 
             foreach (var itemDto in dto.Items)
             {
@@ -1527,143 +709,16 @@ public class PayrollController : ControllerBase
                 var bonus = itemDto.BonusAmount;
                 var fixAll = itemDto.FixedAllowance;
 
-                // Calculate Commission
+                // Calculate Commission (respect explicit manual override including 0; only auto-calc when omitted/null)
                 decimal earnedCommission = itemDto.CommissionAmount ?? 0;
-                if (itemDto.CommissionAmount == null || itemDto.CommissionAmount == 0)
+                string? itemNotes = itemDto.Notes;
+                if (!itemDto.CommissionAmount.HasValue)
                 {
-                    if (employeeGroupCommissions.TryGetValue(emp.Id, out var groupComm))
+                    var commCalc = commContext.CalculateForEmployee(emp);
+                    earnedCommission = commCalc.EarnedCommission;
+                    if (string.IsNullOrWhiteSpace(itemNotes) && !string.IsNullOrEmpty(commCalc.AuditNote))
                     {
-                        earnedCommission = Math.Round(groupComm, 2);
-                    }
-                    else if (emp.CommissionSetting != null)
-                    {
-                        bool isStoreEmployee = IsStoreEmployee(emp);
-                        List<Order> empOrders;
-                        if (isStoreEmployee)
-                        {
-                            empOrders = orders.Where(o => 
-                                (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                                (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                                ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                            ).ToList();
-                        }
-                        else
-                        {
-                            empOrders = orders.Where(o => 
-                                o.SalesPersonId == emp.AppUserId || 
-                                o.SalesPersonId == emp.Id.ToString()
-                            ).ToList();
-                        }
-
-                        var scheme = emp.CommissionSetting.CommissionSchemeId != null 
-                            ? await _db.CommissionSchemes.Include(s => s.Tiers).FirstOrDefaultAsync(s => s.Id == emp.CommissionSetting.CommissionSchemeId)
-                            : null;
-
-                        var basis = scheme != null ? scheme.Basis : emp.CommissionSetting.Basis;
-                        var type = scheme != null ? scheme.Type : emp.CommissionSetting.Type;
-                        var defaultRate = scheme != null ? scheme.DefaultRate : emp.CommissionSetting.DefaultRate;
-                        var targetAmount = scheme != null ? scheme.TargetAmount : emp.CommissionSetting.TargetAmount;
-                        var tiersList = scheme != null 
-                            ? scheme.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList() 
-                            : emp.CommissionSetting.Tiers.Select(t => new { t.MinAmount, t.MaxAmount, t.Rate }).ToList();
-
-                        bool isStoreComm = isStoreEmployee || basis == CommissionBasis.OnlineStoreDeliveredNetSales;
-
-                        if (isStoreComm)
-                        {
-                            empOrders = orders.Where(o => 
-                                (o.Source == OrderSource.Website || o.BranchId == 5) &&
-                                (o.Status == OrderStatus.Delivered || o.Status == OrderStatus.PartiallyReturned) &&
-                                ((o.ActualDeliveryDate ?? o.CreatedAt) >= startOfPeriod && (o.ActualDeliveryDate ?? o.CreatedAt) < endOfPeriodExclusive)
-                            ).ToList();
-                        }
-
-                        empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, isStoreComm);
-                        decimal relevantSales = 0;
-                        if (isStoreComm)
-                        {
-                            empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, true);
-                    relevantSales = CalculateStoreNetSales(empOrders);
-                        }
-                        else
-                        {
-                            empOrders = FilterEmployeeOrdersForServiceWindow(orders, emp, startOfPeriod, endOfPeriodExclusive, false);
-                    var returnsAmount = empOrders.Sum(o => o.Status == OrderStatus.Returned ? o.TotalAmount : o.Items.Sum(i => i.Quantity > 0 ? (i.TotalPrice / i.Quantity) * i.ReturnedQuantity : 0));
-                            relevantSales = basis == CommissionBasis.NetSales 
-                                ? empOrders.Sum(o => o.TotalAmount) - returnsAmount
-                                : empOrders.Sum(o => o.SubTotal) - returnsAmount;
-                        }
-
-                        if (type == CommissionType.TargetAchievementTiers || relevantSales >= targetAmount)
-                        {
-                            if (type == CommissionType.PercentageOfSales)
-                            {
-                                earnedCommission = relevantSales * (defaultRate / 100);
-                            }
-                            else if (type == CommissionType.FixedAmountPerItem)
-                            {
-                                int itemsCount;
-                                if (isStoreComm)
-                                {
-                                    itemsCount = CalculateStoreDeliveredItemsCount(empOrders);
-                                }
-                                else
-                                {
-                                    var orderIds = empOrders.Select(o => o.Id).ToList();
-                                    itemsCount = await _db.OrderItems
-                                        .Where(oi => orderIds.Contains(oi.OrderId))
-                                        .SumAsync(oi => oi.Quantity);
-                                }
-                                
-                                earnedCommission = itemsCount * defaultRate;
-                            }
-                            else if (type == CommissionType.TieredPercentage)
-                            {
-                                var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                                var applicableTier = sortedTiers.LastOrDefault(t => relevantSales >= t.MinAmount && relevantSales <= t.MaxAmount);
-                                
-                                if (applicableTier != null)
-                                {
-                                    earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                                }
-                                else
-                                {
-                                    var lastTier = sortedTiers.LastOrDefault();
-                                    if (lastTier != null && relevantSales > lastTier.MaxAmount)
-                                    {
-                                        earnedCommission = relevantSales * (lastTier.Rate / 100);
-                                    }
-                                    else
-                                    {
-                                        earnedCommission = relevantSales * (defaultRate / 100);
-                                    }
-                                }
-                            }
-                            else if (type == CommissionType.TargetAchievementTiers)
-                            {
-                                var sortedTiers = tiersList.OrderBy(t => t.MinAmount).ToList();
-                                decimal achievementPercentage = targetAmount > 0 ? (relevantSales / targetAmount) * 100 : 0;
-                                var applicableTier = sortedTiers.LastOrDefault(t => achievementPercentage >= t.MinAmount && achievementPercentage <= t.MaxAmount);
-                                
-                                if (applicableTier != null)
-                                {
-                                    earnedCommission = relevantSales * (applicableTier.Rate / 100);
-                                }
-                                else
-                                {
-                                    var lastTier = sortedTiers.LastOrDefault();
-                                    if (lastTier != null && achievementPercentage > lastTier.MaxAmount)
-                                    {
-                                        earnedCommission = relevantSales * (lastTier.Rate / 100);
-                                    }
-                                    else
-                                    {
-                                        earnedCommission = relevantSales * (defaultRate / 100);
-                                    }
-                                }
-                            }
-                        }
-                        earnedCommission = Math.Round(earnedCommission, 2);
+                        itemNotes = commCalc.AuditNote;
                     }
                 }
 
@@ -1693,7 +748,7 @@ public class PayrollController : ControllerBase
                     OvertimeHours   = itemDto.OvertimeHours,
                     OvertimeAmount  = itemDto.OvertimeAmount,
                     CommissionAmount = earnedCommission,
-                    Notes           = itemDto.Notes,
+                    Notes           = itemNotes,
                     CreatedAt       = TimeHelper.GetEgyptTime()
                 });
             }
@@ -1833,7 +888,7 @@ public class PayrollController : ControllerBase
                 var employeeCC = item.Employee?.BranchId == 5 ? OrderSource.Website : (item.Employee?.CostCenter ?? OrderSource.General);
                 var employeeBranchId = item.Employee?.BranchId;
 
-                // Accrued Salaries gets the net amount due (صافي المستحق)
+                // Accrued Salaries gets the net amount due (ØµØ§ÙÙŠ Ø§Ù„Ù…Ø³ØªØ­Ù‚)
                 if (item.NetPayable > 0)
                 {
                     je.Lines.Add(new JournalLine
@@ -1861,7 +916,7 @@ public class PayrollController : ControllerBase
                     });
                 }
 
-                // Employee Advances is credited directly for advance repayments (سلف موظفين)
+                // Employee Advances is credited directly for advance repayments (Ø³Ù„Ù Ù…ÙˆØ¸ÙÙŠÙ†)
                 if (item.AdvanceDeducted > 0)
                 {
                     je.Lines.Add(new JournalLine
@@ -1944,7 +999,7 @@ public class PayrollController : ControllerBase
         var itemsToPay = run.Items.Where(i => (i.NetPayable - i.PaidAmount) > 0).ToList();
         if (!itemsToPay.Any())
         {
-            return BadRequest(new { message = "تم صرف كافة الرواتب في هذا المسير بالفعل." });
+            return BadRequest(new { message = "ØªÙ… ØµØ±Ù ÙƒØ§ÙØ© Ø§Ù„Ø±ÙˆØ§ØªØ¨ ÙÙŠ Ù‡Ø°Ø§ Ø§Ù„Ù…Ø³ÙŠØ± Ø¨Ø§Ù„ÙØ¹Ù„." });
         }
 
         var jeNo = await _seq.NextAsync("JE");
@@ -2017,7 +1072,7 @@ public class PayrollController : ControllerBase
     public async Task<IActionResult> PayPartial(int id, [FromBody] PayPartialPayrollDto dto)
     {
         if (dto.Items == null || !dto.Items.Any())
-            return BadRequest(new { message = "يجب اختيار موظف واحد على الأقل للصرف." });
+            return BadRequest(new { message = "ÙŠØ¬Ø¨ Ø§Ø®ØªÙŠØ§Ø± Ù…ÙˆØ¸Ù ÙˆØ§Ø­Ø¯ Ø¹Ù„Ù‰ Ø§Ù„Ø£Ù‚Ù„ Ù„Ù„ØµØ±Ù." });
 
         var run = await _db.PayrollRuns
             .Include(p => p.Items).ThenInclude(i => i.Employee)
@@ -2034,7 +1089,7 @@ public class PayrollController : ControllerBase
             .ToList();
 
         if (!itemsToPay.Any())
-            return BadRequest(new { message = "لا توجد بنود صالحة للصرف. ربما تم صرف هذه البنود مسبقاً." });
+            return BadRequest(new { message = "Ù„Ø§ ØªÙˆØ¬Ø¯ Ø¨Ù†ÙˆØ¯ ØµØ§Ù„Ø­Ø© Ù„Ù„ØµØ±Ù. Ø±Ø¨Ù…Ø§ ØªÙ… ØµØ±Ù Ù‡Ø°Ù‡ Ø§Ù„Ø¨Ù†ÙˆØ¯ Ù…Ø³Ø¨Ù‚Ø§Ù‹." });
 
         // Create a dictionary for quick lookup of amount to pay
         var amountMap = dto.Items.ToDictionary(x => x.ItemId, x => x.AmountToPay);
@@ -2044,13 +1099,13 @@ public class PayrollController : ControllerBase
         {
             if (!amountMap.TryGetValue(item.Id, out var amountToPay) || amountToPay <= 0)
             {
-                return BadRequest(new { message = $"يجب تحديد مبلغ صرف صالح أكبر من الصفر للموظف {item.Employee?.Name}." });
+                return BadRequest(new { message = $"ÙŠØ¬Ø¨ ØªØ­Ø¯ÙŠØ¯ Ù…Ø¨Ù„Øº ØµØ±Ù ØµØ§Ù„Ø­ Ø£ÙƒØ¨Ø± Ù…Ù† Ø§Ù„ØµÙØ± Ù„Ù„Ù…ÙˆØ¸Ù {item.Employee?.Name}." });
             }
 
             var remaining = item.NetPayable - item.PaidAmount;
             if (amountToPay > remaining)
             {
-                return BadRequest(new { message = $"المبلغ المحدد للصرف ({amountToPay}) يتجاوز المتبقي للموظف {item.Employee?.Name} وهو ({remaining})." });
+                return BadRequest(new { message = $"Ø§Ù„Ù…Ø¨Ù„Øº Ø§Ù„Ù…Ø­Ø¯Ø¯ Ù„Ù„ØµØ±Ù ({amountToPay}) ÙŠØªØ¬Ø§ÙˆØ² Ø§Ù„Ù…ØªØ¨Ù‚ÙŠ Ù„Ù„Ù…ÙˆØ¸Ù {item.Employee?.Name} ÙˆÙ‡Ùˆ ({remaining})." });
             }
         }
 
@@ -2070,14 +1125,14 @@ public class PayrollController : ControllerBase
             Type            = JournalEntryType.PaymentVoucher,
             Status          = JournalEntryStatus.Posted,
             Description     = _t.Get("HR.PayrollPaymentDescription", run.PayrollNumber, run.PeriodMonth, run.PeriodYear)
-                              + $" ({(dto.Notes?.Trim() ?? (itemsToPay.Count == 1 ? itemsToPay[0].Employee?.Name ?? "" : $"{itemsToPay.Count} موظفين"))})",
+                              + $" ({(dto.Notes?.Trim() ?? (itemsToPay.Count == 1 ? itemsToPay[0].Employee?.Name ?? "" : $"{itemsToPay.Count} Ù…ÙˆØ¸ÙÙŠÙ†"))})",
             Reference       = $"{run.PayrollNumber}-PAY-{jeNo}",
             CreatedByUserId = UserId,
             CreatedAt       = now,
             Lines           = new List<JournalLine>()
         };
 
-        // 1. مدين: رواتب مستحقة (تصفية الالتزام) — لكل موظف منفرداً بالمبلغ المصروف له
+        // 1. Ù…Ø¯ÙŠÙ†: Ø±ÙˆØ§ØªØ¨ Ù…Ø³ØªØ­Ù‚Ø© (ØªØµÙÙŠØ© Ø§Ù„Ø§Ù„ØªØ²Ø§Ù…) â€” Ù„ÙƒÙ„ Ù…ÙˆØ¸Ù Ù…Ù†ÙØ±Ø¯Ø§Ù‹ Ø¨Ø§Ù„Ù…Ø¨Ù„Øº Ø§Ù„Ù…ØµØ±ÙˆÙ Ù„Ù‡
         foreach (var item in itemsToPay)
         {
             var amountToPay = amountMap[item.Id];
@@ -2095,7 +1150,7 @@ public class PayrollController : ControllerBase
             });
         }
 
-        // 2. دائن: الخزينة/البنك — إجمالي الصرف الجزئي
+        // 2. Ø¯Ø§Ø¦Ù†: Ø§Ù„Ø®Ø²ÙŠÙ†Ø©/Ø§Ù„Ø¨Ù†Ùƒ â€” Ø¥Ø¬Ù…Ø§Ù„ÙŠ Ø§Ù„ØµØ±Ù Ø§Ù„Ø¬Ø²Ø¦ÙŠ
         payJe.Lines.Add(new JournalLine
         {
             AccountId   = cashAcc.Id,
@@ -2107,7 +1162,7 @@ public class PayrollController : ControllerBase
         _db.JournalEntries.Add(payJe);
         await _db.SaveChangesAsync();
 
-        // علّم البنود المدفوعة وتحديث القيمة المصروفة
+        // Ø¹Ù„Ù‘Ù… Ø§Ù„Ø¨Ù†ÙˆØ¯ Ø§Ù„Ù…Ø¯ÙÙˆØ¹Ø© ÙˆØªØ­Ø¯ÙŠØ« Ø§Ù„Ù‚ÙŠÙ…Ø© Ø§Ù„Ù…ØµØ±ÙˆÙØ©
         foreach (var item in itemsToPay)
         {
             var amountToPay = amountMap[item.Id];
@@ -2120,7 +1175,7 @@ public class PayrollController : ControllerBase
             item.PaymentJournalEntryId = payJe.Id;
         }
 
-        // إذا كل البنود تم صرفها → المسير ينتقل لـ Paid
+        // Ø¥Ø°Ø§ ÙƒÙ„ Ø§Ù„Ø¨Ù†ÙˆØ¯ ØªÙ… ØµØ±ÙÙ‡Ø§ â†’ Ø§Ù„Ù…Ø³ÙŠØ± ÙŠÙ†ØªÙ‚Ù„ Ù„Ù€ Paid
         bool allPaid = run.Items.All(i => i.IsPaid || i.NetPayable <= 0);
         if (allPaid)
         {
@@ -2182,7 +1237,7 @@ public class PayrollController : ControllerBase
             {
                 var advances = await _db.EmployeeAdvances
                     .Where(a => a.EmployeeId == item.EmployeeId && a.DeductedAmount > 0)
-                    .OrderByDescending(a => a.AdvanceDate) // عكس الحركات من الأحدث للأقدم
+                    .OrderByDescending(a => a.AdvanceDate) // Ø¹ÙƒØ³ Ø§Ù„Ø­Ø±ÙƒØ§Øª Ù…Ù† Ø§Ù„Ø£Ø­Ø¯Ø« Ù„Ù„Ø£Ù‚Ø¯Ù…
                     .ToListAsync();
 
                 var toRestore = item.AdvanceDeducted;
@@ -2307,7 +1362,7 @@ public class PayrollController : ControllerBase
         run.TotalAdvancesDeducted, run.TotalNetPayable, (int)run.Status, run.Notes,
         run.JournalEntryId, run.PaymentJournalEntryId, run.CreatedAt,
         run.Items.Select(i => new PayrollItemDto(
-            i.Id, i.EmployeeId, i.Employee?.Name ?? "موظف محذوف", i.Employee?.EmployeeNumber ?? "",
+            i.Id, i.EmployeeId, i.Employee?.Name ?? "Ù…ÙˆØ¸Ù Ù…Ø­Ø°ÙˆÙ", i.Employee?.EmployeeNumber ?? "",
             i.Employee?.JobTitle, i.Employee?.Department?.Name,
             i.BasicSalary, i.TransportationAllowance, i.CommunicationAllowance, i.BonusAmount,
             i.FixedAllowance,

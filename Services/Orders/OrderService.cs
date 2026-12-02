@@ -2039,6 +2039,7 @@ public class OrderService : IOrderService
                     if (order.Status == OrderStatus.Returned || order.Status == OrderStatus.PartiallyReturned)
                     {
                         order.Status = OrderStatus.Delivered;
+                        order.ActualDeliveryDate ??= TimeHelper.GetEgyptTime();
                     }
                 }
                 else if (order.Items.Any(i => i.ReturnedQuantity > 0) && order.Items.Any(i => i.ReturnedQuantity < i.Quantity))

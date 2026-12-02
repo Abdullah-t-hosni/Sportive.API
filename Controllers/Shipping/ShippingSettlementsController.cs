@@ -1504,6 +1504,8 @@ public class ShippingSettlementsController : ControllerBase
                         if (matchedOrder.Status != OrderStatus.Delivered)
                         {
                             matchedOrder.Status = OrderStatus.Delivered;
+                            matchedOrder.ActualDeliveryDate ??= now;
+                            matchedOrder.UpdatedAt = now;
                             updatedStatusCount++;
                         }
                         if (cod > 0 && Math.Abs(matchedOrder.TotalAmount - cod) > 0.01m)
@@ -1675,6 +1677,8 @@ public class ShippingSettlementsController : ControllerBase
                         if (matchedOrder.Status != OrderStatus.Delivered)
                         {
                             matchedOrder.Status = OrderStatus.Delivered;
+                            matchedOrder.ActualDeliveryDate ??= now;
+                            matchedOrder.UpdatedAt = now;
                             updatedStatusCount++;
                         }
                         // DO NOT MARK AS SETTLED YET!
