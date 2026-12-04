@@ -94,7 +94,9 @@ public static class CourierSettlementRepairHelper
 
             string effectiveRef = reference.StartsWith("RTN-CHILD:", StringComparison.OrdinalIgnoreCase)
                 ? reference.Substring("RTN-CHILD:".Length)
-                : reference;
+                : reference.StartsWith("PARENT-SETTLED:", StringComparison.OrdinalIgnoreCase)
+                    ? reference.Substring("PARENT-SETTLED:".Length)
+                    : reference;
 
             if (!effectiveRef.StartsWith("SETTLE-", StringComparison.OrdinalIgnoreCase))
                 return true; // Historical bulk settlement marker
@@ -123,7 +125,11 @@ public static class CourierSettlementRepairHelper
                 (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier &&
                  (o.OrderNumber.EndsWith("-RTN") ||
                   returnStatuses.Contains(o.Status) ||
-                  (int)o.Status == 11)))
+                  (int)o.Status == 11))
+                ||
+                ((!o.IsSettledWithCourier || !o.IsReturnSettledWithCourier) &&
+                 o.Status != OrderStatus.Cancelled &&
+                 o.OrderNumber.EndsWith("-RTN")))
             .ToListAsync();
 
         if (candidateOrders.Count == 0)
@@ -149,6 +155,35 @@ public static class CourierSettlementRepairHelper
                 foreach (var r in matches)
                 {
                     settledRtnByNumber[r.OrderNumber] = r;
+                }
+            }
+        }
+
+        var childRtnParentNamesToCheck = candidateOrders
+            .Where(o => (!o.IsSettledWithCourier || !o.IsReturnSettledWithCourier) &&
+                        o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
+                        o.OrderNumber.Length > 4)
+            .Select(o => o.OrderNumber[..^4])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var settledParentByNumber = new Dictionary<string, Order>(StringComparer.OrdinalIgnoreCase);
+        if (childRtnParentNamesToCheck.Count > 0)
+        {
+            foreach (var chunk in childRtnParentNamesToCheck.Chunk(500))
+            {
+                var list = chunk.ToList();
+                var matches = await db.Orders
+                    .AsNoTracking()
+                    .Where(p => p.Status != OrderStatus.Cancelled &&
+                                p.IsSettledWithCourier &&
+                                p.IsReturnSettledWithCourier &&
+                                list.Contains(p.OrderNumber))
+                    .ToListAsync();
+
+                foreach (var p in matches)
+                {
+                    settledParentByNumber[p.OrderNumber] = p;
                 }
             }
         }
@@ -236,6 +271,21 @@ public static class CourierSettlementRepairHelper
                 }
             }
 
+            // Rule 4: Close unsettled -RTN shadow order when its parent order already has an active return settlement
+            if ((!o.IsSettledWithCourier || !o.IsReturnSettledWithCourier) &&
+                o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
+                o.OrderNumber.Length > 4 &&
+                settledParentByNumber.TryGetValue(o.OrderNumber[..^4], out var settledParent))
+            {
+                string? parentRetRef = !string.IsNullOrWhiteSpace(settledParent.ReturnCourierSettlementReference)
+                    ? settledParent.ReturnCourierSettlementReference
+                    : settledParent.CourierSettlementReference;
+
+                bool parentHasActiveReturn = string.IsNullOrWhiteSpace(parentRetRef) || HasActiveSettlement(parentRetRef);
+                if (parentHasActiveReturn && SyncChildRtnFromSettledParent(o, settledParent, o.UpdatedAt ?? o.CreatedAt))
+                    changed = true;
+            }
+
             if (changed)
                 repairedCount++;
         }
@@ -246,5 +296,46 @@ public static class CourierSettlementRepairHelper
         }
 
         return repairedCount;
+    }
+
+    /// <summary>
+    /// Propagates a parent order's completed delivery+return settlement flags to its shadow -RTN record
+    /// without altering any JournalEntries.
+    /// </summary>
+    public static bool SyncChildRtnFromSettledParent(Order childRtn, Order settledParent, DateTime? fallbackDate = null)
+    {
+        if (!settledParent.IsSettledWithCourier || !settledParent.IsReturnSettledWithCourier)
+            return false;
+
+        string? parentRetRef = !string.IsNullOrWhiteSpace(settledParent.ReturnCourierSettlementReference)
+            ? settledParent.ReturnCourierSettlementReference
+            : settledParent.CourierSettlementReference;
+        string? rawParentRef = parentRetRef != null && parentRetRef.StartsWith("RTN-CHILD:", StringComparison.OrdinalIgnoreCase)
+            ? parentRetRef.Substring("RTN-CHILD:".Length)
+            : parentRetRef;
+        string? markerRef = !string.IsNullOrWhiteSpace(rawParentRef)
+            ? (rawParentRef.StartsWith("PARENT-SETTLED:", StringComparison.OrdinalIgnoreCase) ? rawParentRef : $"PARENT-SETTLED:{rawParentRef}")
+            : null;
+        DateTime? retDate = settledParent.ReturnCourierSettlementDate ?? settledParent.CourierSettlementDate ?? fallbackDate ?? childRtn.UpdatedAt ?? childRtn.CreatedAt;
+
+        bool changed = false;
+        if (!childRtn.IsSettledWithCourier)
+        {
+            childRtn.IsSettledWithCourier = true;
+            childRtn.CourierSettlementDate ??= retDate;
+            childRtn.CourierSettlementReference ??= markerRef;
+            changed = true;
+        }
+        if (!childRtn.IsReturnSettledWithCourier)
+        {
+            childRtn.IsReturnSettledWithCourier = true;
+            childRtn.ReturnCourierSettlementDate ??= retDate;
+            childRtn.ReturnCourierSettlementReference ??= markerRef;
+            changed = true;
+        }
+        if (!childRtn.ReturnActualDeliveryCost.HasValue || childRtn.ReturnActualDeliveryCost.Value == 0)
+            childRtn.ReturnActualDeliveryCost = settledParent.ReturnActualDeliveryCost ?? childRtn.ActualDeliveryCost;
+
+        return changed;
     }
 }

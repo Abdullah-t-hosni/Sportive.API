@@ -88,13 +88,19 @@ public class ShippingSettlementsController : ControllerBase
         if (statusFilter == "pending")
         {
             // إما طلب لم يُسوّى مطلقاً، أو طلب تم تسليم وتسوية توصيله سابقاً ثم أصبح مرتجعاً ولم تتم تسوية مرتجعه بعد
-            // استبعاد الطلب الأصلي إذا كان له سجل مرتجع مستقل (-RTN) لمنع تكرار الظهور أو التعليق بعد تسوية -RTN
-            q = q.Where(o => o.IsSettledWithCourier == false || 
-                             (o.IsSettledWithCourier == true &&
-                              o.IsReturnSettledWithCourier == false &&
-                              !o.OrderNumber.EndsWith("-RTN") &&
-                              (returnStatuses.Contains(o.Status) || (int)o.Status == 11) &&
-                              !_db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN")));
+            // استبعاد الطلب الأصلي إذا كان له سجل مرتجع مستقل (-RTN)، واستبعاد سجل -RTN إذا كان طلبه الأصلي غير مسوّى توصيل بعد أو مسوّى المرتجع بالفعل
+            q = q.Where(o =>
+                (o.IsSettledWithCourier == false &&
+                 !(o.OrderNumber.EndsWith("-RTN") &&
+                   _db.Orders.Any(p => p.Status != OrderStatus.Cancelled &&
+                                       p.OrderNumber + "-RTN" == o.OrderNumber &&
+                                       (!p.IsSettledWithCourier || p.IsReturnSettledWithCourier))))
+                ||
+                (o.IsSettledWithCourier == true &&
+                 o.IsReturnSettledWithCourier == false &&
+                 !o.OrderNumber.EndsWith("-RTN") &&
+                 (returnStatuses.Contains(o.Status) || (int)o.Status == 11) &&
+                 !_db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN")));
         }
         else if (statusFilter == "settled")
         {
@@ -125,7 +131,8 @@ public class ShippingSettlementsController : ControllerBase
                 IsSettledWithCourier = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier) ? false : o.IsSettledWithCourier,
                 o.CourierSettlementDate,
                 o.CourierSettlementReference,
-                IsReturnSettlement = o.IsSettledWithCourier && !o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11),
+                IsReturnSettlement = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))
+                                     || (o.OrderNumber.EndsWith("-RTN") && o.TotalAmount == 0),
                 Status = o.Status.ToString(),
                 PaymentMethod = o.PaymentMethod.ToString()
             })
@@ -255,6 +262,20 @@ public class ShippingSettlementsController : ControllerBase
             // 🔒 NEVER overwrite or un-settle orders that are already settled with accounting entries
             if (hasDeliverySettlement && (hasReturnSettlement || !isReturnInSheet))
                 continue;
+
+            // If this is a -RTN shadow order whose parent already closed both delivery & return settlement, sync and skip
+            if (order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && order.OrderNumber.Length > 4)
+            {
+                string parentNum = order.OrderNumber[..^4];
+                candidateByNumber.TryGetValue(parentNum, out var parentOrder);
+                parentOrder ??= await _db.Orders.AsNoTracking().FirstOrDefaultAsync(p => p.OrderNumber == parentNum && p.Status != OrderStatus.Cancelled);
+                if (parentOrder != null && parentOrder.IsSettledWithCourier && parentOrder.IsReturnSettledWithCourier)
+                {
+                    if (CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(order, parentOrder, egyptNow))
+                        preparedCount++;
+                    continue;
+                }
+            }
 
             // If order is delivery-settled and sheet reports a return, create/update -RTN child instead of corrupting parent flags
             if (isReturnInSheet && hasDeliverySettlement && !order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
@@ -389,6 +410,35 @@ public class ShippingSettlementsController : ControllerBase
                         (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
             .ToListAsync();
 
+        var rtnCandidates = orders
+            .Where(o => !o.IsSettledWithCourier && o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.OrderNumber.Length > 4)
+            .ToList();
+        if (rtnCandidates.Count > 0)
+        {
+            var parentNums = rtnCandidates.Select(r => r.OrderNumber[..^4]).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var settledParentsMap = await _db.Orders
+                .AsNoTracking()
+                .Where(p => p.Status != OrderStatus.Cancelled && p.IsSettledWithCourier && p.IsReturnSettledWithCourier && parentNums.Contains(p.OrderNumber))
+                .ToDictionaryAsync(p => p.OrderNumber, StringComparer.OrdinalIgnoreCase);
+
+            bool healedAny = false;
+            foreach (var r in rtnCandidates)
+            {
+                if (settledParentsMap.TryGetValue(r.OrderNumber[..^4], out var sp) &&
+                    CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(r, sp, TimeHelper.GetEgyptTime()))
+                {
+                    healedAny = true;
+                    orders.Remove(r);
+                }
+            }
+            if (healedAny && !orders.Any())
+            {
+                await _db.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return BadRequest("تم تسوية مرتجعات هذه الطلبات مسبقاً على الطلبات الأصلية، وتم إغلاق السجلات المعلقة تلقائياً.");
+            }
+        }
+
         if (!orders.Any())
             return BadRequest("لا توجد طلبات متاحة للتسوية أو تم تسويتها مسبقاً.");
 
@@ -517,6 +567,25 @@ public class ShippingSettlementsController : ControllerBase
                 p.ReturnCourierSettlementReference = $"RTN-CHILD:{collectionRef}";
                 if ((!p.ReturnActualDeliveryCost.HasValue || p.ReturnActualDeliveryCost.Value == 0) && matchingRtn != null)
                     p.ReturnActualDeliveryCost = matchingRtn.ActualDeliveryCost;
+            }
+        }
+
+        // وبالمثل: إذا شملت التسوية طلبات أصلية أُغلقت تسوية مرتجعها، أغلق أيضاً أي سجل -RTN تابع لها لمنع بقائه معلقاً
+        var settledParentChildRtnNumbers = orders
+            .Where(o => !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.IsSettledWithCourier && o.IsReturnSettledWithCourier)
+            .Select(o => o.OrderNumber + "-RTN")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (settledParentChildRtnNumbers.Count > 0)
+        {
+            var pendingChildRtns = await _db.Orders
+                .Where(r => r.Status != OrderStatus.Cancelled && (!r.IsSettledWithCourier || !r.IsReturnSettledWithCourier) && settledParentChildRtnNumbers.Contains(r.OrderNumber))
+                .ToListAsync();
+            foreach (var childRtn in pendingChildRtns)
+            {
+                var matchingParent = orders.FirstOrDefault(p => childRtn.OrderNumber.Equals(p.OrderNumber + "-RTN", StringComparison.OrdinalIgnoreCase));
+                if (matchingParent != null)
+                    CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(childRtn, matchingParent, TimeHelper.GetEgyptTime());
             }
         }
 
@@ -1139,6 +1208,31 @@ public class ShippingSettlementsController : ControllerBase
                     p.ReturnCourierSettlementReference = null;
                 }
             }
+
+            // Symmetrically reopen -RTN shadow orders whose parent return settlement shared this batch ref
+            var unsettledParentRtnNames = unsettledOrdersInGroup
+                .Where(o => !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && !o.IsReturnSettledWithCourier)
+                .Select(o => o.OrderNumber + "-RTN")
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (unsettledParentRtnNames.Count > 0)
+            {
+                string parentMarkerRef = $"PARENT-SETTLED:{refKey}";
+                var linkedChildRtns = await _db.Orders
+                    .Where(r => unsettledParentRtnNames.Contains(r.OrderNumber) &&
+                                (r.CourierSettlementReference == refKey || r.CourierSettlementReference == parentMarkerRef ||
+                                 r.ReturnCourierSettlementReference == refKey || r.ReturnCourierSettlementReference == parentMarkerRef))
+                    .ToListAsync();
+                foreach (var r in linkedChildRtns)
+                {
+                    r.IsSettledWithCourier = false;
+                    r.CourierSettlementDate = null;
+                    r.CourierSettlementReference = null;
+                    r.IsReturnSettledWithCourier = false;
+                    r.ReturnCourierSettlementDate = null;
+                    r.ReturnCourierSettlementReference = null;
+                }
+            }
         }
 
         await _db.SaveChangesAsync();
@@ -1284,8 +1378,16 @@ public class ShippingSettlementsController : ControllerBase
 
                         if (foundCost > 0)
                         {
-                            order.ActualDeliveryCost = Math.Round(foundCost, 2);
-                            successCount++;
+                            if (order.IsSettledWithCourier && !order.IsReturnSettledWithCourier)
+                            {
+                                order.ReturnActualDeliveryCost = Math.Round(foundCost, 2);
+                                successCount++;
+                            }
+                            else if (!order.IsSettledWithCourier)
+                            {
+                                order.ActualDeliveryCost = Math.Round(foundCost, 2);
+                                successCount++;
+                            }
                         }
                     }
                     else
@@ -1372,6 +1474,12 @@ public class ShippingSettlementsController : ControllerBase
             o.IsSettledWithCourier = true;
             o.CourierSettlementDate = now;
             o.CourierSettlementReference = refStr;
+            if (validStatuses.Contains(o.Status) && o.Status != OrderStatus.Delivered || o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
+            {
+                o.IsReturnSettledWithCourier = true;
+                o.ReturnCourierSettlementDate = now;
+                o.ReturnCourierSettlementReference = refStr;
+            }
             count++;
         }
 
@@ -1577,9 +1685,9 @@ public class ShippingSettlementsController : ControllerBase
                     if (matchedOrder.IsSettledWithCourier && matchedOrder.IsReturnSettledWithCourier)
                         continue;
 
-                    // إذا كان الطلب تم تسليمه أو تسويته مسبقاً كتوصيل، لا نلغي التسوية الأولى بل ننشئ تسوية مرتجع منفصلة
+                    // إذا كان الطلب قد سُوّي توصيله مسبقاً، لا نلغي التسوية الأولى بل ننشئ تسوية مرتجع منفصلة
                     if (!matchedOrder.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
-                        (matchedOrder.Status == OrderStatus.Delivered || matchedOrder.IsSettledWithCourier))
+                        matchedOrder.IsSettledWithCourier)
                     {
                         string rtnOrderNumber = $"{matchedOrder.OrderNumber}-RTN";
                         var rtnOrder = allOrders.FirstOrDefault(o => o.OrderNumber.Equals(rtnOrderNumber, StringComparison.OrdinalIgnoreCase));
@@ -1779,7 +1887,7 @@ public class ShippingSettlementsController : ControllerBase
                 string stateLower = deliveryState.ToLower();
                 bool isReturnOrExchange = stateLower.Contains("return") || stateLower.Contains("exchange");
 
-                if (isReturnOrExchange && !matchedOrder.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && (matchedOrder.Status == OrderStatus.Delivered || matchedOrder.IsSettledWithCourier))
+                if (isReturnOrExchange && !matchedOrder.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && matchedOrder.IsSettledWithCourier)
                 {
                     if (matchedOrder.IsSettledWithCourier && matchedOrder.IsReturnSettledWithCourier)
                         continue;

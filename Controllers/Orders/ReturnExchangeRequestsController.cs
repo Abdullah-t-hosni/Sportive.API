@@ -14,6 +14,7 @@ using Sportive.API.Models;
 using Sportive.API.Utils;
 
 using Sportive.API.Services;
+using Sportive.API.Services.Shipping;
 using Sportive.API.Interfaces;
 
 namespace Sportive.API.Controllers;
@@ -1322,10 +1323,13 @@ public class ReturnExchangeRequestsController : ControllerBase
         bool isFullReturn = req.Order.Items.All(i => i.ReturnedQuantity >= i.Quantity);
         var targetStatus = isFullReturn ? OrderStatus.Returned : OrderStatus.PartiallyReturned;
 
-        bool parentWasDeliveredOrSettled = req.Order.Status == OrderStatus.Delivered || req.Order.IsSettledWithCourier;
-        if (parentWasDeliveredOrSettled)
+        bool parentAlreadyDeliverySettled = req.Order.IsSettledWithCourier;
+        if (parentAlreadyDeliverySettled)
         {
-            // إنشاء / تحديث فاتورة تسوية مرتجع منفصلة برقم (OrderNumber-RTN) لتبقى تسوية التوصيل الأولى كما هي دون إلغاء
+            // إنشاء / تحديث فاتورة تسوية مرتجع منفصلة برقم (OrderNumber-RTN) فقط إذا كانت تسوية التوصيل قد أُغلقت مسبقاً
+            // أما إذا كانت تسوية المرتجع قد أُغلقت أيضاً على الطلب الأصلي، فنُغلق سجل -RTN مباشرة حتى لا يظهر في الانتظار
+            bool parentReturnAlreadySettled = req.Order.IsReturnSettledWithCourier;
+
             string rtnOrderNumber = $"{req.Order.OrderNumber}-RTN";
             var existingRtn = await _db.Orders.FirstOrDefaultAsync(o => o.OrderNumber == rtnOrderNumber);
             if (existingRtn == null)
@@ -1353,13 +1357,19 @@ public class ReturnExchangeRequestsController : ControllerBase
                     IsSettledWithCourier = false,
                     AdminNotes = $"فاتورة تسوية مرتجع لشحنة #{req.Order.OrderNumber} (طلب استرجاع #{req.Id})"
                 };
+                if (parentReturnAlreadySettled)
+                    CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(rtnOrder, req.Order, confirmNow);
                 _db.Orders.Add(rtnOrder);
             }
             else
             {
                 existingRtn.Status = targetStatus;
                 existingRtn.UpdatedAt = confirmNow;
-                if (existingRtn.IsSettledWithCourier && req.Order.IsSettledWithCourier && !req.Order.IsReturnSettledWithCourier)
+                if (parentReturnAlreadySettled)
+                {
+                    CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(existingRtn, req.Order, confirmNow);
+                }
+                else if (existingRtn.IsSettledWithCourier && req.Order.IsSettledWithCourier && !req.Order.IsReturnSettledWithCourier)
                 {
                     req.Order.IsReturnSettledWithCourier = true;
                     req.Order.ReturnCourierSettlementDate ??= existingRtn.CourierSettlementDate;
