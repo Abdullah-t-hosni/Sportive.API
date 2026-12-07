@@ -41,10 +41,13 @@ public class WishlistController : ControllerBase
             .Select(w => new {
                 w.Id,
                 w.ProductId,
+                w.Product!.Slug,
                 w.Product!.NameAr,
                 w.Product.NameEn,
                 w.Product.Price,
                 w.Product.DiscountPrice,
+                w.Product.OnlinePrice,
+                w.Product.OnlineDiscountPrice,
                 MainImage = w.Product.Images.Where(i => i.IsMain).Select(i => i.ImageUrl).FirstOrDefault(),
                 w.CreatedAt
             })

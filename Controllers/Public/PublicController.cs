@@ -188,22 +188,16 @@ public class PublicController : ControllerBase
 
         var products = await query.ToListAsync();
 
-        // 1.5 Fetch active campaign discounts (from نظام العروض)
+        // 1.5 Fetch active campaign discounts & category hierarchy for store pricing parity
         var now = Sportive.API.Utils.TimeHelper.GetEgyptTime();
-        var productIds = products.Select(x => x.Id).ToList();
-        var productCategoryIds = products.Where(x => x.CategoryId.HasValue).Select(x => x.CategoryId!.Value).ToList();
-        var brandIds = products.Where(x => x.BrandId.HasValue).Select(x => x.BrandId!.Value).ToList();
+        var parentByCategoryId = await _db.Categories
+            .AsNoTracking()
+            .ToDictionaryAsync(c => c.Id, c => c.ParentId);
 
         var activeCampaignDiscounts = await _db.ProductDiscounts
             .AsNoTracking()
             .Where(d => d.IsActive && d.ValidFrom <= now && d.ValidTo >= now)
             .Where(d => d.ApplyTo == DiscountApplyTo.All || d.ApplyTo == DiscountApplyTo.Store)
-            .Where(d => 
-                (d.ProductId == null && d.CategoryId == null && d.BrandId == null) ||
-                (d.ProductId != null && productIds.Contains(d.ProductId.Value)) ||
-                (d.CategoryId != null && productCategoryIds.Contains(d.CategoryId.Value)) ||
-                (d.BrandId != null && brandIds.Contains(d.BrandId.Value))
-            )
             .ToListAsync();
 
         // 2. Prepare domain URLs
@@ -288,62 +282,22 @@ public class PublicController : ControllerBase
             }
 
             // Price & Pre-Discount (Sale Price) Logic for Facebook/Meta Catalog Feed
-            decimal sellingPrice = p.Price;
-            decimal? originalPrice = null;
+            // Uses Online Store Pricing (OnlinePrice / OnlineDiscountPrice + Store campaign discounts),
+            // falling back to Price / DiscountPrice only when custom OnlinePrice is not configured.
+            var pCategoryAncestors = Sportive.API.Utils.StorePricingHelper.GetCategoryAncestors(p.CategoryId, parentByCategoryId);
+            var pDiscount = Sportive.API.Utils.StorePricingHelper.PickApplicableStoreDiscount(
+                activeCampaignDiscounts,
+                p.Id,
+                p.CategoryId,
+                pCategoryAncestors,
+                p.BrandId);
 
-            // 1. Evaluate Campaign Discount (نظام العروض)
-            var pDiscount = activeCampaignDiscounts
-                .Where(d => 
-                    (d.ProductId == p.Id) ||
-                    (p.CategoryId.HasValue && d.CategoryId.HasValue && d.CategoryId.Value == p.CategoryId.Value) ||
-                    (p.BrandId.HasValue && d.BrandId.HasValue && d.BrandId.Value == p.BrandId.Value) ||
-                    (d.ProductId == null && d.CategoryId == null && d.BrandId == null)
-                )
-                .OrderByDescending(d => d.ProductId != null ? 4 : (d.CategoryId != null ? 3 : (d.BrandId != null ? 2 : 1)))
-                .FirstOrDefault();
-
-            if (pDiscount != null)
-            {
-                decimal calculatedDiscount = pDiscount.DiscountType == DiscountType.Percentage
-                    ? Math.Round(p.Price - (p.Price * pDiscount.DiscountValue / 100), 2)
-                    : Math.Round(p.Price - pDiscount.DiscountValue, 2);
-
-                if (calculatedDiscount < p.Price && calculatedDiscount > 0)
-                {
-                    originalPrice = p.Price;
-                    sellingPrice = calculatedDiscount;
-                }
-            }
-            else if (p.DiscountPrice.HasValue && p.DiscountPrice.Value > 0 && p.DiscountPrice.Value != p.Price)
-            {
-                if (p.DiscountPrice.Value < p.Price)
-                {
-                    originalPrice = p.Price;
-                    sellingPrice = p.DiscountPrice.Value;
-                }
-                else
-                {
-                    originalPrice = p.DiscountPrice.Value;
-                    sellingPrice = p.Price;
-                }
-            }
-            else if (discountPercent.HasValue && discountPercent.Value > 0 && discountPercent.Value < 100)
-            {
-                decimal factor = 1m - (discountPercent.Value / 100m);
-                if (factor > 0)
-                {
-                    originalPrice = Math.Round(sellingPrice / factor, 2);
-                }
-            }
-            else if (originalPriceMultiplier.HasValue && originalPriceMultiplier.Value > 1m)
-            {
-                originalPrice = Math.Round(sellingPrice * originalPriceMultiplier.Value, 2);
-            }
-            else if (showOriginalPrice == true)
-            {
-                // Default pre-discount price ratio: +25% pre-discount markup if requested without specific percentage
-                originalPrice = Math.Round(sellingPrice * 1.25m, 2);
-            }
+            var (sellingPrice, originalPrice) = Sportive.API.Utils.StorePricingHelper.ComputeCatalogFeedPrices(
+                p,
+                pDiscount,
+                discountPercent,
+                originalPriceMultiplier,
+                showOriginalPrice == true);
 
             string priceStr = originalPrice.HasValue ? $"{originalPrice.Value:F2} EGP" : $"{sellingPrice:F2} EGP";
 

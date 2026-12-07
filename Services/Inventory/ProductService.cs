@@ -1301,17 +1301,7 @@ public class ProductService : IProductService
     }
 
     private static bool IsCategoryExcluded(string? excludedCategoryIds, int? productCatId, IEnumerable<int>? ancestors)
-    {
-        if (string.IsNullOrWhiteSpace(excludedCategoryIds) || !productCatId.HasValue) return false;
-        var ids = excludedCategoryIds.Split(new[] { ',', ';', ' ', '[', ']', '"' }, StringSplitOptions.RemoveEmptyEntries)
-                                     .Select(s => int.TryParse(s.Trim(), out int id) ? id : 0)
-                                     .Where(id => id > 0)
-                                     .ToHashSet();
-        if (ids.Count == 0) return false;
-        if (ids.Contains(productCatId.Value)) return true;
-        if (ancestors != null && ancestors.Any(a => ids.Contains(a))) return true;
-        return false;
-    }
+        => StorePricingHelper.IsCategoryExcluded(excludedCategoryIds, productCatId, ancestors);
 
     public static List<BundleItemConfigDto> ParseBundleConfigs(string? json, int? fallbackLinkedId = null)
     {
@@ -1706,9 +1696,7 @@ public class ProductService : IProductService
             decimal posFinalPrice = posBasePrice;
             if (posDiscountObj != null)
             {
-                posFinalPrice = posDiscountObj.DiscountType == DiscountType.Percentage
-                    ? Math.Round(posBasePrice - (posBasePrice * posDiscountObj.DiscountValue / 100), 2)
-                    : Math.Round(posBasePrice - posDiscountObj.DiscountValue, 2);
+                posFinalPrice = StorePricingHelper.ComputeDiscountedAmount(posBasePrice, posDiscountObj);
             }
             else if (p.DiscountPrice.HasValue && p.DiscountPrice > 0)
             {
@@ -1720,9 +1708,7 @@ public class ProductService : IProductService
             decimal onlineFinalPrice = onlineBasePrice;
             if (storeDiscountObj != null)
             {
-                onlineFinalPrice = storeDiscountObj.DiscountType == DiscountType.Percentage
-                    ? Math.Round(onlineBasePrice - (onlineBasePrice * storeDiscountObj.DiscountValue / 100), 2)
-                    : Math.Round(onlineBasePrice - storeDiscountObj.DiscountValue, 2);
+                onlineFinalPrice = StorePricingHelper.ComputeDiscountedAmount(onlineBasePrice, storeDiscountObj);
             }
             else if (p.OnlineDiscountPrice.HasValue && p.OnlineDiscountPrice > 0)
             {
@@ -1730,9 +1716,7 @@ public class ProductService : IProductService
             }
             else if (posDiscountObj != null && posDiscountObj.ApplyTo == DiscountApplyTo.All)
             {
-                onlineFinalPrice = posDiscountObj.DiscountType == DiscountType.Percentage
-                    ? Math.Round(onlineBasePrice - (onlineBasePrice * posDiscountObj.DiscountValue / 100), 2)
-                    : Math.Round(onlineBasePrice - posDiscountObj.DiscountValue, 2);
+                onlineFinalPrice = StorePricingHelper.ComputeDiscountedAmount(onlineBasePrice, posDiscountObj);
             }
             else if (p.DiscountPrice.HasValue && p.DiscountPrice > 0 && (!p.OnlinePrice.HasValue || p.OnlinePrice == 0))
             {
