@@ -110,33 +110,68 @@ public class ShippingSettlementsController : ControllerBase
                               || (!o.OrderNumber.EndsWith("-RTN") && _db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN"))));
         }
 
-        var orders = await q
+        var rawOrders = await q
             .OrderByDescending(o => o.CourierSettlementDate)
             .ThenByDescending(o => o.ActualDeliveryDate ?? o.UpdatedAt)
             .Select(o => new {
                 o.Id,
                 o.OrderNumber,
                 CustomerName = o.Customer.FullName,
-                TotalAmount = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier) ? 0 : o.TotalAmount,
+                o.TotalAmount,
                 DeliveryDate = o.ActualDeliveryDate ?? o.UpdatedAt,
                 ActualDeliveryDate = o.ActualDeliveryDate,
                 CreatedAt = o.CreatedAt,
                 o.ShippingTrackingNumber,
                 o.BostaTrackingNumber,
                 o.BostaShipmentStatus,
-                ActualDeliveryCost = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier)
-                    ? Math.Round((o.ReturnActualDeliveryCost.HasValue && o.ReturnActualDeliveryCost.Value > 0) ? o.ReturnActualDeliveryCost.Value : (o.ActualDeliveryCost > 0 ? o.ActualDeliveryCost : o.DeliveryFee), 2)
-                    : Math.Round(o.ActualDeliveryCost == 0 ? o.DeliveryFee : o.ActualDeliveryCost, 2),
-                DeliveryFee = o.DeliveryFee,
-                IsSettledWithCourier = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier) ? false : o.IsSettledWithCourier,
+                o.ReturnActualDeliveryCost,
+                o.ActualDeliveryCost,
+                o.DeliveryFee,
+                o.IsSettledWithCourier,
+                o.IsReturnSettledWithCourier,
                 o.CourierSettlementDate,
                 o.CourierSettlementReference,
-                IsReturnSettlement = (o.IsSettledWithCourier && !o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))
-                                     || (o.OrderNumber.EndsWith("-RTN") && o.TotalAmount == 0),
-                Status = o.Status.ToString(),
-                PaymentMethod = o.PaymentMethod.ToString()
+                o.Status,
+                o.PaymentMethod,
+                HasRtnChild = !o.OrderNumber.EndsWith("-RTN") &&
+                              _db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN")
             })
             .ToListAsync();
+
+        var orders = rawOrders.Select(o =>
+        {
+            bool isReturnStatus = returnStatuses.Contains(o.Status) || (int)o.Status == 11;
+            bool isPendingReturnSettlement =
+                o.IsSettledWithCourier &&
+                !o.IsReturnSettledWithCourier &&
+                !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
+                isReturnStatus &&
+                !o.HasRtnChild;
+
+            return new
+            {
+                o.Id,
+                o.OrderNumber,
+                o.CustomerName,
+                TotalAmount = isPendingReturnSettlement ? 0m : o.TotalAmount,
+                o.DeliveryDate,
+                o.ActualDeliveryDate,
+                o.CreatedAt,
+                o.ShippingTrackingNumber,
+                o.BostaTrackingNumber,
+                o.BostaShipmentStatus,
+                ActualDeliveryCost = isPendingReturnSettlement
+                    ? Math.Round((o.ReturnActualDeliveryCost.HasValue && o.ReturnActualDeliveryCost.Value > 0) ? o.ReturnActualDeliveryCost.Value : (o.ActualDeliveryCost > 0 ? o.ActualDeliveryCost : o.DeliveryFee), 2)
+                    : Math.Round(o.ActualDeliveryCost == 0 ? o.DeliveryFee : o.ActualDeliveryCost, 2),
+                o.DeliveryFee,
+                IsSettledWithCourier = isPendingReturnSettlement ? false : o.IsSettledWithCourier,
+                o.CourierSettlementDate,
+                o.CourierSettlementReference,
+                IsReturnSettlement = isPendingReturnSettlement || (o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.TotalAmount == 0),
+                Status = o.Status.ToString(),
+                PaymentMethod = o.PaymentMethod.ToString()
+            };
+        }).ToList();
 
         return Ok(orders);
     }
