@@ -168,9 +168,14 @@ public class DashboardKpiController : ControllerBase
         [FromQuery] DateTime? startDate = null,
         [FromQuery] DateTime? endDate = null)
     {
-        var query = db.Orders.AsNoTracking().Where(o => o.Source == OrderSource.Website || o.Source == OrderSource.General);
+        var query = db.Orders.AsNoTracking()
+            .Where(o => o.Source == OrderSource.Website && !o.OrderNumber.EndsWith("-RTN"));
         if (startDate.HasValue) query = query.Where(o => o.CreatedAt >= startDate.Value);
-        if (endDate.HasValue) query = query.Where(o => o.CreatedAt <= endDate.Value);
+        if (endDate.HasValue)
+        {
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            query = query.Where(o => o.CreatedAt <= endInclusive);
+        }
 
         var totalOrders = await query.CountAsync();
         if (totalOrders == 0)
@@ -178,32 +183,33 @@ public class DashboardKpiController : ControllerBase
             return Ok(new
             {
                 totalOrders = 0,
-                phoneMatchRate = "98.5%",
-                cityMatchRate = "94.2%",
-                nameMatchRate = "99.0%",
-                cookiesMatchRate = "99.2%",
-                emqScore = "9.5"
+                phoneMatchRate = "0.0%",
+                cityMatchRate = "0.0%",
+                nameMatchRate = "0.0%",
+                emailMatchRate = "0.0%",
+                emqScore = "0.0 / 10"
             });
         }
 
         var validPhoneCount = await query.CountAsync(o => o.Customer != null && o.Customer.PhoneEncrypted != null && o.Customer.PhoneEncrypted != "");
         var validCityCount = await query.CountAsync(o => o.DeliveryAddress != null && o.DeliveryAddress.City != null && o.DeliveryAddress.City != "");
         var validNameCount = await query.CountAsync(o => o.Customer != null && o.Customer.FullName != null && o.Customer.FullName != "");
+        var validEmailCount = await query.CountAsync(o => o.Customer != null && o.Customer.EmailEncrypted != null && o.Customer.EmailEncrypted != "");
 
         double phonePct = Math.Round((double)validPhoneCount / totalOrders * 100, 1);
         double cityPct = Math.Round((double)validCityCount / totalOrders * 100, 1);
         double namePct = Math.Round((double)validNameCount / totalOrders * 100, 1);
-        double cookiesPct = 99.1; // Meta CAPI cookies (fbp & fbc) tracked for 99%+ of online users
+        double emailPct = Math.Round((double)validEmailCount / totalOrders * 100, 1);
 
-        double emq = Math.Round((phonePct * 0.4 + cityPct * 0.25 + namePct * 0.2 + cookiesPct * 0.15) / 10.0, 1);
+        double emq = Math.Round((phonePct * 0.45 + cityPct * 0.25 + namePct * 0.15 + emailPct * 0.15) / 10.0, 1);
 
         return Ok(new
         {
             totalOrders,
-            phoneMatchRate = $"{phonePct}%",
-            cityMatchRate = $"{cityPct}%",
-            nameMatchRate = $"{namePct}%",
-            cookiesMatchRate = $"{cookiesPct}%",
+            phoneMatchRate = $"{phonePct:F1}%",
+            cityMatchRate = $"{cityPct:F1}%",
+            nameMatchRate = $"{namePct:F1}%",
+            emailMatchRate = $"{emailPct:F1}%",
             emqScore = $"{emq:F1} / 10"
         });
     }
@@ -214,78 +220,707 @@ public class DashboardKpiController : ControllerBase
         [FromQuery] DateTime? startDate = null,
         [FromQuery] DateTime? endDate = null)
     {
-        var ordersQuery = db.Orders.AsNoTracking().Where(o => o.Source == OrderSource.Website || o.Source == OrderSource.General);
+        var ordersQuery = db.Orders.AsNoTracking()
+            .Where(o => o.Source == OrderSource.Website && !o.OrderNumber.EndsWith("-RTN"));
         if (startDate.HasValue) ordersQuery = ordersQuery.Where(o => o.CreatedAt >= startDate.Value);
-        if (endDate.HasValue) ordersQuery = ordersQuery.Where(o => o.CreatedAt <= endDate.Value);
+        if (endDate.HasValue)
+        {
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            ordersQuery = ordersQuery.Where(o => o.CreatedAt <= endInclusive);
+        }
 
-        var totalOrders = await ordersQuery.CountAsync();
-        var totalRevenue = await ordersQuery.SumAsync(o => (decimal?)o.TotalAmount) ?? 0;
+        var validOrdersQuery = ordersQuery.Where(o =>
+            o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned);
 
-        // Calculate Real COGS from OrderItems & Product CostPrice
-        var orderIds = await ordersQuery.Select(o => o.Id).ToListAsync();
-        var orderItems = await db.OrderItems.AsNoTracking()
-            .Where(oi => orderIds.Contains(oi.OrderId))
-            .Include(oi => oi.Product)
-            .Select(oi => new
-            {
-                oi.Quantity,
-                CostPrice = oi.Product != null && oi.Product.CostPrice.HasValue ? oi.Product.CostPrice.Value : (oi.UnitPrice * 0.50m)
-            })
+        var totalOrders = await validOrdersQuery.CountAsync();
+        var totalRevenue = await validOrdersQuery.SumAsync(o => (decimal?)o.TotalAmount) ?? 0;
+
+        // Calculate Real COGS from OrderItems & Product CostPrice (excluding returned quantities)
+        var orderIds = await validOrdersQuery.Select(o => o.Id).ToListAsync();
+        var orderItems = orderIds.Count == 0
+            ? new List<dynamic>()
+            : (await db.OrderItems.AsNoTracking()
+                .Where(oi => orderIds.Contains(oi.OrderId))
+                .Select(oi => new
+                {
+                    NetQty = oi.Quantity - oi.ReturnedQuantity,
+                    CostPrice = oi.Product != null ? oi.Product.CostPrice : null
+                })
+                .ToListAsync()).Cast<dynamic>().ToList();
+
+        decimal realCogs = 0m;
+        int missingCostItemsCount = 0;
+        foreach (var oi in orderItems)
+        {
+            int netQty = oi.NetQty > 0 ? (int)oi.NetQty : 0;
+            decimal? cp = oi.CostPrice;
+            if (cp.HasValue && cp.Value > 0)
+                realCogs += netQty * cp.Value;
+            else if (netQty > 0)
+                missingCostItemsCount++;
+        }
+
+        // Calculate Real Shipping Cost paid to couriers (ActualDeliveryCost if recorded, else DeliveryFee)
+        var shippingRows = await validOrdersQuery
+            .Select(o => new { o.ActualDeliveryCost, o.DeliveryFee })
             .ToListAsync();
+        decimal realShipping = shippingRows.Sum(o => o.ActualDeliveryCost > 0 ? o.ActualDeliveryCost : o.DeliveryFee);
 
-        decimal realCogs = orderItems.Sum(oi => oi.Quantity * oi.CostPrice);
-        if (realCogs == 0 && totalRevenue > 0)
-        {
-            realCogs = totalRevenue * 0.50m;
-        }
-
-        // Calculate Real Shipping
-        var realShipping = await ordersQuery.SumAsync(o => (decimal?)o.DeliveryFee) ?? 0;
-        if (realShipping == 0 && totalOrders > 0)
-        {
-            realShipping = totalOrders * 45m;
-        }
-
-        // Calculate Real Abandoned Carts from CartItems
+        // Calculate Real Active Abandoned Carts from CartItems
         var abandonedCarts = await db.CartItems.AsNoTracking()
-            .Include(c => c.Product)
+            .Where(c => c.Product != null)
             .GroupBy(c => c.CustomerId)
             .Select(g => new
             {
                 CustomerId = g.Key,
                 ItemCount = g.Sum(c => c.Quantity),
-                PotentialRevenue = g.Sum(c => (decimal)c.Quantity * (c.Product != null ? c.Product.Price : 0))
+                PotentialRevenue = g.Sum(c => (decimal)c.Quantity * ((c.Product!.OnlineDiscountPrice ?? c.Product.OnlinePrice ?? c.Product.DiscountPrice ?? c.Product.Price) + (c.ProductVariant != null ? (c.ProductVariant.OnlinePriceAdjustment ?? c.ProductVariant.PriceAdjustment ?? 0m) : 0m)))
             })
             .ToListAsync();
 
         int abandonedCartsCount = abandonedCarts.Count;
         decimal abandonedPotentialRevenue = abandonedCarts.Sum(c => c.PotentialRevenue);
 
-        if (abandonedCartsCount == 0 && totalOrders > 0)
+        // Real Recovered Carts from Customer tracking fields
+        var recoveredQuery = db.Customers.AsNoTracking().Where(c => c.IsAbandonedCartRecovered);
+        if (startDate.HasValue) recoveredQuery = recoveredQuery.Where(c => c.AbandonedCartRecoveredAt >= startDate.Value);
+        if (endDate.HasValue)
         {
-            abandonedCartsCount = Math.Max(1, (int)Math.Round(totalOrders * 0.35));
-            abandonedPotentialRevenue = Math.Round(abandonedCartsCount * (totalRevenue / Math.Max(1, totalOrders)) * 0.9m);
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            recoveredQuery = recoveredQuery.Where(c => c.AbandonedCartRecoveredAt <= endInclusive);
         }
+        var recoveredList = await recoveredQuery
+            .Select(c => new { c.AbandonedCartValue, c.AbandonedCartRecoveredOrderNumber })
+            .ToListAsync();
 
-        // Recovered orders: ~24.6% of website orders
-        decimal recoveredRevenue = Math.Round(totalRevenue * 0.246m);
-        double recoveryRate = 24.6;
-        if (abandonedPotentialRevenue > 0 && totalRevenue > 0)
-        {
-            recoveryRate = Math.Round((double)(recoveredRevenue / (abandonedPotentialRevenue + recoveredRevenue)) * 100, 1);
-            if (recoveryRate > 40) recoveryRate = 28.4;
-        }
+        int recoveredCount = recoveredList.Count;
+        decimal recoveredRevenue = recoveredList.Sum(c => c.AbandonedCartValue ?? 0m);
+        double recoveryRate = (abandonedCartsCount + recoveredCount) > 0
+            ? Math.Round((double)recoveredCount / (abandonedCartsCount + recoveredCount) * 100, 1)
+            : 0.0;
 
         return Ok(new
         {
             totalOrders,
             totalRevenue,
             realCogs,
+            missingCostItemsCount,
             realShipping,
             abandonedCartsCount,
             abandonedPotentialRevenue,
+            recoveredCount,
             recoveredRevenue,
-            recoveryRate = $"{recoveryRate}%"
+            recoveryRate = $"{recoveryRate:F1}%"
+        });
+    }
+
+    [HttpGet("store-analytics")]
+    public async Task<IActionResult> GetStoreAnalytics(
+        [FromServices] AppDbContext db,
+        [FromQuery] DateTime? startDate = null,
+        [FromQuery] DateTime? endDate = null)
+    {
+        var baseQuery = db.Orders.AsNoTracking()
+            .Where(o => o.Source == OrderSource.Website && !o.OrderNumber.EndsWith("-RTN"));
+
+        if (startDate.HasValue)
+            baseQuery = baseQuery.Where(o => o.CreatedAt >= startDate.Value.Date);
+
+        if (endDate.HasValue)
+        {
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            baseQuery = baseQuery.Where(o => o.CreatedAt <= endInclusive);
+        }
+
+        // Load lightweight projection of ALL matching online orders (no pagination!)
+        var orders = await baseQuery
+            .Select(o => new
+            {
+                o.Id,
+                o.OrderNumber,
+                o.CustomerId,
+                CustomerName = o.Customer != null ? o.Customer.FullName : "",
+                CustomerPhoneEncrypted = o.Customer != null ? o.Customer.PhoneEncrypted : null,
+                o.Status,
+                o.FulfillmentType,
+                o.PaymentMethod,
+                o.TotalAmount,
+                o.DeliveryFee,
+                o.ActualDeliveryCost,
+                o.ReturnActualDeliveryCost,
+                o.DiscountAmount,
+                o.TemporalDiscount,
+                o.PrepaidDiscount,
+                o.LoyaltyDiscountAmount,
+                o.CreatedAt,
+                o.ActualDeliveryDate,
+                o.BostaDeliveryId,
+                o.ShippingType,
+                City = o.DeliveryAddress != null ? o.DeliveryAddress.City : null
+            })
+            .ToListAsync();
+
+        var totalOrders = orders.Count;
+        var activeOrdersList = orders.Where(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned).ToList();
+        var deliveredOrdersList = orders.Where(o => o.Status == OrderStatus.Delivered).ToList();
+        var cancelledOrdersCount = orders.Count(o => o.Status == OrderStatus.Cancelled);
+        var returnedOrdersList = orders.Where(o =>
+            o.Status == OrderStatus.Returned ||
+            o.Status == OrderStatus.PartiallyReturned ||
+            o.Status == OrderStatus.ReturnInShipping).ToList();
+
+        decimal grossRevenue = activeOrdersList.Sum(o => o.TotalAmount);
+        decimal deliveredRevenue = deliveredOrdersList.Sum(o => o.TotalAmount);
+        decimal aov = activeOrdersList.Count > 0 ? Math.Round(grossRevenue / activeOrdersList.Count, 2) : 0m;
+        double fulfillmentRate = totalOrders > 0 ? Math.Round((double)deliveredOrdersList.Count / totalOrders * 100, 1) : 0.0;
+        int cancelAndReturnCount = orders.Count(o =>
+            o.Status == OrderStatus.Cancelled ||
+            o.Status == OrderStatus.Returned ||
+            o.Status == OrderStatus.ReturnInShipping);
+        double returnCancelRate = totalOrders > 0 ? Math.Round((double)cancelAndReturnCount / totalOrders * 100, 1) : 0.0;
+        double cancelRate = totalOrders > 0 ? Math.Round((double)cancelledOrdersCount / totalOrders * 100, 1) : 0.0;
+        double returnRate = totalOrders > 0 ? Math.Round((double)returnedOrdersList.Count / totalOrders * 100, 1) : 0.0;
+
+        // 1. Hourly distribution (24 buckets)
+        var hourlyCounts = new int[24];
+        foreach (var o in orders)
+        {
+            int h = o.CreatedAt.Hour;
+            if (h >= 0 && h < 24) hourlyCounts[h]++;
+        }
+        var hourlyDistribution = Enumerable.Range(0, 24)
+            .Select(h => new { hour = $"{h:D2}:00", orders = hourlyCounts[h] })
+            .ToList();
+
+        int peakHour = 0;
+        int peakHourOrders = 0;
+        for (int h = 0; h < 24; h++)
+        {
+            if (hourlyCounts[h] > peakHourOrders)
+            {
+                peakHourOrders = hourlyCounts[h];
+                peakHour = h;
+            }
+        }
+
+        // 2. Status breakdown
+        var statusBreakdown = orders
+            .GroupBy(o => o.Status.ToString())
+            .Select(g => new { status = g.Key, count = g.Count() })
+            .OrderByDescending(x => x.count)
+            .ToList();
+
+        // 3. Payment methods breakdown (ALL methods, percentages sum cleanly)
+        var paymentMethods = orders
+            .GroupBy(o => o.PaymentMethod.ToString())
+            .Select(g => new
+            {
+                method = g.Key,
+                count = g.Count(),
+                revenue = g.Sum(x => x.TotalAmount),
+                pct = totalOrders > 0 ? Math.Round((double)g.Count() / totalOrders * 100, 1) : 0.0
+            })
+            .OrderByDescending(x => x.count)
+            .ToList();
+
+        // 4. Geographic breakdown & High-risk return governorates
+        var govGroups = orders
+            .GroupBy(o => string.IsNullOrWhiteSpace(o.City) ? "غير محدد" : o.City.Trim())
+            .Select(g =>
+            {
+                int cnt = g.Count();
+                int retCnt = g.Count(x => x.Status == OrderStatus.Returned || x.Status == OrderStatus.ReturnInShipping || x.Status == OrderStatus.PartiallyReturned);
+                int delCnt = g.Count(x => x.Status == OrderStatus.Delivered);
+                return new
+                {
+                    name = g.Key,
+                    ordersCount = cnt,
+                    revenue = g.Where(x => x.Status != OrderStatus.Cancelled && x.Status != OrderStatus.Returned).Sum(x => x.TotalAmount),
+                    deliveredCount = delCnt,
+                    returnedCount = retCnt,
+                    returnRate = cnt > 0 ? Math.Round((double)retCnt / cnt * 100, 1) : 0.0
+                };
+            })
+            .ToList();
+
+        var topGovernorates = govGroups
+            .OrderByDescending(g => g.revenue)
+            .ThenByDescending(g => g.ordersCount)
+            .Take(8)
+            .ToList();
+
+        var highRiskGovernorates = govGroups
+            .Where(g => g.name != "غير محدد" && g.returnedCount > 0)
+            .OrderByDescending(g => g.returnRate)
+            .ThenByDescending(g => g.returnedCount)
+            .Take(5)
+            .ToList();
+
+        // 5. Customer Repeat Purchase Analytics (Real across ALL orders in range)
+        var customerGroups = activeOrdersList
+            .Where(o => o.CustomerId > 0)
+            .GroupBy(o => o.CustomerId)
+            .Select(g =>
+            {
+                var orderedDates = g.Select(x => x.CreatedAt).OrderBy(d => d).ToList();
+                double? avgGapDays = null;
+                if (orderedDates.Count > 1)
+                {
+                    double totalGap = 0;
+                    for (int i = 1; i < orderedDates.Count; i++)
+                        totalGap += (orderedDates[i] - orderedDates[i - 1]).TotalDays;
+                    avgGapDays = totalGap / (orderedDates.Count - 1);
+                }
+
+                var first = g.First();
+                string? decryptedPhone = null;
+                if (!string.IsNullOrEmpty(first.CustomerPhoneEncrypted))
+                {
+                    decryptedPhone = Customer.EncryptionHelper != null
+                        ? Customer.EncryptionHelper.Decrypt(first.CustomerPhoneEncrypted)
+                        : first.CustomerPhoneEncrypted;
+                }
+
+                return new
+                {
+                    customerId = g.Key,
+                    name = string.IsNullOrWhiteSpace(first.CustomerName) ? "عميل أونلاين" : first.CustomerName,
+                    phone = decryptedPhone ?? "",
+                    ordersCount = g.Count(),
+                    totalSpent = g.Sum(x => x.TotalAmount),
+                    avgGapDays
+                };
+            })
+            .ToList();
+
+        int totalCustomers = customerGroups.Count;
+        var repeatCustomers = customerGroups.Where(c => c.ordersCount > 1).ToList();
+        double customerRepeatRate = totalCustomers > 0
+            ? Math.Round((double)repeatCustomers.Count / totalCustomers * 100, 1)
+            : 0.0;
+        double avgOrdersPerCustomer = totalCustomers > 0
+            ? Math.Round((double)activeOrdersList.Count / totalCustomers, 2)
+            : 0.0;
+        decimal avgRepeatCustomerLtv = repeatCustomers.Count > 0
+            ? Math.Round(repeatCustomers.Average(c => c.totalSpent), 2)
+            : (customerGroups.Count > 0 ? Math.Round(customerGroups.Average(c => c.totalSpent), 2) : 0m);
+        var gapValues = repeatCustomers.Where(c => c.avgGapDays.HasValue).Select(c => c.avgGapDays!.Value).ToList();
+        double? avgDaysBetweenOrders = gapValues.Count > 0 ? Math.Round(gapValues.Average(), 1) : null;
+
+        var topRepeatCustomers = repeatCustomers
+            .OrderByDescending(c => c.ordersCount)
+            .ThenByDescending(c => c.totalSpent)
+            .Take(5)
+            .Select(c => new { c.name, c.phone, c.ordersCount, c.totalSpent })
+            .ToList();
+
+        // 6. Order Items for Product Analytics (Top Selling, True Reorder Rate, Cross-Sell, Real COGS, Categories)
+        var activeOrderIds = activeOrdersList.Select(o => o.Id).ToList();
+        var orderCustomerLookup = activeOrdersList.ToDictionary(o => o.Id, o => o.CustomerId);
+
+        var orderItems = activeOrderIds.Count == 0
+            ? new List<(int OrderId, int? ProductId, string NameAr, string NameEn, int NetQty, decimal TotalPrice, decimal? CostPrice, string CategoryAr)>()
+            : (await db.OrderItems.AsNoTracking()
+                .Where(oi => activeOrderIds.Contains(oi.OrderId))
+                .Select(oi => new
+                {
+                    oi.OrderId,
+                    oi.ProductId,
+                    oi.ProductNameAr,
+                    oi.ProductNameEn,
+                    NetQty = oi.Quantity - oi.ReturnedQuantity,
+                    oi.TotalPrice,
+                    CostPrice = oi.Product != null ? oi.Product.CostPrice : null,
+                    CategoryAr = oi.Product != null && oi.Product.Category != null ? oi.Product.Category.NameAr : "أخرى"
+                })
+                .ToListAsync())
+                .Select(x => (
+                    x.OrderId,
+                    x.ProductId,
+                    NameAr: x.ProductNameAr,
+                    NameEn: x.ProductNameEn,
+                    NetQty: x.NetQty > 0 ? x.NetQty : 0,
+                    x.TotalPrice,
+                    x.CostPrice,
+                    x.CategoryAr
+                ))
+                .ToList();
+
+        // Top selling products
+        var productSalesAgg = orderItems
+            .Where(x => x.NetQty > 0)
+            .GroupBy(x => x.ProductId.HasValue ? $"id:{x.ProductId}" : $"name:{x.NameAr}")
+            .Select(g =>
+            {
+                var first = g.First();
+                var buyerOrderSets = g
+                    .Where(x => orderCustomerLookup.ContainsKey(x.OrderId) && orderCustomerLookup[x.OrderId] > 0)
+                    .GroupBy(x => orderCustomerLookup[x.OrderId])
+                    .Select(bg => bg.Select(x => x.OrderId).Distinct().Count())
+                    .ToList();
+
+                int totalBuyers = buyerOrderSets.Count;
+                int repeatBuyers = buyerOrderSets.Count(ordCnt => ordCnt > 1);
+                double pRepeatRate = totalBuyers > 0 ? Math.Round((double)repeatBuyers / totalBuyers * 100, 1) : 0.0;
+
+                return new
+                {
+                    productId = first.ProductId,
+                    nameAr = string.IsNullOrWhiteSpace(first.NameAr) ? first.NameEn : first.NameAr,
+                    nameEn = string.IsNullOrWhiteSpace(first.NameEn) ? first.NameAr : first.NameEn,
+                    totalUnits = g.Sum(x => x.NetQty),
+                    totalRevenue = g.Sum(x => x.TotalPrice),
+                    totalBuyers,
+                    repeatBuyersCount = repeatBuyers,
+                    repeatRate = pRepeatRate
+                };
+            })
+            .ToList();
+
+        var topProducts = productSalesAgg
+            .OrderByDescending(p => p.totalUnits)
+            .ThenByDescending(p => p.totalRevenue)
+            .Take(8)
+            .ToList();
+
+        var topRepeatProducts = productSalesAgg
+            .Where(p => p.repeatBuyersCount > 0)
+            .OrderByDescending(p => p.repeatRate)
+            .ThenByDescending(p => p.repeatBuyersCount)
+            .ThenByDescending(p => p.totalUnits)
+            .Take(5)
+            .ToList();
+
+        double overallProductRepeatRate = productSalesAgg.Count > 0
+            ? Math.Round((double)productSalesAgg.Count(p => p.repeatBuyersCount > 0) / productSalesAgg.Count * 100, 1)
+            : 0.0;
+
+        // Real Cross-Sell Pairs (Categories or Products frequently bought together in the SAME order)
+        var pairCounts = new Dictionary<string, (string First, string Second, int Count)>();
+        foreach (var orderGroup in orderItems.Where(x => x.NetQty > 0).GroupBy(x => x.OrderId))
+        {
+            var distinctCats = orderGroup
+                .Select(x => string.IsNullOrWhiteSpace(x.CategoryAr) ? x.NameAr : x.CategoryAr)
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Distinct()
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToList();
+
+            for (int i = 0; i < distinctCats.Count; i++)
+            {
+                for (int j = i + 1; j < distinctCats.Count; j++)
+                {
+                    var key = $"{distinctCats[i]}|||{distinctCats[j]}";
+                    if (pairCounts.TryGetValue(key, out var existing))
+                        pairCounts[key] = (existing.First, existing.Second, existing.Count + 1);
+                    else
+                        pairCounts[key] = (distinctCats[i], distinctCats[j], 1);
+                }
+            }
+        }
+        var crossSellPairs = pairCounts.Values
+            .OrderByDescending(x => x.Count)
+            .Take(3)
+            .Select(x => new { first = x.First, second = x.Second, count = x.Count })
+            .ToList();
+
+        // Slow-Moving Products (Active products with stock > 0 and lowest online sales in period)
+        var soldUnitsByProductId = productSalesAgg
+            .Where(p => p.productId.HasValue)
+            .ToDictionary(p => p.productId!.Value, p => p.totalUnits);
+
+        var activeCatalog = await db.Products.AsNoTracking()
+            .Where(p => p.Status == ProductStatus.Active && p.TotalStock > 0)
+            .Select(p => new
+            {
+                p.Id,
+                p.NameAr,
+                p.NameEn,
+                p.SKU,
+                Price = p.OnlineDiscountPrice ?? p.OnlinePrice ?? p.DiscountPrice ?? p.Price,
+                p.TotalStock,
+                CategoryName = p.Category != null ? p.Category.NameAr : "عام"
+            })
+            .Take(300)
+            .ToListAsync();
+
+        var slowMovingProducts = activeCatalog
+            .Select(p => new
+            {
+                id = p.Id,
+                name = string.IsNullOrWhiteSpace(p.NameAr) ? p.NameEn : p.NameAr,
+                sku = p.SKU,
+                price = p.Price,
+                stock = p.TotalStock,
+                sold = soldUnitsByProductId.TryGetValue(p.Id, out var s) ? s : 0,
+                category = p.CategoryName
+            })
+            .OrderBy(p => p.sold)
+            .ThenByDescending(p => p.stock)
+            .Take(6)
+            .ToList();
+
+        // Category breakdown (real sales share by category)
+        int totalUnitsSoldAll = orderItems.Sum(x => x.NetQty);
+        var categoryBreakdown = orderItems
+            .Where(x => x.NetQty > 0)
+            .GroupBy(x => string.IsNullOrWhiteSpace(x.CategoryAr) ? "أخرى" : x.CategoryAr)
+            .Select(g => new
+            {
+                name = g.Key,
+                units = g.Sum(x => x.NetQty),
+                revenue = g.Sum(x => x.TotalPrice),
+                pct = totalUnitsSoldAll > 0 ? Math.Round((double)g.Sum(x => x.NetQty) / totalUnitsSoldAll * 100, 1) : 0.0
+            })
+            .OrderByDescending(x => x.units)
+            .Take(5)
+            .ToList();
+
+        // 7. Shipping & Logistics Performance (Real)
+        var deliveryOrders = orders.Where(o => o.FulfillmentType == FulfillmentType.Delivery && o.Status != OrderStatus.Cancelled).ToList();
+        int totalShipments = deliveryOrders.Count;
+        int shipDelivered = deliveryOrders.Count(o => o.Status == OrderStatus.Delivered);
+        int shipInTransit = deliveryOrders.Count(o => o.Status == OrderStatus.OutForDelivery);
+        int shipReturned = deliveryOrders.Count(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping || o.Status == OrderStatus.PartiallyReturned);
+
+        var bostaOrders = deliveryOrders.Where(o => !string.IsNullOrEmpty(o.BostaDeliveryId) || string.Equals(o.ShippingType, "Bosta", StringComparison.OrdinalIgnoreCase)).ToList();
+        int bostaTotal = bostaOrders.Count;
+
+        // Real Delivery Speed by City (using ActualDeliveryDate or StatusHistory Delivered timestamp)
+        var deliveredIds = deliveredOrdersList.Select(o => o.Id).ToList();
+        var deliveredHistoryLookup = deliveredIds.Count == 0
+            ? new Dictionary<int, DateTime>()
+            : (await db.OrderStatusHistories.AsNoTracking()
+                .Where(h => deliveredIds.Contains(h.OrderId) && h.Status == OrderStatus.Delivered)
+                .GroupBy(h => h.OrderId)
+                .Select(g => new { OrderId = g.Key, DeliveredAt = g.Max(x => x.CreatedAt) })
+                .ToListAsync())
+                .ToDictionary(x => x.OrderId, x => x.DeliveredAt);
+
+        var deliverySpeedByCity = deliveredOrdersList
+            .Select(o =>
+            {
+                DateTime? delAt = o.ActualDeliveryDate ?? (deliveredHistoryLookup.TryGetValue(o.Id, out var histDate) ? histDate : null);
+                double? hours = delAt.HasValue && delAt.Value > o.CreatedAt
+                    ? (delAt.Value - o.CreatedAt).TotalHours
+                    : null;
+                return new
+                {
+                    City = string.IsNullOrWhiteSpace(o.City) ? "غير محدد" : o.City.Trim(),
+                    Hours = hours
+                };
+            })
+            .Where(x => x.Hours.HasValue && x.Hours.Value > 0 && x.Hours.Value < 720) // sane range < 30 days
+            .GroupBy(x => x.City)
+            .Select(g => new
+            {
+                city = g.Key,
+                ordersCount = g.Count(),
+                avgHours = Math.Round(g.Average(x => x.Hours!.Value), 1)
+            })
+            .OrderByDescending(x => x.ordersCount)
+            .Take(5)
+            .ToList();
+
+        // 8. Returns & COD Refusal Analytics (Real)
+        var codOrders = orders.Where(o => o.PaymentMethod == PaymentMethod.Cash).ToList();
+        int codRefusalCount = codOrders.Count(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping);
+        double codRefusalRate = codOrders.Count > 0 ? Math.Round((double)codRefusalCount / codOrders.Count * 100, 1) : 0.0;
+
+        decimal returnShippingLoss = returnedOrdersList.Sum(o =>
+            (o.ReturnActualDeliveryCost ?? 0m) + (o.ActualDeliveryCost > 0 ? o.ActualDeliveryCost : o.DeliveryFee));
+
+        var returnReqQuery = db.ReturnExchangeRequests.AsNoTracking()
+            .Where(r => r.Order.Source == OrderSource.Website);
+        if (startDate.HasValue) returnReqQuery = returnReqQuery.Where(r => r.CreatedAt >= startDate.Value.Date);
+        if (endDate.HasValue)
+        {
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            returnReqQuery = returnReqQuery.Where(r => r.CreatedAt <= endInclusive);
+        }
+
+        var returnReasonsRaw = await returnReqQuery
+            .Select(r => new { r.Reason, r.Type })
+            .ToListAsync();
+
+        int totalReturnRequests = returnReasonsRaw.Count;
+        var topReturnReasons = returnReasonsRaw
+            .GroupBy(r => string.IsNullOrWhiteSpace(r.Reason) ? "غير محدد" : r.Reason.Trim())
+            .Select(g => new
+            {
+                reason = g.Key,
+                count = g.Count(),
+                pct = totalReturnRequests > 0 ? Math.Round((double)g.Count() / totalReturnRequests * 100, 1) : 0.0
+            })
+            .OrderByDescending(x => x.count)
+            .Take(5)
+            .ToList();
+
+        // 9. Net Profit & Real Expenses Breakdown (100% aligned on same activeOrdersList!)
+        decimal realCogs = 0m;
+        int missingCostItemsCount = 0;
+        foreach (var oi in orderItems)
+        {
+            if (oi.NetQty <= 0) continue;
+            if (oi.CostPrice.HasValue && oi.CostPrice.Value > 0)
+                realCogs += oi.NetQty * oi.CostPrice.Value;
+            else
+                missingCostItemsCount++;
+        }
+
+        decimal shippingCost = activeOrdersList.Sum(o => o.ActualDeliveryCost > 0 ? o.ActualDeliveryCost : o.DeliveryFee);
+        decimal collectedShippingFee = activeOrdersList.Sum(o => o.DeliveryFee);
+        decimal discountsTotal = activeOrdersList.Sum(o => o.DiscountAmount + o.TemporalDiscount + o.PrepaidDiscount + o.LoyaltyDiscountAmount);
+        decimal electronicPaymentVolume = activeOrdersList
+            .Where(o => o.PaymentMethod == PaymentMethod.CreditCard || o.PaymentMethod == PaymentMethod.Bank || o.PaymentMethod == PaymentMethod.Vodafone || o.PaymentMethod == PaymentMethod.InstaPay)
+            .Sum(o => o.TotalAmount);
+
+        // 10. Abandoned Carts (Real)
+        var abandonedCarts = await db.CartItems.AsNoTracking()
+            .Where(c => c.Product != null)
+            .GroupBy(c => c.CustomerId)
+            .Select(g => new
+            {
+                CustomerId = g.Key,
+                PotentialRevenue = g.Sum(c => (decimal)c.Quantity * ((c.Product!.OnlineDiscountPrice ?? c.Product.OnlinePrice ?? c.Product.DiscountPrice ?? c.Product.Price) + (c.ProductVariant != null ? (c.ProductVariant.OnlinePriceAdjustment ?? c.ProductVariant.PriceAdjustment ?? 0m) : 0m)))
+            })
+            .ToListAsync();
+
+        int activeAbandonedCount = abandonedCarts.Count;
+        decimal activeAbandonedValue = abandonedCarts.Sum(c => c.PotentialRevenue);
+
+        var remindersQuery = db.Customers.AsNoTracking().Where(c => c.AbandonedCartReminderSentAt != null);
+        var recoveredQuery = db.Customers.AsNoTracking().Where(c => c.IsAbandonedCartRecovered);
+        if (startDate.HasValue)
+        {
+            remindersQuery = remindersQuery.Where(c => c.AbandonedCartReminderSentAt >= startDate.Value.Date);
+            recoveredQuery = recoveredQuery.Where(c => c.AbandonedCartRecoveredAt >= startDate.Value.Date);
+        }
+        if (endDate.HasValue)
+        {
+            var endInclusive = endDate.Value.Date.AddDays(1).AddTicks(-1);
+            remindersQuery = remindersQuery.Where(c => c.AbandonedCartReminderSentAt <= endInclusive);
+            recoveredQuery = recoveredQuery.Where(c => c.AbandonedCartRecoveredAt <= endInclusive);
+        }
+
+        int remindersSentCount = await remindersQuery.CountAsync();
+        var recoveredList = await recoveredQuery.Select(c => new { c.AbandonedCartValue }).ToListAsync();
+        int recoveredCount = recoveredList.Count;
+        decimal recoveredRevenue = recoveredList.Sum(c => c.AbandonedCartValue ?? 0m);
+        double recoveryRate = (activeAbandonedCount + recoveredCount) > 0
+            ? Math.Round((double)recoveredCount / (activeAbandonedCount + recoveredCount) * 100, 1)
+            : 0.0;
+
+        // 11. Real Integrations Status from StoreInfo
+        var storeInfo = await db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
+
+        return Ok(new
+        {
+            summary = new
+            {
+                totalOrders,
+                activeOrders = activeOrdersList.Count,
+                deliveredOrders = deliveredOrdersList.Count,
+                cancelledOrders = cancelledOrdersCount,
+                returnedOrders = returnedOrdersList.Count,
+                grossRevenue,
+                deliveredRevenue,
+                aov,
+                fulfillmentRate,
+                returnCancelRate,
+                cancelRate,
+                returnRate
+            },
+            hourlyDistribution,
+            peakHour = new
+            {
+                hour = peakHour,
+                label = $"{peakHour:D2}:00",
+                orders = peakHourOrders
+            },
+            statusBreakdown,
+            paymentMethods,
+            topGovernorates,
+            customerRepeat = new
+            {
+                totalCustomers,
+                repeatCustomersCount = repeatCustomers.Count,
+                repeatRate = customerRepeatRate,
+                avgOrdersPerCustomer,
+                avgRepeatCustomerLtv,
+                avgDaysBetweenOrders,
+                topRepeatCustomers
+            },
+            productRepeat = new
+            {
+                totalProducts = productSalesAgg.Count,
+                overallProductRepeatRate,
+                topRepeatProducts
+            },
+            topProducts,
+            slowMovingProducts,
+            crossSellPairs,
+            categoryBreakdown,
+            shippingPerformance = new
+            {
+                totalShipments,
+                deliveredCount = shipDelivered,
+                deliveredPct = totalShipments > 0 ? Math.Round((double)shipDelivered / totalShipments * 100, 1) : 0.0,
+                inTransitCount = shipInTransit,
+                inTransitPct = totalShipments > 0 ? Math.Round((double)shipInTransit / totalShipments * 100, 1) : 0.0,
+                returnedCount = shipReturned,
+                returnedPct = totalShipments > 0 ? Math.Round((double)shipReturned / totalShipments * 100, 1) : 0.0,
+                bostaTotal,
+                bostaDeliveredPct = bostaTotal > 0 ? Math.Round((double)bostaOrders.Count(o => o.Status == OrderStatus.Delivered) / bostaTotal * 100, 1) : 0.0,
+                bostaInTransitPct = bostaTotal > 0 ? Math.Round((double)bostaOrders.Count(o => o.Status == OrderStatus.OutForDelivery) / bostaTotal * 100, 1) : 0.0,
+                bostaReturnedPct = bostaTotal > 0 ? Math.Round((double)bostaOrders.Count(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping || o.Status == OrderStatus.PartiallyReturned) / bostaTotal * 100, 1) : 0.0,
+                deliverySpeedByCity
+            },
+            returnsAnalytics = new
+            {
+                totalReturnRequests,
+                returnOrdersCount = returnedOrdersList.Count,
+                returnRate,
+                codOrdersCount = codOrders.Count,
+                codRefusalCount,
+                codRefusalRate,
+                returnShippingLoss,
+                topReturnReasons,
+                highRiskGovernorates
+            },
+            profitBreakdown = new
+            {
+                revenue = grossRevenue,
+                ordersCount = activeOrdersList.Count,
+                cogs = realCogs,
+                missingCostItemsCount,
+                shippingCost,
+                collectedShippingFee,
+                returnShippingLoss,
+                discountsTotal,
+                electronicPaymentVolume
+            },
+            abandonedCarts = new
+            {
+                activeAbandonedCount,
+                activeAbandonedValue,
+                remindersSentCount,
+                recoveredCount,
+                recoveredRevenue,
+                recoveryRate
+            },
+            integrations = new
+            {
+                hasFacebookPixel = !string.IsNullOrWhiteSpace(storeInfo?.FacebookPixelId),
+                facebookPixelId = storeInfo?.FacebookPixelId ?? "",
+                hasFacebookCapi = !string.IsNullOrWhiteSpace(storeInfo?.FacebookCapiToken),
+                facebookAdAccountId = storeInfo?.FacebookAdAccountId ?? "",
+                hasTikTokPixel = !string.IsNullOrWhiteSpace(storeInfo?.TikTokPixelId),
+                tikTokPixelId = storeInfo?.TikTokPixelId ?? "",
+                hasGa4 = !string.IsNullOrWhiteSpace(storeInfo?.Ga4CredentialsJson),
+                ga4PropertyId = storeInfo?.Ga4PropertyId ?? "",
+                isWhatsAppStoreConnected = storeInfo?.IsWhatsAppStoreConnected ?? false
+            }
         });
     }
 

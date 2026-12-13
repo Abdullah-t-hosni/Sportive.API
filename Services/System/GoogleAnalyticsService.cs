@@ -187,24 +187,34 @@ namespace Sportive.API.Services
                         topProducts.Add(new { name = title, views = views });
                     }
                 }
-                // 4. Session Metrics (Last 7 Days)
+                // 4. Session Metrics & Period Total Users
                 var sessionRequest = new RunReportRequest
                 {
                     Property = $"properties/{_propertyId}",
                     DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Metrics = { new Metric { Name = "averageSessionDuration" }, new Metric { Name = "bounceRate" } }
+                    Metrics =
+                    {
+                        new Metric { Name = "averageSessionDuration" },
+                        new Metric { Name = "bounceRate" },
+                        new Metric { Name = "totalUsers" },
+                        new Metric { Name = "sessions" }
+                    }
                 };
                 
                 string avgDurationStr = "00:00";
                 string bounceRateStr = "0%";
+                long totalPeriodUsers = 0;
+                long totalSessions = 0;
                 
                 try 
                 {
                     var sessionResponse = await client.RunReportAsync(sessionRequest);
                     if (sessionResponse.Rows.Count > 0)
                     {
-                        var avgDurationSec = double.Parse(sessionResponse.Rows[0].MetricValues[0].Value);
-                        var bounceRateVal = double.Parse(sessionResponse.Rows[0].MetricValues[1].Value);
+                        double.TryParse(sessionResponse.Rows[0].MetricValues[0].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var avgDurationSec);
+                        double.TryParse(sessionResponse.Rows[0].MetricValues[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var bounceRateVal);
+                        long.TryParse(sessionResponse.Rows[0].MetricValues[2].Value, out totalPeriodUsers);
+                        long.TryParse(sessionResponse.Rows[0].MetricValues[3].Value, out totalSessions);
                         
                         var timeSpan = TimeSpan.FromSeconds(avgDurationSec);
                         avgDurationStr = $"{(int)timeSpan.TotalMinutes:D2}:{timeSpan.Seconds:D2}";
@@ -213,7 +223,7 @@ namespace Sportive.API.Services
                 } 
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to fetch session metrics, using fallback");
+                    _logger.LogWarning(ex, "Failed to fetch session metrics");
                 }
 
                 // 5. Devices & Operating Systems Data
@@ -429,13 +439,18 @@ namespace Sportive.API.Services
 
                 var result = new
                 {
+                    isConnected = true,
+                    isMock = false,
+                    propertyId = _propertyId,
                     activeUsers = activeUsers,
+                    totalUsers = totalPeriodUsers,
+                    sessions = totalSessions,
                     devices = new { mobile = mobilePercent, desktop = desktopPercent }, 
-                    countries = countriesList.Count > 0 ? countriesList.ToArray() : new object[] { new { name = "مصر", percent = "100%" } },
+                    countries = countriesList.ToArray(),
                     cities = citiesList,
                     topPages = topPages,
                     topProducts = topProducts,
-                    trafficSources = trafficSources.Count > 0 ? trafficSources.ToArray() : GetMockSources(),
+                    trafficSources = trafficSources.ToArray(),
                     operatingSystems = osList,
                     browsers = browserList,
                     userLoyalty = new { newPercent = newPercent, returningPercent = returningPercent },
@@ -458,47 +473,25 @@ namespace Sportive.API.Services
         {
             return new
             {
+                isConnected = false,
                 isMock = true,
+                propertyId = _propertyId,
                 error = errorMsg,
-                activeUsers = 24,
-                devices = new { mobile = "82%", desktop = "18%" },
-                countries = new[]
-                {
-                    new { name = "مصر", percent = "98.2%" },
-                    new { name = "السعودية", percent = "1.1%" },
-                    new { name = "أخرى", percent = "0.7%" }
-                },
-                cities = new[]
-                {
-                    new { name = "القاهرة", users = 4520 },
-                    new { name = "الإسكندرية", users = 1250 },
-                    new { name = "المنصورة", users = 840 },
-                    new { name = "طنطا", users = 420 }
-                },
-                topPages = new[]
-                {
-                    new { path = "/", title = "الرئيسية", views = 12540, trend = "+12%" },
-                    new { path = "/category/shoes", title = "الأحذية الرياضية", views = 8430, trend = "+5%" }
-                },
-                topProducts = new[]
-                {
-                    new { name = "حذاء ركض الترا بوست", views = 1240 },
-                    new { name = "تيشيرت رياضي دراي فيت", views = 850 }
-                },
-                trafficSources = GetMockSources(),
-                sessionDuration = "2:15", 
-                bounceRate = "38.5%"
-            };
-        }
-
-        private object[] GetMockSources()
-        {
-            return new object[]
-            {
-                new { name = "فيسبوك (Facebook Ads)", users = 3450, percent = "48.5%" },
-                new { name = "إنستجرام (Instagram)", users = 2100, percent = "29.5%" },
-                new { name = "زيارة مباشرة / واتساب", users = 980, percent = "13.8%" },
-                new { name = "بحث جوجل (Google)", users = 580, percent = "8.2%" }
+                activeUsers = 0,
+                totalUsers = 0,
+                sessions = 0,
+                devices = new { mobile = "0%", desktop = "0%" },
+                countries = Array.Empty<object>(),
+                cities = Array.Empty<object>(),
+                topPages = Array.Empty<object>(),
+                topProducts = Array.Empty<object>(),
+                trafficSources = Array.Empty<object>(),
+                operatingSystems = Array.Empty<object>(),
+                browsers = Array.Empty<object>(),
+                userLoyalty = new { newPercent = "0%", returningPercent = "0%" },
+                searchTerms = Array.Empty<object>(),
+                sessionDuration = "00:00",
+                bounceRate = "0%"
             };
         }
     }
