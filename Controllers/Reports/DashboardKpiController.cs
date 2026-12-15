@@ -634,6 +634,7 @@ public class DashboardKpiController : ControllerBase
             .Select(p => new
             {
                 p.Id,
+                p.Slug,
                 p.NameAr,
                 p.NameEn,
                 p.SKU,
@@ -648,6 +649,7 @@ public class DashboardKpiController : ControllerBase
             .Select(p => new
             {
                 id = p.Id,
+                slug = p.Slug,
                 name = string.IsNullOrWhiteSpace(p.NameAr) ? p.NameEn : p.NameAr,
                 sku = p.SKU,
                 price = p.Price,

@@ -120,7 +120,7 @@ namespace Sportive.API.Services
         {
             var start = startDate?.ToString("yyyy-MM-dd") ?? "2020-01-01";
             var end = endDate?.ToString("yyyy-MM-dd") ?? "today";
-            string cacheKey = $"GA4_StoreVisitorsStats_v4_{start}_{end}";
+            string cacheKey = $"GA4_StoreVisitorsStats_v6_{start}_{end}";
 
             if (_cache.TryGetValue(cacheKey, out object? cachedResult) && cachedResult != null)
             {
@@ -589,6 +589,8 @@ namespace Sportive.API.Services
                                 {
                                     productOpportunities.Add(new
                                     {
+                                        productId = prod.Id,
+                                        path,
                                         type = "out_of_stock",
                                         severity = "critical",
                                         name = displayName,
@@ -607,6 +609,8 @@ namespace Sportive.API.Services
                                 {
                                     productOpportunities.Add(new
                                     {
+                                        productId = prod.Id,
+                                        path,
                                         type = "low_conversion",
                                         severity = "warning",
                                         name = displayName,
