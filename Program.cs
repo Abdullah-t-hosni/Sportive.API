@@ -557,7 +557,13 @@ try
             "ALTER TABLE `PayrollItems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
             "ALTER TABLE `payrollitems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
             "ALTER TABLE `Customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;",
-            "ALTER TABLE `customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;"
+            "ALTER TABLE `customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueRevealText` VARCHAR(100) NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueRevealText` VARCHAR(100) NULL;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueHideText` VARCHAR(100) NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` VARCHAR(100) NULL;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` VARCHAR(128) NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` VARCHAR(128) NULL;"
         };
         foreach (var cmd in feeAlterCmds)
         {

@@ -41,7 +41,6 @@ public class SettingsController : ControllerBase
     private async Task EnsureBostaColumnsExistAsync()
     {
         if (_bostaColumnsChecked) return;
-        _bostaColumnsChecked = true;
 
         try
         {
@@ -84,8 +83,11 @@ public class SettingsController : ControllerBase
             "ALTER TABLE `StoreSettings` ADD `PrepaidDiscountPercentage` decimal(18,2) NOT NULL DEFAULT 5.0;",
             "ALTER TABLE `Orders` ADD `PrepaidDiscount` decimal(18,2) NOT NULL DEFAULT 0.0;",
             "ALTER TABLE `StoreSettings` ADD `PosRevenueRevealText` varchar(100) NULL;",
+            "ALTER TABLE `storesettings` ADD `PosRevenueRevealText` varchar(100) NULL;",
             "ALTER TABLE `StoreSettings` ADD `PosRevenueHideText` varchar(100) NULL;",
-            "ALTER TABLE `StoreSettings` ADD `PosRevenuePinHash` varchar(128) NULL;"
+            "ALTER TABLE `storesettings` ADD `PosRevenueHideText` varchar(100) NULL;",
+            "ALTER TABLE `StoreSettings` ADD `PosRevenuePinHash` varchar(128) NULL;",
+            "ALTER TABLE `storesettings` ADD `PosRevenuePinHash` varchar(128) NULL;"
         };
 
 
@@ -100,6 +102,7 @@ public class SettingsController : ControllerBase
                 // Column already exists or error ignored
             }
         }
+        _bostaColumnsChecked = true;
     }
 
     // GET /api/settings
@@ -109,13 +112,13 @@ public class SettingsController : ControllerBase
     {
         try
         {
+            await EnsureBostaColumnsExistAsync();
             var cached = await _cache.GetAsync<StoreInfo>(SettingsCacheKey);
             if (cached != null)
             {
                 return Ok(cached);
             }
 
-            await EnsureBostaColumnsExistAsync();
             var info = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(x => x.StoreConfigId == 1);
             if (info == null)
             {
