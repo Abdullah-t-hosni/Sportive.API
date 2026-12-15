@@ -12,7 +12,7 @@ public interface IFacebookCapiService
 {
     Task SendPurchaseEventAsync(Order order, string clientIp, string userAgent, string? fbp, string? fbc, string? eventSourceUrl = null);
     Task SendEventAsync(string eventName, string eventId, string clientIp, string userAgent, string? fbp, string? fbc, object? customData = null, object? userData = null, string? eventSourceUrl = null);
-    Task<List<object>> GetAdAccountCampaignsAsync(string? adAccountId = null);
+    Task<List<object>> GetAdAccountCampaignsAsync(string? adAccountId = null, DateTime? startDate = null, DateTime? endDate = null);
 }
 
 public class FacebookCapiService : IFacebookCapiService
@@ -227,7 +227,7 @@ public class FacebookCapiService : IFacebookCapiService
         catch { return null; }
     }
 
-    public async Task<List<object>> GetAdAccountCampaignsAsync(string? adAccountId = null)
+    public async Task<List<object>> GetAdAccountCampaignsAsync(string? adAccountId = null, DateTime? startDate = null, DateTime? endDate = null)
     {
         var result = new List<object>();
         try
@@ -252,7 +252,11 @@ public class FacebookCapiService : IFacebookCapiService
                 accountIdToUse = "act_" + accountIdToUse;
             }
 
-            var url = $"https://graph.facebook.com/v20.0/{accountIdToUse}/campaigns?fields=id,name,status,effective_status,insights.date_preset(maximum){{spend,actions,impressions,clicks,cpc,ctr}}&access_token={settings.FacebookCapiToken}";
+            string insightsRange = (startDate.HasValue && endDate.HasValue)
+                ? $"insights.time_range({{'since':'{startDate.Value:yyyy-MM-dd}','until':'{endDate.Value:yyyy-MM-dd}'}})"
+                : "insights.date_preset(maximum)";
+
+            var url = $"https://graph.facebook.com/v20.0/{accountIdToUse}/campaigns?fields=id,name,status,effective_status,{insightsRange}{{spend,actions,impressions,clicks,cpc,ctr}}&access_token={settings.FacebookCapiToken}";
 
             var response = await _httpClient.GetAsync(url);
             if (response.IsSuccessStatusCode)

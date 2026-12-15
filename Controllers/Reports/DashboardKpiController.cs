@@ -156,9 +156,11 @@ public class DashboardKpiController : ControllerBase
     [HttpGet("facebook-campaigns")]
     public async Task<IActionResult> GetFacebookCampaigns(
         [FromServices] IFacebookCapiService facebookService,
-        [FromQuery] string? adAccountId = null)
+        [FromQuery] string? adAccountId = null,
+        [FromQuery] DateTime? startDate = null,
+        [FromQuery] DateTime? endDate = null)
     {
-        var result = await facebookService.GetAdAccountCampaignsAsync(adAccountId);
+        var result = await facebookService.GetAdAccountCampaignsAsync(adAccountId, startDate, endDate);
         return Ok(result);
     }
 
@@ -352,6 +354,7 @@ public class DashboardKpiController : ControllerBase
                 o.TemporalDiscount,
                 o.PrepaidDiscount,
                 o.LoyaltyDiscountAmount,
+                o.CouponCode,
                 o.CreatedAt,
                 o.ActualDeliveryDate,
                 o.BostaDeliveryId,
@@ -813,7 +816,140 @@ public class DashboardKpiController : ControllerBase
             ? Math.Round((double)recoveredCount / (activeAbandonedCount + recoveredCount) * 100, 1)
             : 0.0;
 
-        // 11. Real Integrations Status from StoreInfo
+        // 11. Real Period-over-Period Comparison (only when a date range is selected)
+        object? comparison = null;
+        if (startDate.HasValue && endDate.HasValue)
+        {
+            var daysSpan = Math.Max(1, (endDate.Value.Date - startDate.Value.Date).Days + 1);
+            var prevStart = startDate.Value.Date.AddDays(-daysSpan);
+            var prevEnd = startDate.Value.Date.AddTicks(-1);
+
+            var prevOrders = await db.Orders.AsNoTracking()
+                .Where(o => o.Source == OrderSource.Website && !o.OrderNumber.EndsWith("-RTN") && o.CreatedAt >= prevStart && o.CreatedAt <= prevEnd)
+                .Select(o => new { o.Status, o.TotalAmount })
+                .ToListAsync();
+
+            var prevTotal = prevOrders.Count;
+            var prevActive = prevOrders.Where(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned).ToList();
+            var prevDelivered = prevOrders.Count(o => o.Status == OrderStatus.Delivered);
+            var prevCancelRet = prevOrders.Count(o => o.Status == OrderStatus.Cancelled || o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping);
+            decimal prevRev = prevActive.Sum(o => o.TotalAmount);
+            decimal prevAov = prevActive.Count > 0 ? Math.Round(prevRev / prevActive.Count, 2) : 0m;
+            double prevFulfill = prevTotal > 0 ? Math.Round((double)prevDelivered / prevTotal * 100, 1) : 0.0;
+            double prevCancelRetRate = prevTotal > 0 ? Math.Round((double)prevCancelRet / prevTotal * 100, 1) : 0.0;
+
+            comparison = new
+            {
+                periodDays = daysSpan,
+                revenueGrowthPct = GrowthPct(grossRevenue, prevRev),
+                ordersGrowthPct = GrowthPct(activeOrdersList.Count, prevActive.Count),
+                aovGrowthPct = GrowthPct(aov, prevAov),
+                fulfillmentDiffPct = Math.Round(fulfillmentRate - prevFulfill, 1),
+                returnCancelDiffPct = Math.Round(returnCancelRate - prevCancelRetRate, 1),
+                prevRevenue = prevRev,
+                prevActiveOrders = prevActive.Count
+            };
+        }
+
+        // 12. Real Daily Sales & Orders Trend
+        var dailySalesTrend = orders
+            .GroupBy(o => o.CreatedAt.Date)
+            .OrderBy(g => g.Key)
+            .Select(g => new
+            {
+                date = g.Key.ToString("yyyy-MM-dd"),
+                label = g.Key.ToString("dd/MM"),
+                orders = g.Count(),
+                activeOrders = g.Count(x => x.Status != OrderStatus.Cancelled && x.Status != OrderStatus.Returned),
+                revenue = g.Where(x => x.Status != OrderStatus.Cancelled && x.Status != OrderStatus.Returned).Sum(x => x.TotalAmount),
+                cancelled = g.Count(x => x.Status == OrderStatus.Cancelled),
+                returned = g.Count(x => x.Status == OrderStatus.Returned || x.Status == OrderStatus.ReturnInShipping || x.Status == OrderStatus.PartiallyReturned)
+            })
+            .ToList();
+
+        // 13. Real Weekday Performance (Sat -> Fri)
+        var dayOrder = new[] { DayOfWeek.Saturday, DayOfWeek.Sunday, DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday };
+        var dayLabelsAr = new Dictionary<DayOfWeek, string>
+        {
+            [DayOfWeek.Saturday] = "السبت",
+            [DayOfWeek.Sunday] = "الأحد",
+            [DayOfWeek.Monday] = "الاثنين",
+            [DayOfWeek.Tuesday] = "الثلاثاء",
+            [DayOfWeek.Wednesday] = "الأربعاء",
+            [DayOfWeek.Thursday] = "الخميس",
+            [DayOfWeek.Friday] = "الجمعة",
+        };
+        var weekdayDistribution = dayOrder.Select(d =>
+        {
+            var dayOrders = activeOrdersList.Where(o => o.CreatedAt.DayOfWeek == d).ToList();
+            return new
+            {
+                day = d.ToString(),
+                labelAr = dayLabelsAr[d],
+                orders = dayOrders.Count,
+                revenue = dayOrders.Sum(x => x.TotalAmount)
+            };
+        }).ToList();
+
+        // 14. Real Coupon / Promo Code Performance
+        var couponPerformance = activeOrdersList
+            .Where(o => !string.IsNullOrWhiteSpace(o.CouponCode))
+            .GroupBy(o => o.CouponCode!.Trim().ToUpperInvariant())
+            .Select(g => new
+            {
+                code = g.Key,
+                ordersCount = g.Count(),
+                revenue = g.Sum(x => x.TotalAmount),
+                totalDiscount = g.Sum(x => x.DiscountAmount)
+            })
+            .OrderByDescending(x => x.revenue)
+            .Take(10)
+            .ToList();
+
+        // 15. Top Returned Products (from Returned/PartiallyReturned/ReturnInShipping orders & ReturnedQuantity)
+        var allOrderIdsInPeriod = orders.Select(o => o.Id).ToList();
+        var returnedOrderIdSet = new HashSet<int>(returnedOrdersList.Select(o => o.Id));
+        var topReturnedProducts = allOrderIdsInPeriod.Count == 0
+            ? new List<object>()
+            : (await db.OrderItems.AsNoTracking()
+                .Where(oi => allOrderIdsInPeriod.Contains(oi.OrderId))
+                .Select(oi => new
+                {
+                    oi.OrderId,
+                    oi.ProductId,
+                    oi.ProductNameAr,
+                    oi.ProductNameEn,
+                    oi.Quantity,
+                    oi.ReturnedQuantity,
+                    Slug = oi.Product != null ? oi.Product.Slug : null
+                })
+                .ToListAsync())
+                .GroupBy(x => x.ProductId.HasValue ? $"id:{x.ProductId}" : $"name:{x.ProductNameAr}")
+                .Select(g =>
+                {
+                    var first = g.First();
+                    int totalOrdered = g.Sum(x => x.Quantity);
+                    int returnedUnits = g.Sum(x => returnedOrderIdSet.Contains(x.OrderId) ? Math.Max(x.Quantity, x.ReturnedQuantity) : x.ReturnedQuantity);
+                    double retRate = totalOrdered > 0 ? Math.Round((double)returnedUnits / totalOrdered * 100, 1) : 0.0;
+                    return new
+                    {
+                        productId = first.ProductId,
+                        slug = first.Slug,
+                        nameAr = string.IsNullOrWhiteSpace(first.ProductNameAr) ? first.ProductNameEn : first.ProductNameAr,
+                        nameEn = string.IsNullOrWhiteSpace(first.ProductNameEn) ? first.ProductNameAr : first.ProductNameEn,
+                        totalOrdered,
+                        returnedUnits,
+                        returnRate = retRate
+                    };
+                })
+                .Where(x => x.returnedUnits > 0)
+                .OrderByDescending(x => x.returnedUnits)
+                .ThenByDescending(x => x.returnRate)
+                .Take(8)
+                .Cast<object>()
+                .ToList();
+
+        // 16. Real Integrations Status from StoreInfo
         var storeInfo = await db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
 
         return Ok(new
@@ -825,6 +961,7 @@ public class DashboardKpiController : ControllerBase
                 deliveredOrders = deliveredOrdersList.Count,
                 cancelledOrders = cancelledOrdersCount,
                 returnedOrders = returnedOrdersList.Count,
+                totalUnitsSold = totalUnitsSoldAll,
                 grossRevenue,
                 deliveredRevenue,
                 aov,
@@ -833,6 +970,10 @@ public class DashboardKpiController : ControllerBase
                 cancelRate,
                 returnRate
             },
+            comparison,
+            dailySalesTrend,
+            weekdayDistribution,
+            couponPerformance,
             hourlyDistribution,
             peakHour = new
             {
@@ -888,7 +1029,8 @@ public class DashboardKpiController : ControllerBase
                 codRefusalRate,
                 returnShippingLoss,
                 topReturnReasons,
-                highRiskGovernorates
+                highRiskGovernorates,
+                topReturnedProducts
             },
             profitBreakdown = new
             {
