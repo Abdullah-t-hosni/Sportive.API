@@ -522,7 +522,7 @@ public class DashboardKpiController : ControllerBase
         var orderCustomerLookup = activeOrdersList.ToDictionary(o => o.Id, o => o.CustomerId);
 
         var orderItems = activeOrderIds.Count == 0
-            ? new List<(int OrderId, int? ProductId, string NameAr, string NameEn, int NetQty, decimal TotalPrice, decimal? CostPrice, string CategoryAr)>()
+            ? new List<(int OrderId, int? ProductId, string NameAr, string NameEn, int NetQty, decimal TotalPrice, decimal? CostPrice, string CategoryAr, string? Size, string? Color)>()
             : (await db.OrderItems.AsNoTracking()
                 .Where(oi => activeOrderIds.Contains(oi.OrderId))
                 .Select(oi => new
@@ -534,7 +534,9 @@ public class DashboardKpiController : ControllerBase
                     NetQty = oi.Quantity - oi.ReturnedQuantity,
                     oi.TotalPrice,
                     CostPrice = oi.Product != null ? oi.Product.CostPrice : null,
-                    CategoryAr = oi.Product != null && oi.Product.Category != null ? oi.Product.Category.NameAr : "أخرى"
+                    CategoryAr = oi.Product != null && oi.Product.Category != null ? oi.Product.Category.NameAr : "أخرى",
+                    oi.Size,
+                    oi.Color
                 })
                 .ToListAsync())
                 .Select(x => (
@@ -545,7 +547,9 @@ public class DashboardKpiController : ControllerBase
                     NetQty: x.NetQty > 0 ? x.NetQty : 0,
                     x.TotalPrice,
                     x.CostPrice,
-                    x.CategoryAr
+                    x.CategoryAr,
+                    x.Size,
+                    x.Color
                 ))
                 .ToList();
 
@@ -780,19 +784,46 @@ public class DashboardKpiController : ControllerBase
             .Where(o => o.PaymentMethod == PaymentMethod.CreditCard || o.PaymentMethod == PaymentMethod.Bank || o.PaymentMethod == PaymentMethod.Vodafone || o.PaymentMethod == PaymentMethod.InstaPay)
             .Sum(o => o.TotalAmount);
 
-        // 10. Abandoned Carts (Real)
-        var abandonedCarts = await db.CartItems.AsNoTracking()
+        // 10. Abandoned Carts (Real + Top 5 Active Details with Phone)
+        var abandonedCartsRaw = await db.CartItems.AsNoTracking()
             .Where(c => c.Product != null)
-            .GroupBy(c => c.CustomerId)
-            .Select(g => new
+            .Select(c => new
             {
-                CustomerId = g.Key,
-                PotentialRevenue = g.Sum(c => (decimal)c.Quantity * ((c.Product!.OnlineDiscountPrice ?? c.Product.OnlinePrice ?? c.Product.DiscountPrice ?? c.Product.Price) + (c.ProductVariant != null ? (c.ProductVariant.OnlinePriceAdjustment ?? c.ProductVariant.PriceAdjustment ?? 0m) : 0m)))
+                c.CustomerId,
+                CustomerName = c.Customer != null ? c.Customer.FullName : "عميل أونلاين",
+                CustomerPhoneEncrypted = c.Customer != null ? c.Customer.PhoneEncrypted : null,
+                c.Quantity,
+                LineValue = (decimal)c.Quantity * ((c.Product!.OnlineDiscountPrice ?? c.Product.OnlinePrice ?? c.Product.DiscountPrice ?? c.Product.Price) + (c.ProductVariant != null ? (c.ProductVariant.OnlinePriceAdjustment ?? c.ProductVariant.PriceAdjustment ?? 0m) : 0m))
             })
             .ToListAsync();
 
-        int activeAbandonedCount = abandonedCarts.Count;
-        decimal activeAbandonedValue = abandonedCarts.Sum(c => c.PotentialRevenue);
+        var abandonedCartsGrouped = abandonedCartsRaw
+            .GroupBy(c => c.CustomerId)
+            .Select(g =>
+            {
+                var first = g.First();
+                string phone = "";
+                if (!string.IsNullOrEmpty(first.CustomerPhoneEncrypted))
+                {
+                    phone = Customer.EncryptionHelper != null
+                        ? Customer.EncryptionHelper.Decrypt(first.CustomerPhoneEncrypted)
+                        : first.CustomerPhoneEncrypted;
+                }
+                return new
+                {
+                    customerId = g.Key,
+                    customerName = string.IsNullOrWhiteSpace(first.CustomerName) ? "عميل أونلاين" : first.CustomerName,
+                    phone,
+                    itemsCount = g.Sum(x => x.Quantity),
+                    cartValue = g.Sum(x => x.LineValue)
+                };
+            })
+            .OrderByDescending(x => x.cartValue)
+            .ToList();
+
+        int activeAbandonedCount = abandonedCartsGrouped.Count;
+        decimal activeAbandonedValue = abandonedCartsGrouped.Sum(c => c.cartValue);
+        var topAbandonedCarts = abandonedCartsGrouped.Take(5).ToList();
 
         var remindersQuery = db.Customers.AsNoTracking().Where(c => c.AbandonedCartReminderSentAt != null);
         var recoveredQuery = db.Customers.AsNoTracking().Where(c => c.IsAbandonedCartRecovered);
@@ -906,11 +937,11 @@ public class DashboardKpiController : ControllerBase
             .Take(10)
             .ToList();
 
-        // 15. Top Returned Products (from Returned/PartiallyReturned/ReturnInShipping orders & ReturnedQuantity)
+        // 15. Top Returned Products + Top Returned Sizes + High-Refusal COD Customers
         var allOrderIdsInPeriod = orders.Select(o => o.Id).ToList();
         var returnedOrderIdSet = new HashSet<int>(returnedOrdersList.Select(o => o.Id));
-        var topReturnedProducts = allOrderIdsInPeriod.Count == 0
-            ? new List<object>()
+        var allPeriodItemsRaw = allOrderIdsInPeriod.Count == 0
+            ? new List<(int OrderId, int? ProductId, string ProductNameAr, string ProductNameEn, int Quantity, int ReturnedQuantity, string? Slug, string? Size)>()
             : (await db.OrderItems.AsNoTracking()
                 .Where(oi => allOrderIdsInPeriod.Contains(oi.OrderId))
                 .Select(oi => new
@@ -921,33 +952,204 @@ public class DashboardKpiController : ControllerBase
                     oi.ProductNameEn,
                     oi.Quantity,
                     oi.ReturnedQuantity,
-                    Slug = oi.Product != null ? oi.Product.Slug : null
+                    Slug = oi.Product != null ? oi.Product.Slug : null,
+                    oi.Size
                 })
                 .ToListAsync())
-                .GroupBy(x => x.ProductId.HasValue ? $"id:{x.ProductId}" : $"name:{x.ProductNameAr}")
-                .Select(g =>
-                {
-                    var first = g.First();
-                    int totalOrdered = g.Sum(x => x.Quantity);
-                    int returnedUnits = g.Sum(x => returnedOrderIdSet.Contains(x.OrderId) ? Math.Max(x.Quantity, x.ReturnedQuantity) : x.ReturnedQuantity);
-                    double retRate = totalOrdered > 0 ? Math.Round((double)returnedUnits / totalOrdered * 100, 1) : 0.0;
-                    return new
-                    {
-                        productId = first.ProductId,
-                        slug = first.Slug,
-                        nameAr = string.IsNullOrWhiteSpace(first.ProductNameAr) ? first.ProductNameEn : first.ProductNameAr,
-                        nameEn = string.IsNullOrWhiteSpace(first.ProductNameEn) ? first.ProductNameAr : first.ProductNameEn,
-                        totalOrdered,
-                        returnedUnits,
-                        returnRate = retRate
-                    };
-                })
-                .Where(x => x.returnedUnits > 0)
-                .OrderByDescending(x => x.returnedUnits)
-                .ThenByDescending(x => x.returnRate)
-                .Take(8)
-                .Cast<object>()
+                .Select(x => (x.OrderId, x.ProductId, x.ProductNameAr, x.ProductNameEn, x.Quantity, x.ReturnedQuantity, x.Slug, x.Size))
                 .ToList();
+
+        var topReturnedProducts = allPeriodItemsRaw
+            .GroupBy(x => x.ProductId.HasValue ? $"id:{x.ProductId}" : $"name:{x.ProductNameAr}")
+            .Select(g =>
+            {
+                var first = g.First();
+                int totalOrdered = g.Sum(x => x.Quantity);
+                int returnedUnits = g.Sum(x => returnedOrderIdSet.Contains(x.OrderId) ? Math.Max(x.Quantity, x.ReturnedQuantity) : x.ReturnedQuantity);
+                double retRate = totalOrdered > 0 ? Math.Round((double)returnedUnits / totalOrdered * 100, 1) : 0.0;
+                return new
+                {
+                    productId = first.ProductId,
+                    slug = first.Slug,
+                    nameAr = string.IsNullOrWhiteSpace(first.ProductNameAr) ? first.ProductNameEn : first.ProductNameAr,
+                    nameEn = string.IsNullOrWhiteSpace(first.ProductNameEn) ? first.ProductNameAr : first.ProductNameEn,
+                    totalOrdered,
+                    returnedUnits,
+                    returnRate = retRate
+                };
+            })
+            .Where(x => x.returnedUnits > 0)
+            .OrderByDescending(x => x.returnedUnits)
+            .ThenByDescending(x => x.returnRate)
+            .Take(8)
+            .ToList();
+
+        var topReturnedSizes = allPeriodItemsRaw
+            .Where(x => !string.IsNullOrWhiteSpace(x.Size))
+            .GroupBy(x => x.Size!.Trim().ToUpperInvariant())
+            .Select(g =>
+            {
+                int totalOrd = g.Sum(x => x.Quantity);
+                int retQty = g.Sum(x => returnedOrderIdSet.Contains(x.OrderId) ? Math.Max(x.Quantity, x.ReturnedQuantity) : x.ReturnedQuantity);
+                return new
+                {
+                    size = g.Key,
+                    totalOrdered = totalOrd,
+                    returnedUnits = retQty,
+                    returnRate = totalOrd > 0 ? Math.Round((double)retQty / totalOrd * 100, 1) : 0.0
+                };
+            })
+            .Where(x => x.returnedUnits > 0)
+            .OrderByDescending(x => x.returnedUnits)
+            .Take(8)
+            .ToList();
+
+        var highRefusalCustomers = orders
+            .Where(o => o.CustomerId > 0)
+            .GroupBy(o => o.CustomerId)
+            .Select(g =>
+            {
+                int tot = g.Count();
+                int refused = g.Count(x => x.Status == OrderStatus.Cancelled || x.Status == OrderStatus.Returned || x.Status == OrderStatus.ReturnInShipping);
+                var first = g.First();
+                string phone = "";
+                if (!string.IsNullOrEmpty(first.CustomerPhoneEncrypted))
+                {
+                    phone = Customer.EncryptionHelper != null
+                        ? Customer.EncryptionHelper.Decrypt(first.CustomerPhoneEncrypted)
+                        : first.CustomerPhoneEncrypted;
+                }
+                return new
+                {
+                    name = string.IsNullOrWhiteSpace(first.CustomerName) ? "عميل أونلاين" : first.CustomerName,
+                    phone,
+                    totalOrders = tot,
+                    refusedCount = refused,
+                    refusalRate = tot > 0 ? Math.Round((double)refused / tot * 100, 1) : 0.0
+                };
+            })
+            .Where(c => c.refusedCount >= 2)
+            .OrderByDescending(c => c.refusedCount)
+            .ThenByDescending(c => c.refusalRate)
+            .Take(8)
+            .ToList();
+
+        // 15b. Product Profitability (Real Gross Profit = Revenue - COGS per product)
+        var productProfitability = orderItems
+            .Where(x => x.NetQty > 0)
+            .GroupBy(x => x.ProductId.HasValue ? $"id:{x.ProductId}" : $"name:{x.NameAr}")
+            .Select(g =>
+            {
+                var first = g.First();
+                int units = g.Sum(x => x.NetQty);
+                decimal rev = g.Sum(x => x.TotalPrice);
+                decimal cogs = g.Sum(x => x.CostPrice.HasValue && x.CostPrice.Value > 0 ? x.NetQty * x.CostPrice.Value : 0m);
+                bool hasCost = g.Any(x => x.CostPrice.HasValue && x.CostPrice.Value > 0);
+                decimal profit = rev - cogs;
+                double margin = rev > 0 ? Math.Round((double)(profit / rev) * 100, 1) : 0.0;
+                return new
+                {
+                    productId = first.ProductId,
+                    nameAr = string.IsNullOrWhiteSpace(first.NameAr) ? first.NameEn : first.NameAr,
+                    nameEn = string.IsNullOrWhiteSpace(first.NameEn) ? first.NameAr : first.NameEn,
+                    units,
+                    revenue = rev,
+                    cogs,
+                    profit,
+                    marginPct = margin,
+                    hasCost
+                };
+            })
+            .OrderByDescending(x => x.profit)
+            .Take(10)
+            .ToList();
+
+        // 15c. Top Sizes & Colors Sold
+        int totalSizedUnits = orderItems.Where(x => x.NetQty > 0 && !string.IsNullOrWhiteSpace(x.Size)).Sum(x => x.NetQty);
+        var topSizes = orderItems
+            .Where(x => x.NetQty > 0 && !string.IsNullOrWhiteSpace(x.Size))
+            .GroupBy(x => x.Size!.Trim().ToUpperInvariant())
+            .Select(g => new
+            {
+                size = g.Key,
+                units = g.Sum(x => x.NetQty),
+                pct = totalSizedUnits > 0 ? Math.Round((double)g.Sum(x => x.NetQty) / totalSizedUnits * 100, 1) : 0.0
+            })
+            .OrderByDescending(x => x.units)
+            .Take(10)
+            .ToList();
+
+        int totalColoredUnits = orderItems.Where(x => x.NetQty > 0 && !string.IsNullOrWhiteSpace(x.Color)).Sum(x => x.NetQty);
+        var topColors = orderItems
+            .Where(x => x.NetQty > 0 && !string.IsNullOrWhiteSpace(x.Color))
+            .GroupBy(x => x.Color!.Trim())
+            .Select(g => new
+            {
+                color = g.Key,
+                units = g.Sum(x => x.NetQty),
+                pct = totalColoredUnits > 0 ? Math.Round((double)g.Sum(x => x.NetQty) / totalColoredUnits * 100, 1) : 0.0
+            })
+            .OrderByDescending(x => x.units)
+            .Take(10)
+            .ToList();
+
+        // 15d. Order Value Buckets (for Free Shipping Threshold optimization)
+        int actCnt = activeOrdersList.Count;
+        int b1 = activeOrdersList.Count(o => o.TotalAmount < 500);
+        int b2 = activeOrdersList.Count(o => o.TotalAmount >= 500 && o.TotalAmount < 1000);
+        int b3 = activeOrdersList.Count(o => o.TotalAmount >= 1000 && o.TotalAmount < 2000);
+        int b4 = activeOrdersList.Count(o => o.TotalAmount >= 2000);
+        var orderValueBuckets = new[]
+        {
+            new { label = "< 500", count = b1, pct = actCnt > 0 ? Math.Round((double)b1 / actCnt * 100, 1) : 0.0 },
+            new { label = "500 - 1,000", count = b2, pct = actCnt > 0 ? Math.Round((double)b2 / actCnt * 100, 1) : 0.0 },
+            new { label = "1,000 - 2,000", count = b3, pct = actCnt > 0 ? Math.Round((double)b3 / actCnt * 100, 1) : 0.0 },
+            new { label = "2,000+", count = b4, pct = actCnt > 0 ? Math.Round((double)b4 / actCnt * 100, 1) : 0.0 }
+        };
+
+        // 15e. Customer Segments (VIP / Repeat / One-Time / At-Risk > 60d) & New vs Returning Revenue
+        var allCustomerHistory = await db.Orders.AsNoTracking()
+            .Where(o => o.Source == OrderSource.Website && !o.OrderNumber.EndsWith("-RTN") && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CustomerId > 0)
+            .GroupBy(o => o.CustomerId)
+            .Select(g => new
+            {
+                CustomerId = g.Key,
+                OrderCount = g.Count(),
+                FirstOrderAt = g.Min(x => x.CreatedAt),
+                LastOrderAt = g.Max(x => x.CreatedAt)
+            })
+            .ToListAsync();
+
+        var firstOrderLookup = allCustomerHistory.ToDictionary(x => x.CustomerId, x => x.FirstOrderAt);
+        var nowUtc = DateTime.UtcNow;
+        var customerSegments = new
+        {
+            vipCount = allCustomerHistory.Count(c => c.OrderCount >= 3),
+            repeatCount = allCustomerHistory.Count(c => c.OrderCount == 2),
+            oneTimeCount = allCustomerHistory.Count(c => c.OrderCount == 1),
+            atRiskCount = allCustomerHistory.Count(c => (nowUtc - c.LastOrderAt).TotalDays > 60)
+        };
+
+        decimal newCustRev = 0m, retCustRev = 0m;
+        int newCustOrders = 0, retCustOrders = 0;
+        var periodStartCheck = startDate?.Date;
+        foreach (var o in activeOrdersList)
+        {
+            bool isNew = !periodStartCheck.HasValue
+                ? (!firstOrderLookup.TryGetValue(o.CustomerId, out var firstDt) || o.CreatedAt <= firstDt.AddMinutes(1))
+                : (firstOrderLookup.TryGetValue(o.CustomerId, out var firstDt2) && firstDt2 >= periodStartCheck.Value);
+            if (isNew) { newCustRev += o.TotalAmount; newCustOrders++; }
+            else { retCustRev += o.TotalAmount; retCustOrders++; }
+        }
+        var newVsReturningRevenue = new
+        {
+            newRevenue = newCustRev,
+            returningRevenue = retCustRev,
+            newOrders = newCustOrders,
+            returningOrders = retCustOrders,
+            newPct = grossRevenue > 0 ? Math.Round((double)(newCustRev / grossRevenue) * 100, 1) : 0.0,
+            returningPct = grossRevenue > 0 ? Math.Round((double)(retCustRev / grossRevenue) * 100, 1) : 0.0
+        };
 
         // 16. Real Integrations Status from StoreInfo
         var storeInfo = await db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
@@ -992,7 +1194,9 @@ public class DashboardKpiController : ControllerBase
                 avgOrdersPerCustomer,
                 avgRepeatCustomerLtv,
                 avgDaysBetweenOrders,
-                topRepeatCustomers
+                topRepeatCustomers,
+                segments = customerSegments,
+                newVsReturning = newVsReturningRevenue
             },
             productRepeat = new
             {
@@ -1001,6 +1205,10 @@ public class DashboardKpiController : ControllerBase
                 topRepeatProducts
             },
             topProducts,
+            productProfitability,
+            topSizes,
+            topColors,
+            orderValueBuckets,
             slowMovingProducts,
             crossSellPairs,
             categoryBreakdown,
@@ -1030,7 +1238,9 @@ public class DashboardKpiController : ControllerBase
                 returnShippingLoss,
                 topReturnReasons,
                 highRiskGovernorates,
-                topReturnedProducts
+                topReturnedProducts,
+                topReturnedSizes,
+                highRefusalCustomers
             },
             profitBreakdown = new
             {
@@ -1051,7 +1261,8 @@ public class DashboardKpiController : ControllerBase
                 remindersSentCount,
                 recoveredCount,
                 recoveredRevenue,
-                recoveryRate
+                recoveryRate,
+                topAbandonedCarts
             },
             integrations = new
             {
@@ -1066,6 +1277,171 @@ public class DashboardKpiController : ControllerBase
                 isWhatsAppStoreConnected = storeInfo?.IsWhatsAppStoreConnected ?? false
             }
         });
+    }
+
+    [HttpGet("store-analytics/export")]
+    public async Task<IActionResult> ExportStoreAnalytics(
+        [FromServices] AppDbContext db,
+        [FromQuery] DateTime? startDate = null,
+        [FromQuery] DateTime? endDate = null)
+    {
+        var actionResult = await GetStoreAnalytics(db, startDate, endDate) as OkObjectResult;
+        if (actionResult?.Value == null) return BadRequest("No data available");
+
+        var json = System.Text.Json.JsonSerializer.Serialize(actionResult.Value);
+        var root = System.Text.Json.JsonDocument.Parse(json).RootElement;
+
+        using var wb = new ClosedXML.Excel.XLWorkbook();
+
+        // 1. Summary & P&L
+        var ws1 = wb.Worksheets.Add("الملخص والأرباح");
+        ws1.RightToLeft = true;
+        ws1.Range("A1:B1").Merge().Value = $"تقرير تحليلات المتجر الشامل ({startDate?.ToString("yyyy-MM-dd") ?? "الكل"} → {endDate?.ToString("yyyy-MM-dd") ?? "اليوم"})";
+        ws1.Range("A1:B1").Style.Font.Bold = true;
+        ws1.Range("A1:B1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5");
+        ws1.Range("A1:B1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
+
+        var sum = root.GetProperty("summary");
+        var prof = root.GetProperty("profitBreakdown");
+        var summaryRows = new (string K, string V)[]
+        {
+            ("إجمالي الطلبات", sum.GetProperty("totalOrders").ToString()),
+            ("الطلبات الفعالة", sum.GetProperty("activeOrders").ToString()),
+            ("الطلبات المسلمة", sum.GetProperty("deliveredOrders").ToString()),
+            ("الطلبات الملغية", sum.GetProperty("cancelledOrders").ToString()),
+            ("الطلبات المرتجعة", sum.GetProperty("returnedOrders").ToString()),
+            ("إجمالي القطع المباعة", sum.GetProperty("totalUnitsSold").ToString()),
+            ("صافي الإيرادات الفعالة", sum.GetProperty("grossRevenue").ToString()),
+            ("متوسط السلة (AOV)", sum.GetProperty("aov").ToString()),
+            ("نسبة التسليم %", sum.GetProperty("fulfillmentRate").ToString() + "%"),
+            ("نسبة الإلغاء والمرتجع %", sum.GetProperty("returnCancelRate").ToString() + "%"),
+            ("تكلفة البضاعة المباعة (COGS)", prof.GetProperty("cogs").ToString()),
+            ("تكلفة الشحن الفعلية", prof.GetProperty("shippingCost").ToString()),
+            ("خسارة شحن المرتجعات", prof.GetProperty("returnShippingLoss").ToString()),
+            ("إجمالي الخصومات والكوبونات", prof.GetProperty("discountsTotal").ToString()),
+        };
+        for (int i = 0; i < summaryRows.Length; i++)
+        {
+            ws1.Cell(i + 3, 1).Value = summaryRows[i].K;
+            ws1.Cell(i + 3, 2).Value = summaryRows[i].V;
+        }
+        ws1.Range($"A3:A{summaryRows.Length + 2}").Style.Font.Bold = true;
+        ws1.Columns().AdjustToContents();
+
+        // 2. Daily Sales Trend
+        var ws2 = wb.Worksheets.Add("المبيعات اليومية");
+        ws2.RightToLeft = true;
+        ws2.Cell("A1").Value = "التاريخ"; ws2.Cell("B1").Value = "الطلبات"; ws2.Cell("C1").Value = "الفعالة";
+        ws2.Cell("D1").Value = "الإيرادات"; ws2.Cell("E1").Value = "الملغية"; ws2.Cell("F1").Value = "المرتجعة";
+        ws2.Range("A1:F1").Style.Font.Bold = true;
+        int r = 2;
+        foreach (var d in root.GetProperty("dailySalesTrend").EnumerateArray())
+        {
+            ws2.Cell(r, 1).Value = d.GetProperty("date").GetString();
+            ws2.Cell(r, 2).Value = d.GetProperty("orders").GetInt32();
+            ws2.Cell(r, 3).Value = d.GetProperty("activeOrders").GetInt32();
+            ws2.Cell(r, 4).Value = d.GetProperty("revenue").GetDecimal();
+            ws2.Cell(r, 5).Value = d.GetProperty("cancelled").GetInt32();
+            ws2.Cell(r, 6).Value = d.GetProperty("returned").GetInt32();
+            r++;
+        }
+        ws2.Columns().AdjustToContents();
+
+        // 3. Product Profitability
+        var ws3 = wb.Worksheets.Add("ربحية المنتجات");
+        ws3.RightToLeft = true;
+        ws3.Cell("A1").Value = "المنتج"; ws3.Cell("B1").Value = "القطع"; ws3.Cell("C1").Value = "الإيرادات";
+        ws3.Cell("D1").Value = "التكلفة"; ws3.Cell("E1").Value = "الربح"; ws3.Cell("F1").Value = "الهامش %";
+        ws3.Range("A1:F1").Style.Font.Bold = true;
+        r = 2;
+        foreach (var p in root.GetProperty("productProfitability").EnumerateArray())
+        {
+            ws3.Cell(r, 1).Value = p.GetProperty("nameAr").GetString();
+            ws3.Cell(r, 2).Value = p.GetProperty("units").GetInt32();
+            ws3.Cell(r, 3).Value = p.GetProperty("revenue").GetDecimal();
+            ws3.Cell(r, 4).Value = p.GetProperty("cogs").GetDecimal();
+            ws3.Cell(r, 5).Value = p.GetProperty("profit").GetDecimal();
+            ws3.Cell(r, 6).Value = p.GetProperty("marginPct").GetDouble() + "%";
+            r++;
+        }
+        ws3.Columns().AdjustToContents();
+
+        // 4. Sizes & Colors
+        var ws4 = wb.Worksheets.Add("المقاسات والألوان");
+        ws4.RightToLeft = true;
+        ws4.Cell("A1").Value = "المقاس"; ws4.Cell("B1").Value = "القطع"; ws4.Cell("C1").Value = "النسبة %";
+        ws4.Cell("E1").Value = "اللون"; ws4.Cell("F1").Value = "القطع"; ws4.Cell("G1").Value = "النسبة %";
+        ws4.Range("A1:G1").Style.Font.Bold = true;
+        r = 2;
+        foreach (var s in root.GetProperty("topSizes").EnumerateArray())
+        {
+            ws4.Cell(r, 1).Value = s.GetProperty("size").GetString();
+            ws4.Cell(r, 2).Value = s.GetProperty("units").GetInt32();
+            ws4.Cell(r, 3).Value = s.GetProperty("pct").GetDouble() + "%";
+            r++;
+        }
+        r = 2;
+        foreach (var c in root.GetProperty("topColors").EnumerateArray())
+        {
+            ws4.Cell(r, 5).Value = c.GetProperty("color").GetString();
+            ws4.Cell(r, 6).Value = c.GetProperty("units").GetInt32();
+            ws4.Cell(r, 7).Value = c.GetProperty("pct").GetDouble() + "%";
+            r++;
+        }
+        ws4.Columns().AdjustToContents();
+
+        // 5. Governorates
+        var ws5 = wb.Worksheets.Add("المحافظات");
+        ws5.RightToLeft = true;
+        ws5.Cell("A1").Value = "المحافظة"; ws5.Cell("B1").Value = "الطلبات"; ws5.Cell("C1").Value = "الإيرادات"; ws5.Cell("D1").Value = "نسبة المرتجع %";
+        ws5.Range("A1:D1").Style.Font.Bold = true;
+        r = 2;
+        foreach (var g in root.GetProperty("topGovernorates").EnumerateArray())
+        {
+            ws5.Cell(r, 1).Value = g.GetProperty("name").GetString();
+            ws5.Cell(r, 2).Value = g.GetProperty("ordersCount").GetInt32();
+            ws5.Cell(r, 3).Value = g.GetProperty("revenue").GetDecimal();
+            ws5.Cell(r, 4).Value = g.GetProperty("returnRate").GetDouble() + "%";
+            r++;
+        }
+        ws5.Columns().AdjustToContents();
+
+        // 6. Returns & High-Refusal
+        var ws6 = wb.Worksheets.Add("المرتجعات والمخاطر");
+        ws6.RightToLeft = true;
+        ws6.Cell("A1").Value = "المنتج المرتجع"; ws6.Cell("B1").Value = "المطلوب"; ws6.Cell("C1").Value = "المرتجع"; ws6.Cell("D1").Value = "النسبة %";
+        ws6.Range("A1:D1").Style.Font.Bold = true;
+        r = 2;
+        foreach (var p in root.GetProperty("returnsAnalytics").GetProperty("topReturnedProducts").EnumerateArray())
+        {
+            ws6.Cell(r, 1).Value = p.GetProperty("nameAr").GetString();
+            ws6.Cell(r, 2).Value = p.GetProperty("totalOrdered").GetInt32();
+            ws6.Cell(r, 3).Value = p.GetProperty("returnedUnits").GetInt32();
+            ws6.Cell(r, 4).Value = p.GetProperty("returnRate").GetDouble() + "%";
+            r++;
+        }
+        ws6.Columns().AdjustToContents();
+
+        // 7. Coupons
+        var ws7 = wb.Worksheets.Add("الكوبونات");
+        ws7.RightToLeft = true;
+        ws7.Cell("A1").Value = "الكود"; ws7.Cell("B1").Value = "الطلبات"; ws7.Cell("C1").Value = "المبيعات"; ws7.Cell("D1").Value = "إجمالي الخصم";
+        ws7.Range("A1:D1").Style.Font.Bold = true;
+        r = 2;
+        foreach (var cp in root.GetProperty("couponPerformance").EnumerateArray())
+        {
+            ws7.Cell(r, 1).Value = cp.GetProperty("code").GetString();
+            ws7.Cell(r, 2).Value = cp.GetProperty("ordersCount").GetInt32();
+            ws7.Cell(r, 3).Value = cp.GetProperty("revenue").GetDecimal();
+            ws7.Cell(r, 4).Value = cp.GetProperty("totalDiscount").GetDecimal();
+            r++;
+        }
+        ws7.Columns().AdjustToContents();
+
+        using var ms = new System.IO.MemoryStream();
+        wb.SaveAs(ms);
+        string tag = startDate?.ToString("yyyy-MM-dd") ?? "all";
+        return File(ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"FullStoreAnalytics_{tag}.xlsx");
     }
 
     [HttpGet("store-visitors/export")]
