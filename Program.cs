@@ -558,16 +558,26 @@ try
             "ALTER TABLE `payrollitems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
             "ALTER TABLE `Customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;",
             "ALTER TABLE `customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;",
-            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueRevealText` VARCHAR(100) NULL;",
-            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueRevealText` VARCHAR(100) NULL;",
-            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueHideText` VARCHAR(100) NULL;",
-            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` VARCHAR(100) NULL;",
-            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` VARCHAR(128) NULL;",
-            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` VARCHAR(128) NULL;"
+            "ALTER TABLE `StoreSettings` ROW_FORMAT=DYNAMIC;",
+            "ALTER TABLE `storesettings` ROW_FORMAT=DYNAMIC;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueRevealText` LONGTEXT NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueRevealText` LONGTEXT NULL;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueHideText` LONGTEXT NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` LONGTEXT NULL;",
+            "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` LONGTEXT NULL;",
+            "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` LONGTEXT NULL;"
         };
         foreach (var cmd in feeAlterCmds)
         {
-            try { await db.Database.ExecuteSqlRawAsync(cmd); } catch { }
+            try { await db.Database.ExecuteSqlRawAsync(cmd); }
+            catch (Exception ddlEx)
+            {
+                if (!ddlEx.Message.Contains("Duplicate column", StringComparison.OrdinalIgnoreCase) &&
+                    !ddlEx.Message.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Warning(ddlEx, "Startup DDL command warning: {Sql}", cmd);
+                }
+            }
         }
         try
         {

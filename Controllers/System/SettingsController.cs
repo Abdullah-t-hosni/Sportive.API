@@ -37,72 +37,88 @@ public class SettingsController : ControllerBase
 
     
     private static bool _bostaColumnsChecked = false;
+    private static readonly SemaphoreSlim _schemaLock = new(1, 1);
 
-    private async Task EnsureBostaColumnsExistAsync()
+    private async Task EnsureBostaColumnsExistAsync(bool force = false)
     {
-        if (_bostaColumnsChecked) return;
-
+        if (_bostaColumnsChecked && !force) return;
+        await _schemaLock.WaitAsync();
         try
         {
-            await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `StoreSettings` ADD `MinOrderPaymentMethods` varchar(500) NULL DEFAULT 'Cash,Vodafone,InstaPay';");
-        }
-        catch { }
+            if (_bostaColumnsChecked && !force) return;
 
-        string[] sqlStatements = new[]
-        {
-            "ALTER TABLE `StoreSettings` ADD `EnableBostaIntegration` tinyint(1) NOT NULL DEFAULT 0;",
-            "ALTER TABLE `StoreSettings` ADD `BostaApiKey` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `BostaBusinessId` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `BostaPickupCity` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `BostaAutoCreateShipment` tinyint(1) NOT NULL DEFAULT 0;",
-            "ALTER TABLE `StoreSettings` ADD `BostaUseSandbox` tinyint(1) NOT NULL DEFAULT 0;",
-            "ALTER TABLE `Orders` ADD `BostaDeliveryId` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `BostaTrackingNumber` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `BostaShipmentStatus` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `BostaAwbUrl` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `ShippingCarrierName` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `ShippingTrackingNumber` longtext NULL;",
-            "ALTER TABLE `Orders` ADD `ShippingType` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `BostaAllowPackageOpen` tinyint(1) NOT NULL DEFAULT 0;",
-            "ALTER TABLE `StoreSettings` ADD `FacebookAdAccountId` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `RealAdCampaignsJson` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `TikTokPixelId` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `SnapchatPixelId` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `HeaderCustomScript` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `Ga4PropertyId` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `MinOrderPaymentMethods` varchar(500) NULL DEFAULT 'Cash,Vodafone,InstaPay';",
-            "ALTER TABLE `StoreSettings` ADD `BarcodeShowBothPrices` tinyint(1) NOT NULL DEFAULT 0;",
-            "ALTER TABLE `StoreSettings` ADD `BarcodeShowBarcode` tinyint(1) NOT NULL DEFAULT 1;",
-            "ALTER TABLE `StoreSettings` ADD `TermsAndConditionsAr` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `TermsAndConditionsEn` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `PrivacyPolicyAr` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `PrivacyPolicyEn` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `ReturnPolicyAr` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `ReturnPolicyEn` longtext NULL;",
-            "ALTER TABLE `StoreSettings` ADD `EnablePrepaidDiscount` tinyint(1) NOT NULL DEFAULT 1;",
-            "ALTER TABLE `StoreSettings` ADD `PrepaidDiscountPercentage` decimal(18,2) NOT NULL DEFAULT 5.0;",
-            "ALTER TABLE `Orders` ADD `PrepaidDiscount` decimal(18,2) NOT NULL DEFAULT 0.0;",
-            "ALTER TABLE `StoreSettings` ADD `PosRevenueRevealText` varchar(100) NULL;",
-            "ALTER TABLE `storesettings` ADD `PosRevenueRevealText` varchar(100) NULL;",
-            "ALTER TABLE `StoreSettings` ADD `PosRevenueHideText` varchar(100) NULL;",
-            "ALTER TABLE `storesettings` ADD `PosRevenueHideText` varchar(100) NULL;",
-            "ALTER TABLE `StoreSettings` ADD `PosRevenuePinHash` varchar(128) NULL;",
-            "ALTER TABLE `storesettings` ADD `PosRevenuePinHash` varchar(128) NULL;"
-        };
+            try { await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `StoreSettings` ROW_FORMAT=DYNAMIC;"); } catch { }
+            try { await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `storesettings` ROW_FORMAT=DYNAMIC;"); } catch { }
 
-
-        foreach (var sql in sqlStatements)
-        {
             try
             {
-                await _db.Database.ExecuteSqlRawAsync(sql);
+                await _db.Database.ExecuteSqlRawAsync("ALTER TABLE `StoreSettings` ADD `MinOrderPaymentMethods` varchar(500) NULL DEFAULT 'Cash,Vodafone,InstaPay';");
             }
-            catch
+            catch { }
+
+            string[] sqlStatements = new[]
             {
-                // Column already exists or error ignored
+                "ALTER TABLE `StoreSettings` ADD `EnableBostaIntegration` tinyint(1) NOT NULL DEFAULT 0;",
+                "ALTER TABLE `StoreSettings` ADD `BostaApiKey` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `BostaBusinessId` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `BostaPickupCity` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `BostaAutoCreateShipment` tinyint(1) NOT NULL DEFAULT 0;",
+                "ALTER TABLE `StoreSettings` ADD `BostaUseSandbox` tinyint(1) NOT NULL DEFAULT 0;",
+                "ALTER TABLE `Orders` ADD `BostaDeliveryId` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `BostaTrackingNumber` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `BostaShipmentStatus` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `BostaAwbUrl` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `ShippingCarrierName` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `ShippingTrackingNumber` longtext NULL;",
+                "ALTER TABLE `Orders` ADD `ShippingType` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `BostaAllowPackageOpen` tinyint(1) NOT NULL DEFAULT 0;",
+                "ALTER TABLE `StoreSettings` ADD `FacebookAdAccountId` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `RealAdCampaignsJson` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `TikTokPixelId` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `SnapchatPixelId` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `HeaderCustomScript` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `Ga4PropertyId` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `MinOrderPaymentMethods` varchar(500) NULL DEFAULT 'Cash,Vodafone,InstaPay';",
+                "ALTER TABLE `StoreSettings` ADD `BarcodeShowBothPrices` tinyint(1) NOT NULL DEFAULT 0;",
+                "ALTER TABLE `StoreSettings` ADD `BarcodeShowBarcode` tinyint(1) NOT NULL DEFAULT 1;",
+                "ALTER TABLE `StoreSettings` ADD `TermsAndConditionsAr` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `TermsAndConditionsEn` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `PrivacyPolicyAr` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `PrivacyPolicyEn` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `ReturnPolicyAr` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `ReturnPolicyEn` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD `EnablePrepaidDiscount` tinyint(1) NOT NULL DEFAULT 1;",
+                "ALTER TABLE `StoreSettings` ADD `PrepaidDiscountPercentage` decimal(18,2) NOT NULL DEFAULT 5.0;",
+                "ALTER TABLE `Orders` ADD `PrepaidDiscount` decimal(18,2) NOT NULL DEFAULT 0.0;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueRevealText` longtext NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueRevealText` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;"
+            };
+
+            foreach (var sql in sqlStatements)
+            {
+                try
+                {
+                    await _db.Database.ExecuteSqlRawAsync(sql);
+                }
+                catch (Exception ddlEx)
+                {
+                    if (!ddlEx.Message.Contains("Duplicate column", StringComparison.OrdinalIgnoreCase) &&
+                        !ddlEx.Message.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogWarning(ddlEx, "SettingsController DDL warning for SQL: {Sql}", sql);
+                    }
+                }
             }
+            _bostaColumnsChecked = true;
         }
-        _bostaColumnsChecked = true;
+        finally
+        {
+            _schemaLock.Release();
+        }
     }
 
     // GET /api/settings
@@ -119,7 +135,17 @@ public class SettingsController : ControllerBase
                 return Ok(cached);
             }
 
-            var info = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(x => x.StoreConfigId == 1);
+            StoreInfo? info;
+            try
+            {
+                info = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(x => x.StoreConfigId == 1);
+            }
+            catch (Exception qEx) when (qEx.Message.Contains("Unknown column", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(qEx, "Missing column on StoreSettings query; forcing schema repair retry.");
+                await EnsureBostaColumnsExistAsync(force: true);
+                info = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(x => x.StoreConfigId == 1);
+            }
             if (info == null)
             {
                 info = new StoreInfo { StoreConfigId = 1 };
