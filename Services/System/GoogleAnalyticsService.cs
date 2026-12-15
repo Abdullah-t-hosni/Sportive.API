@@ -90,9 +90,9 @@ namespace Sportive.API.Services
 
         public async Task<object> GetStoreVisitorsStatsAsync(DateTime? startDate = null, DateTime? endDate = null)
         {
-            var start = startDate?.ToString("yyyy-MM-dd") ?? "30daysAgo";
+            var start = startDate?.ToString("yyyy-MM-dd") ?? "2020-01-01";
             var end = endDate?.ToString("yyyy-MM-dd") ?? "today";
-            string cacheKey = $"GA4_StoreVisitorsStats_v2_{start}_{end}";
+            string cacheKey = $"GA4_StoreVisitorsStats_v3_{start}_{end}";
 
             if (_cache.TryGetValue(cacheKey, out object? cachedResult) && cachedResult != null)
             {
@@ -201,7 +201,7 @@ namespace Sportive.API.Services
                         new Metric { Name = "screenPageViews" }
                     },
                     OrderBys = { new OrderBy { Dimension = new OrderBy.Types.DimensionOrderBy { DimensionName = "date" } } },
-                    Limit = 90
+                    Limit = 3650
                 }, "dailyTrend");
 
                 var hourlyTrafficTask = SafeRunReportAsync(client, new RunReportRequest
