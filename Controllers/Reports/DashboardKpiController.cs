@@ -940,121 +940,177 @@ public class DashboardKpiController : ControllerBase
         // --- Sheet 1: Overview ---
         var ws1 = workbook.Worksheets.Add("نظرة عامة");
         ws1.RightToLeft = true;
-        
-        // Styling Header
-        ws1.Range("A1:D1").Merge().Value = "تقرير تحليلات المتجر (Overview)";
+
+        ws1.Range("A1:D1").Merge().Value = "تقرير تحليلات جوجل GA4 الشامل (Overview)";
         ws1.Range("A1:D1").Style.Font.Bold = true;
-        ws1.Range("A1:D1").Style.Font.FontSize = 16;
+        ws1.Range("A1:D1").Style.Font.FontSize = 15;
         ws1.Range("A1:D1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
-        ws1.Range("A1:D1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5"); // Indigo-600
+        ws1.Range("A1:D1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5");
         ws1.Range("A1:D1").Style.Alignment.Horizontal = ClosedXML.Excel.XLAlignmentHorizontalValues.Center;
 
-        ws1.Cell("A3").Value = "الزوار النشطين الآن";
-        ws1.Cell("B3").Value = stats.GetProperty("activeUsers").GetInt32();
-        
-        ws1.Cell("A4").Value = "متوسط مدة الجلسة";
-        ws1.Cell("B4").Value = stats.GetProperty("sessionDuration").GetString();
-        
-        ws1.Cell("A5").Value = "معدل الارتداد";
-        ws1.Cell("B5").Value = stats.GetProperty("bounceRate").GetString();
-
-        ws1.Cell("A6").Value = "الجوال";
-        ws1.Cell("B6").Value = stats.GetProperty("devices").GetProperty("mobile").GetString();
-        
-        ws1.Cell("A7").Value = "الكمبيوتر";
-        ws1.Cell("B7").Value = stats.GetProperty("devices").GetProperty("desktop").GetString();
-
-        ws1.Range("A3:A7").Style.Font.Bold = true;
-        ws1.Range("A3:A7").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#EEF2FF"); // Indigo-50
+        var overviewRows = new (string Label, object Val)[]
+        {
+            ("الزوار النشطين الآن", stats.GetProperty("activeUsers").GetInt32()),
+            ("إجمالي زوار الفترة", stats.GetProperty("totalUsers").GetInt64()),
+            ("الزوار الجدد", stats.GetProperty("newUsers").GetInt64()),
+            ("إجمالي الجلسات", stats.GetProperty("sessions").GetInt64()),
+            ("مشاهدات الصفحات", stats.GetProperty("screenPageViews").GetInt64()),
+            ("متوسط الصفحات لكل جلسة", stats.GetProperty("pagesPerSession").GetDouble()),
+            ("متوسط مدة الجلسة", stats.GetProperty("sessionDuration").GetString() ?? "00:00"),
+            ("معدل التفاعل (Engagement Rate)", stats.GetProperty("engagementRate").GetString() ?? "0%"),
+            ("معدل الارتداد (Bounce Rate)", stats.GetProperty("bounceRate").GetString() ?? "0%"),
+            ("نسبة الجوال", stats.GetProperty("devices").GetProperty("mobile").GetString() ?? "0%"),
+            ("نسبة الكمبيوتر", stats.GetProperty("devices").GetProperty("desktop").GetString() ?? "0%"),
+        };
+        for (int i = 0; i < overviewRows.Length; i++)
+        {
+            ws1.Cell(i + 3, 1).Value = overviewRows[i].Label;
+            ws1.Cell(i + 3, 2).Value = overviewRows[i].Val?.ToString();
+        }
+        ws1.Range($"A3:A{overviewRows.Length + 2}").Style.Font.Bold = true;
+        ws1.Range($"A3:A{overviewRows.Length + 2}").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#EEF2FF");
         ws1.Columns().AdjustToContents();
 
-        // --- Sheet 2: Top Pages & Products ---
+        // --- Sheet 2: Daily Trend ---
+        var wsTrend = workbook.Worksheets.Add("الترند اليومي");
+        wsTrend.RightToLeft = true;
+        wsTrend.Cell("A1").Value = "التاريخ";
+        wsTrend.Cell("B1").Value = "الزوار";
+        wsTrend.Cell("C1").Value = "الجلسات";
+        wsTrend.Cell("D1").Value = "مشاهدات الصفحات";
+        wsTrend.Range("A1:D1").Style.Font.Bold = true;
+        wsTrend.Range("A1:D1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#0EA5E9");
+        wsTrend.Range("A1:D1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
+        int row = 2;
+        foreach (var d in stats.GetProperty("dailyTrend").EnumerateArray())
+        {
+            wsTrend.Cell(row, 1).Value = d.GetProperty("date").GetString();
+            wsTrend.Cell(row, 2).Value = d.GetProperty("users").GetInt64();
+            wsTrend.Cell(row, 3).Value = d.GetProperty("sessions").GetInt64();
+            wsTrend.Cell(row, 4).Value = d.GetProperty("views").GetInt64();
+            row++;
+        }
+        wsTrend.Columns().AdjustToContents();
+
+        // --- Sheet 3: Top Pages & Products ---
         var ws2 = workbook.Worksheets.Add("الصفحات والمنتجات");
         ws2.RightToLeft = true;
+        ws2.Cell("A1").Value = "الصفحة";
+        ws2.Cell("B1").Value = "الرابط";
+        ws2.Cell("C1").Value = "المشاهدات";
+        ws2.Cell("D1").Value = "الزوار";
+        ws2.Cell("E1").Value = "متوسط المدة";
+        ws2.Cell("F1").Value = "الارتداد";
+        ws2.Range("A1:F1").Style.Font.Bold = true;
+        ws2.Range("A1:F1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#D97706");
+        ws2.Range("A1:F1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
 
-        ws2.Cell("A1").Value = "الصفحات الأكثر زيارة";
-        ws2.Range("A1:C1").Merge();
-        ws2.Range("A1:C1").Style.Font.Bold = true;
-        ws2.Range("A1:C1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#D97706"); // Amber-600
-        ws2.Range("A1:C1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
-
-        ws2.Cell("A2").Value = "الصفحة";
-        ws2.Cell("B2").Value = "الرابط";
-        ws2.Cell("C2").Value = "المشاهدات";
-        ws2.Range("A2:C2").Style.Font.Bold = true;
-        ws2.Range("A2:C2").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#FEF3C7"); // Amber-50
-
-        int row = 3;
+        row = 2;
         foreach (var page in stats.GetProperty("topPages").EnumerateArray())
         {
             ws2.Cell(row, 1).Value = page.GetProperty("title").GetString();
             ws2.Cell(row, 2).Value = page.GetProperty("path").GetString();
             ws2.Cell(row, 3).Value = page.GetProperty("views").GetInt64();
+            ws2.Cell(row, 4).Value = page.GetProperty("users").GetInt64();
+            ws2.Cell(row, 5).Value = page.GetProperty("avgDuration").GetString();
+            ws2.Cell(row, 6).Value = page.GetProperty("bounceRate").GetString();
             row++;
         }
 
         row += 2;
         ws2.Cell(row, 1).Value = "المنتجات الأكثر مشاهدة";
-        ws2.Range(row, 1, row, 2).Merge();
-        ws2.Range(row, 1, row, 2).Style.Font.Bold = true;
-        ws2.Range(row, 1, row, 2).Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5"); // Indigo-600
-        ws2.Range(row, 1, row, 2).Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
-
+        ws2.Range(row, 1, row, 5).Merge();
+        ws2.Range(row, 1, row, 5).Style.Font.Bold = true;
+        ws2.Range(row, 1, row, 5).Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5");
+        ws2.Range(row, 1, row, 5).Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
         row++;
         ws2.Cell(row, 1).Value = "المنتج";
-        ws2.Cell(row, 2).Value = "المشاهدات";
-        ws2.Range(row, 1, row, 2).Style.Font.Bold = true;
-        ws2.Range(row, 1, row, 2).Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#EEF2FF");
-
+        ws2.Cell(row, 2).Value = "الرابط";
+        ws2.Cell(row, 3).Value = "المشاهدات";
+        ws2.Cell(row, 4).Value = "الزوار";
+        ws2.Cell(row, 5).Value = "الارتداد";
+        ws2.Range(row, 1, row, 5).Style.Font.Bold = true;
         row++;
         foreach (var prod in stats.GetProperty("topProducts").EnumerateArray())
         {
             ws2.Cell(row, 1).Value = prod.GetProperty("name").GetString();
-            ws2.Cell(row, 2).Value = prod.GetProperty("views").GetInt64();
+            ws2.Cell(row, 2).Value = prod.GetProperty("path").GetString();
+            ws2.Cell(row, 3).Value = prod.GetProperty("views").GetInt64();
+            ws2.Cell(row, 4).Value = prod.GetProperty("users").GetInt64();
+            ws2.Cell(row, 5).Value = prod.GetProperty("bounceRate").GetString();
             row++;
         }
         ws2.Columns().AdjustToContents();
 
-        // --- Sheet 3: Demographics ---
-        var ws3 = workbook.Worksheets.Add("المواقع الجغرافية");
-        ws3.RightToLeft = true;
-
-        ws3.Cell("A1").Value = "الدول";
-        ws3.Cell("B1").Value = "النسبة";
-        ws3.Range("A1:B1").Style.Font.Bold = true;
-        ws3.Range("A1:B1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#4F46E5");
-        ws3.Range("A1:B1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
-
+        // --- Sheet 4: Traffic Sources ---
+        var wsSrc = workbook.Worksheets.Add("مصادر الزيارات");
+        wsSrc.RightToLeft = true;
+        wsSrc.Cell("A1").Value = "المصدر";
+        wsSrc.Cell("B1").Value = "الزوار";
+        wsSrc.Cell("C1").Value = "الجلسات";
+        wsSrc.Cell("D1").Value = "النسبة";
+        wsSrc.Cell("E1").Value = "معدل التفاعل";
+        wsSrc.Range("A1:E1").Style.Font.Bold = true;
+        wsSrc.Range("A1:E1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#10B981");
+        wsSrc.Range("A1:E1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
         row = 2;
-        foreach (var country in stats.GetProperty("countries").EnumerateArray())
+        foreach (var s in stats.GetProperty("trafficSources").EnumerateArray())
         {
-            ws3.Cell(row, 1).Value = country.GetProperty("name").GetString();
-            ws3.Cell(row, 2).Value = country.GetProperty("percent").GetString();
+            wsSrc.Cell(row, 1).Value = s.GetProperty("name").GetString();
+            wsSrc.Cell(row, 2).Value = s.GetProperty("users").GetInt64();
+            wsSrc.Cell(row, 3).Value = s.GetProperty("sessions").GetInt64();
+            wsSrc.Cell(row, 4).Value = s.GetProperty("percent").GetString();
+            wsSrc.Cell(row, 5).Value = s.GetProperty("engagementRate").GetString();
             row++;
         }
+        wsSrc.Columns().AdjustToContents();
 
-        row += 2;
-        ws3.Cell(row, 1).Value = "المدن";
-        ws3.Cell(row, 2).Value = "المستخدمين";
-        ws3.Range(row, 1, row, 2).Style.Font.Bold = true;
-        ws3.Range(row, 1, row, 2).Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#D97706");
-        ws3.Range(row, 1, row, 2).Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
-
-        row++;
+        // --- Sheet 5: Demographics ---
+        var ws3 = workbook.Worksheets.Add("المواقع الجغرافية");
+        ws3.RightToLeft = true;
+        ws3.Cell("A1").Value = "المدينة";
+        ws3.Cell("B1").Value = "الدولة";
+        ws3.Cell("C1").Value = "الزوار";
+        ws3.Cell("D1").Value = "الجلسات";
+        ws3.Cell("E1").Value = "معدل التفاعل";
+        ws3.Range("A1:E1").Style.Font.Bold = true;
+        ws3.Range("A1:E1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#8B5CF6");
+        ws3.Range("A1:E1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
+        row = 2;
         foreach (var city in stats.GetProperty("cities").EnumerateArray())
         {
             ws3.Cell(row, 1).Value = city.GetProperty("name").GetString();
-            ws3.Cell(row, 2).Value = city.GetProperty("users").GetInt64();
+            ws3.Cell(row, 2).Value = city.GetProperty("country").GetString();
+            ws3.Cell(row, 3).Value = city.GetProperty("users").GetInt64();
+            ws3.Cell(row, 4).Value = city.GetProperty("sessions").GetInt64();
+            ws3.Cell(row, 5).Value = city.GetProperty("engagementRate").GetString();
             row++;
         }
         ws3.Columns().AdjustToContents();
+
+        // --- Sheet 6: Search Terms ---
+        var wsSearch = workbook.Worksheets.Add("البحث الداخلي");
+        wsSearch.RightToLeft = true;
+        wsSearch.Cell("A1").Value = "كلمة البحث";
+        wsSearch.Cell("B1").Value = "عدد مرات البحث";
+        wsSearch.Range("A1:B1").Style.Font.Bold = true;
+        wsSearch.Range("A1:B1").Style.Fill.BackgroundColor = ClosedXML.Excel.XLColor.FromHtml("#F59E0B");
+        wsSearch.Range("A1:B1").Style.Font.FontColor = ClosedXML.Excel.XLColor.White;
+        row = 2;
+        foreach (var st in stats.GetProperty("searchTerms").EnumerateArray())
+        {
+            wsSearch.Cell(row, 1).Value = st.GetProperty("term").GetString();
+            wsSearch.Cell(row, 2).Value = st.GetProperty("count").GetInt64();
+            row++;
+        }
+        wsSearch.Columns().AdjustToContents();
 
         using var stream = new System.IO.MemoryStream();
         workbook.SaveAs(stream);
         var content = stream.ToArray();
 
-        string dateStr = startDate?.ToString("yyyy-MM-dd") ?? "7days";
-        return File(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"StoreAnalytics_{dateStr}.xlsx");
+        string dateStr = startDate?.ToString("yyyy-MM-dd") ?? "30days";
+        return File(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"StoreAnalytics_GA4_{dateStr}.xlsx");
     }
 
     private static decimal GrowthPct(decimal current, decimal previous) =>

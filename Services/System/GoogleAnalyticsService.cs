@@ -1,13 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Google.Analytics.Data.V1Beta;
 using Google.Apis.Auth.OAuth2;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Sportive.API.Data;
 
 namespace Sportive.API.Services
@@ -24,7 +27,6 @@ namespace Sportive.API.Services
         private readonly IConfiguration _config;
         private readonly IServiceScopeFactory _scopeFactory;
 
-        // Default Property ID fallback
         private readonly string _defaultPropertyId = "538049228";
         private string _propertyId = "538049228";
 
@@ -40,11 +42,57 @@ namespace Sportive.API.Services
             _scopeFactory = scopeFactory;
         }
 
+        private static string FormatDuration(double seconds)
+        {
+            if (seconds < 0 || double.IsNaN(seconds) || double.IsInfinity(seconds)) return "00:00";
+            var ts = TimeSpan.FromSeconds(seconds);
+            return $"{(int)ts.TotalMinutes:D2}:{ts.Seconds:D2}";
+        }
+
+        private static double ParseDouble(string? s)
+        {
+            return double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out var v) ? v : 0.0;
+        }
+
+        private static long ParseLong(string? s)
+        {
+            return long.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out var v) ? v : 0L;
+        }
+
+        private static string NormalizeTrafficSourceName(string raw)
+        {
+            var lower = (raw ?? "").Trim().ToLowerInvariant();
+            if (lower.Contains("facebook") || lower == "fb" || lower.Contains("fbclid")) return "فيسبوك (Facebook)";
+            if (lower.Contains("instagram") || lower == "ig") return "إنستجرام (Instagram)";
+            if (lower.Contains("tiktok")) return "تيك توك (TikTok)";
+            if (lower.Contains("snapchat") || lower == "snap") return "سناب شات (Snapchat)";
+            if (lower.Contains("google")) return "جوجل (Google)";
+            if (lower.Contains("youtube") || lower == "youtu.be") return "يوتيوب (YouTube)";
+            if (lower.Contains("whatsapp") || lower == "wa.me") return "واتساب (WhatsApp)";
+            if (lower == "(direct)" || lower == "direct" || lower == "(none)" || string.IsNullOrEmpty(lower)) return "زيارة مباشرة (Direct)";
+            if (lower.Contains("bing")) return "بينج (Bing)";
+            if (lower.Contains("twitter") || lower == "t.co" || lower == "x.com") return "إكس / تويتر (X)";
+            return raw.Trim();
+        }
+
+        private async Task<RunReportResponse?> SafeRunReportAsync(BetaAnalyticsDataClient client, RunReportRequest req, string label)
+        {
+            try
+            {
+                return await client.RunReportAsync(req);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "GA4 sub-report failed: {Label}", label);
+                return null;
+            }
+        }
+
         public async Task<object> GetStoreVisitorsStatsAsync(DateTime? startDate = null, DateTime? endDate = null)
         {
-            var start = startDate?.ToString("yyyy-MM-dd") ?? "7daysAgo";
+            var start = startDate?.ToString("yyyy-MM-dd") ?? "30daysAgo";
             var end = endDate?.ToString("yyyy-MM-dd") ?? "today";
-            string cacheKey = $"GA4_StoreVisitorsStats_{start}_{end}";
+            string cacheKey = $"GA4_StoreVisitorsStats_v2_{start}_{end}";
 
             if (_cache.TryGetValue(cacheKey, out object? cachedResult) && cachedResult != null)
             {
@@ -77,7 +125,7 @@ namespace Sportive.API.Services
                 if (string.IsNullOrWhiteSpace(jsonCreds))
                 {
                     _logger.LogWarning("GA4 credentials not configured (GoogleAnalytics:CredentialsJson).");
-                    return GetMockData("Credentials not configured");
+                    return GetDisconnectedResult("Credentials not configured");
                 }
 
                 // Normalize BOM, whitespace, and accidental double-encoded JSON string
@@ -96,371 +144,557 @@ namespace Sportive.API.Services
                 GoogleCredential credential;
                 try
                 {
-#pragma warning disable CS0618 // Type or member is obsolete
+#pragma warning disable CS0618
                     credential = GoogleCredential.FromJson(jsonCreds)
                         .CreateScoped("https://www.googleapis.com/auth/analytics.readonly");
-#pragma warning restore CS0618 // Type or member is obsolete
+#pragma warning restore CS0618
                 }
                 catch (Exception credEx)
                 {
                     var detail = credEx.InnerException != null
                         ? $"{credEx.Message} ({credEx.InnerException.Message})"
                         : credEx.Message;
-                    _logger.LogError(credEx, "Failed to parse GA4 credentials JSON (length={Len}, startsWith={Start})",
-                        jsonCreds.Length, jsonCreds.Length > 20 ? jsonCreds.Substring(0, 20) : jsonCreds);
-                    return GetMockData($"{detail} [len={jsonCreds.Length}]");
+                    _logger.LogError(credEx, "Failed to parse GA4 credentials JSON (length={Len})", jsonCreds.Length);
+                    return GetDisconnectedResult($"{detail} [len={jsonCreds.Length}]");
                 }
 
-                var clientBuilder = new BetaAnalyticsDataClientBuilder
-                {
-                    Credential = credential
-                };
-                var client = await clientBuilder.BuildAsync();
+                var client = await new BetaAnalyticsDataClientBuilder { Credential = credential }.BuildAsync();
+                string prop = $"properties/{_propertyId}";
+                DateRange dr() => new DateRange { StartDate = start, EndDate = end };
 
-                // 1. Realtime Data (Active Users)
-                var realtimeRequest = new RunRealtimeReportRequest
+                // 1. Realtime active users (also validates auth immediately)
+                var realtimeResponse = await client.RunRealtimeReportAsync(new RunRealtimeReportRequest
                 {
-                    Property = $"properties/{_propertyId}",
+                    Property = prop,
                     Metrics = { new Metric { Name = "activeUsers" } }
-                };
-                
-                var realtimeResponse = await client.RunRealtimeReportAsync(realtimeRequest);
-                int activeUsers = 0;
-                if (realtimeResponse.Rows.Count > 0)
-                {
-                    int.TryParse(realtimeResponse.Rows[0].MetricValues[0].Value, out activeUsers);
-                }
+                });
+                int activeUsers = realtimeResponse.Rows.Count > 0 ? (int)ParseLong(realtimeResponse.Rows[0].MetricValues[0].Value) : 0;
 
-                // 2. Demographic Data (Last 30 Days) - Countries & Cities
-                var geoRequest = new RunReportRequest
+                // 2. Run ALL analytical reports in parallel for maximum speed!
+                var summaryTask = SafeRunReportAsync(client, new RunReportRequest
                 {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Metrics =
+                    {
+                        new Metric { Name = "totalUsers" },
+                        new Metric { Name = "newUsers" },
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "screenPageViews" },
+                        new Metric { Name = "averageSessionDuration" },
+                        new Metric { Name = "bounceRate" },
+                        new Metric { Name = "engagementRate" },
+                        new Metric { Name = "engagedSessions" },
+                        new Metric { Name = "screenPageViewsPerSession" }
+                    }
+                }, "summary");
+
+                var dailyTrendTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "date" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "screenPageViews" }
+                    },
+                    OrderBys = { new OrderBy { Dimension = new OrderBy.Types.DimensionOrderBy { DimensionName = "date" } } },
+                    Limit = 90
+                }, "dailyTrend");
+
+                var hourlyTrafficTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "hour" } },
+                    Metrics = { new Metric { Name = "activeUsers" }, new Metric { Name = "sessions" } },
+                    OrderBys = { new OrderBy { Dimension = new OrderBy.Types.DimensionOrderBy { DimensionName = "hour" } } },
+                    Limit = 24
+                }, "hourlyTraffic");
+
+                var geoTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
                     Dimensions = { new Dimension { Name = "country" }, new Dimension { Name = "city" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "engagementRate" }
+                    },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } },
+                    Limit = 30
+                }, "geo");
+
+                var pagesTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "pageTitle" }, new Dimension { Name = "pagePath" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "screenPageViews" },
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "averageSessionDuration" },
+                        new Metric { Name = "bounceRate" }
+                    },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "screenPageViews" }, Desc = true } },
+                    Limit = 150
+                }, "pages");
+
+                var landingPagesTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "landingPage" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "bounceRate" },
+                        new Metric { Name = "averageSessionDuration" }
+                    },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "sessions" }, Desc = true } },
+                    Limit = 25
+                }, "landingPages");
+
+                var eventsTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "eventName" } },
+                    Metrics = { new Metric { Name = "eventCount" }, new Metric { Name = "totalUsers" } },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "eventCount" }, Desc = true } },
+                    Limit = 30
+                }, "events");
+
+                var sourcesTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "sessionSource" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "engagementRate" }
+                    },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } },
+                    Limit = 30
+                }, "sources");
+
+                var campaignsTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "sessionCampaignName" }, new Dimension { Name = "sessionSource" } },
+                    Metrics =
+                    {
+                        new Metric { Name = "activeUsers" },
+                        new Metric { Name = "sessions" },
+                        new Metric { Name = "engagementRate" }
+                    },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "sessions" }, Desc = true } },
+                    Limit = 20
+                }, "campaigns");
+
+                var osTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "operatingSystem" } },
                     Metrics = { new Metric { Name = "activeUsers" } },
                     OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } },
                     Limit = 10
-                };
-                var geoResponse = await client.RunReportAsync(geoRequest);
+                }, "os");
 
+                var browserTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "browser" } },
+                    Metrics = { new Metric { Name = "activeUsers" } },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } },
+                    Limit = 10
+                }, "browsers");
+
+                var userTypeTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "newVsReturning" } },
+                    Metrics = { new Metric { Name = "activeUsers" } }
+                }, "userType");
+
+                var searchTask = SafeRunReportAsync(client, new RunReportRequest
+                {
+                    Property = prop,
+                    DateRanges = { dr() },
+                    Dimensions = { new Dimension { Name = "searchTerm" } },
+                    Metrics = { new Metric { Name = "eventCount" } },
+                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "eventCount" }, Desc = true } },
+                    Limit = 40
+                }, "search");
+
+                await Task.WhenAll(
+                    summaryTask, dailyTrendTask, hourlyTrafficTask, geoTask, pagesTask,
+                    landingPagesTask, eventsTask, sourcesTask, campaignsTask,
+                    osTask, browserTask, userTypeTask, searchTask
+                );
+
+                // --- Parse Summary ---
+                long totalPeriodUsers = 0, newUsersCount = 0, totalSessions = 0, totalPageViews = 0, engagedSessions = 0;
+                string avgDurationStr = "00:00", bounceRateStr = "0%", engagementRateStr = "0%";
+                double pagesPerSession = 0;
+
+                if (summaryTask.Result?.Rows.Count > 0)
+                {
+                    var mv = summaryTask.Result.Rows[0].MetricValues;
+                    totalPeriodUsers = ParseLong(mv[0].Value);
+                    newUsersCount = ParseLong(mv[1].Value);
+                    totalSessions = ParseLong(mv[2].Value);
+                    totalPageViews = ParseLong(mv[3].Value);
+                    avgDurationStr = FormatDuration(ParseDouble(mv[4].Value));
+                    bounceRateStr = $"{ParseDouble(mv[5].Value) * 100:F1}%";
+                    engagementRateStr = $"{ParseDouble(mv[6].Value) * 100:F1}%";
+                    engagedSessions = ParseLong(mv[7].Value);
+                    pagesPerSession = Math.Round(ParseDouble(mv[8].Value), 2);
+                }
+
+                // --- Parse Daily Trend ---
+                var dailyTrend = new List<object>();
+                if (dailyTrendTask.Result != null)
+                {
+                    foreach (var row in dailyTrendTask.Result.Rows)
+                    {
+                        var rawDate = row.DimensionValues[0].Value; // yyyyMMdd
+                        string label = rawDate.Length == 8 ? $"{rawDate.Substring(6, 2)}/{rawDate.Substring(4, 2)}" : rawDate;
+                        dailyTrend.Add(new
+                        {
+                            date = rawDate,
+                            label,
+                            users = ParseLong(row.MetricValues[0].Value),
+                            sessions = ParseLong(row.MetricValues[1].Value),
+                            views = ParseLong(row.MetricValues[2].Value)
+                        });
+                    }
+                }
+
+                // --- Parse Hourly Traffic ---
+                var hourlyMap = new Dictionary<int, (long Users, long Sessions)>();
+                if (hourlyTrafficTask.Result != null)
+                {
+                    foreach (var row in hourlyTrafficTask.Result.Rows)
+                    {
+                        if (int.TryParse(row.DimensionValues[0].Value, out int h) && h >= 0 && h < 24)
+                        {
+                            hourlyMap[h] = (ParseLong(row.MetricValues[0].Value), ParseLong(row.MetricValues[1].Value));
+                        }
+                    }
+                }
+                var hourlyTraffic = Enumerable.Range(0, 24).Select(h => new
+                {
+                    hour = $"{h:D2}:00",
+                    users = hourlyMap.TryGetValue(h, out var v) ? v.Users : 0L,
+                    sessions = hourlyMap.TryGetValue(h, out var s) ? s.Sessions : 0L
+                }).ToList();
+
+                // --- Parse Geo (Countries + Top 15 Cities) ---
                 var countriesList = new List<object>();
                 var citiesList = new List<object>();
                 var countryMap = new Dictionary<string, long>();
                 long totalGeoUsers = 0;
 
-                foreach (var row in geoResponse.Rows)
+                if (geoTask.Result != null)
                 {
-                    var country = row.DimensionValues[0].Value;
-                    var city = row.DimensionValues[1].Value;
-                    long.TryParse(row.MetricValues[0].Value, out long users);
-                    
-                    if (country == "Egypt" && !string.IsNullOrEmpty(city) && city != "(not set)")
+                    foreach (var row in geoTask.Result.Rows)
                     {
-                        citiesList.Add(new { name = city, users = users });
-                    }
-                    
-                    if (countryMap.ContainsKey(country))
-                        countryMap[country] += users;
-                    else
-                        countryMap[country] = users;
+                        var country = row.DimensionValues[0].Value;
+                        var city = row.DimensionValues[1].Value;
+                        long users = ParseLong(row.MetricValues[0].Value);
+                        long sessions = ParseLong(row.MetricValues[1].Value);
+                        double engRate = Math.Round(ParseDouble(row.MetricValues[2].Value) * 100, 1);
 
-                    totalGeoUsers += users;
+                        if (!string.IsNullOrEmpty(city) && city != "(not set)" && citiesList.Count < 15)
+                        {
+                            citiesList.Add(new { name = city, country, users, sessions, engagementRate = $"{engRate}%" });
+                        }
+                        countryMap[country] = countryMap.GetValueOrDefault(country) + users;
+                        totalGeoUsers += users;
+                    }
+                    if (totalGeoUsers > 0)
+                    {
+                        foreach (var kvp in countryMap.OrderByDescending(x => x.Value).Take(8))
+                        {
+                            var percent = Math.Round((double)kvp.Value / totalGeoUsers * 100, 1);
+                            var countryName = kvp.Key == "Egypt" ? "مصر" : kvp.Key == "Saudi Arabia" ? "السعودية" : kvp.Key;
+                            countriesList.Add(new { name = countryName, users = kvp.Value, percent = $"{percent}%" });
+                        }
+                    }
                 }
 
-                if (totalGeoUsers > 0)
-                {
-                    foreach (var kvp in countryMap)
-                    {
-                        var percent = Math.Round((double)kvp.Value / totalGeoUsers * 100, 1);
-                        var countryName = kvp.Key == "Egypt" ? "مصر" : kvp.Key;
-                        countriesList.Add(new { name = countryName, percent = $"{percent}%" });
-                    }
-                }
-
-                // 3. Page Views (Last 7 Days)
-                var pagesRequest = new RunReportRequest
-                {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "pageTitle" }, new Dimension { Name = "pagePath" } },
-                    Metrics = { new Metric { Name = "screenPageViews" } },
-                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "screenPageViews" }, Desc = true } },
-                    Limit = 100
-                };
-                var pagesResponse = await client.RunReportAsync(pagesRequest);
-                
+                // --- Parse Top Pages & Top Viewed Products ---
                 var topPages = new List<object>();
                 var topProducts = new List<object>();
-                
-                foreach (var row in pagesResponse.Rows)
+                if (pagesTask.Result != null)
                 {
-                    var title = row.DimensionValues[0].Value;
-                    var path = row.DimensionValues[1].Value;
-                    long.TryParse(row.MetricValues[0].Value, out long views);
-                    
-                    bool isAdminPage = path.Contains("/admin", StringComparison.OrdinalIgnoreCase) || 
-                                       path.Contains("/pos", StringComparison.OrdinalIgnoreCase) || 
-                                       path.Contains("/dashboard", StringComparison.OrdinalIgnoreCase) ||
-                                       path.StartsWith("admin", StringComparison.OrdinalIgnoreCase);
-                                       
-                    if (!isAdminPage && topPages.Count < 5)
+                    foreach (var row in pagesTask.Result.Rows)
                     {
-                        topPages.Add(new { path = path, title = title, views = views, trend = "+5%" });
-                    }
-                    
-                    if (!isAdminPage && path.Contains("/product", StringComparison.OrdinalIgnoreCase) && topProducts.Count < 5)
-                    {
-                        topProducts.Add(new { name = title, views = views });
+                        var title = row.DimensionValues[0].Value;
+                        var path = row.DimensionValues[1].Value;
+                        long views = ParseLong(row.MetricValues[0].Value);
+                        long users = ParseLong(row.MetricValues[1].Value);
+                        string avgDur = FormatDuration(ParseDouble(row.MetricValues[2].Value));
+                        double bounce = Math.Round(ParseDouble(row.MetricValues[3].Value) * 100, 1);
+
+                        bool isAdminPage = path.Contains("/admin", StringComparison.OrdinalIgnoreCase) ||
+                                           path.Contains("/pos", StringComparison.OrdinalIgnoreCase) ||
+                                           path.Contains("/dashboard", StringComparison.OrdinalIgnoreCase) ||
+                                           path.StartsWith("admin", StringComparison.OrdinalIgnoreCase);
+                        if (isAdminPage) continue;
+
+                        if (topPages.Count < 12)
+                        {
+                            topPages.Add(new { path, title, views, users, avgDuration = avgDur, bounceRate = $"{bounce}%" });
+                        }
+
+                        if ((path.Contains("/product/", StringComparison.OrdinalIgnoreCase) || path.Contains("/products/", StringComparison.OrdinalIgnoreCase)) && topProducts.Count < 15)
+                        {
+                            topProducts.Add(new { name = title, path, views, users, avgDuration = avgDur, bounceRate = $"{bounce}%" });
+                        }
                     }
                 }
-                // 4. Session Metrics & Period Total Users
-                var sessionRequest = new RunReportRequest
+
+                // --- Parse Landing Pages ---
+                var landingPages = new List<object>();
+                if (landingPagesTask.Result != null)
                 {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Metrics =
+                    foreach (var row in landingPagesTask.Result.Rows)
                     {
-                        new Metric { Name = "averageSessionDuration" },
-                        new Metric { Name = "bounceRate" },
-                        new Metric { Name = "totalUsers" },
-                        new Metric { Name = "sessions" }
+                        var path = row.DimensionValues[0].Value;
+                        if (string.IsNullOrWhiteSpace(path) || path == "(not set)") continue;
+                        if (path.Contains("/admin", StringComparison.OrdinalIgnoreCase) || path.Contains("/dashboard", StringComparison.OrdinalIgnoreCase) || path.Contains("/pos", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (landingPages.Count < 10)
+                        {
+                            landingPages.Add(new
+                            {
+                                path,
+                                sessions = ParseLong(row.MetricValues[0].Value),
+                                users = ParseLong(row.MetricValues[1].Value),
+                                bounceRate = $"{Math.Round(ParseDouble(row.MetricValues[2].Value) * 100, 1)}%",
+                                avgDuration = FormatDuration(ParseDouble(row.MetricValues[3].Value))
+                            });
+                        }
                     }
-                };
-                
-                string avgDurationStr = "00:00";
-                string bounceRateStr = "0%";
-                long totalPeriodUsers = 0;
-                long totalSessions = 0;
-                
-                try 
-                {
-                    var sessionResponse = await client.RunReportAsync(sessionRequest);
-                    if (sessionResponse.Rows.Count > 0)
-                    {
-                        double.TryParse(sessionResponse.Rows[0].MetricValues[0].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var avgDurationSec);
-                        double.TryParse(sessionResponse.Rows[0].MetricValues[1].Value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var bounceRateVal);
-                        long.TryParse(sessionResponse.Rows[0].MetricValues[2].Value, out totalPeriodUsers);
-                        long.TryParse(sessionResponse.Rows[0].MetricValues[3].Value, out totalSessions);
-                        
-                        var timeSpan = TimeSpan.FromSeconds(avgDurationSec);
-                        avgDurationStr = $"{(int)timeSpan.TotalMinutes:D2}:{timeSpan.Seconds:D2}";
-                        bounceRateStr = $"{(bounceRateVal * 100):F1}%";
-                    }
-                } 
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch session metrics");
                 }
 
-                // 5. Devices & Operating Systems Data
-                var osRequest = new RunReportRequest
+                // --- Parse Events & E-Commerce Funnel ---
+                var eventsMap = new Dictionary<string, (long Count, long Users)>(StringComparer.OrdinalIgnoreCase);
+                var topEvents = new List<object>();
+                if (eventsTask.Result != null)
                 {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "operatingSystem" } },
-                    Metrics = { new Metric { Name = "activeUsers" } },
-                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } }
+                    foreach (var row in eventsTask.Result.Rows)
+                    {
+                        var evName = row.DimensionValues[0].Value;
+                        long evCount = ParseLong(row.MetricValues[0].Value);
+                        long evUsers = ParseLong(row.MetricValues[1].Value);
+                        eventsMap[evName] = (evCount, evUsers);
+                        if (topEvents.Count < 12)
+                        {
+                            topEvents.Add(new { name = evName, count = evCount, users = evUsers });
+                        }
+                    }
+                }
+
+                long GetEvCount(params string[] names)
+                {
+                    foreach (var n in names)
+                        if (eventsMap.TryGetValue(n, out var v)) return v.Count;
+                    return 0;
+                }
+                long GetEvUsers(params string[] names)
+                {
+                    foreach (var n in names)
+                        if (eventsMap.TryGetValue(n, out var v)) return v.Users;
+                    return 0;
+                }
+
+                var ecommerceFunnel = new
+                {
+                    pageViews = GetEvCount("page_view"),
+                    pageViewUsers = GetEvUsers("page_view"),
+                    viewItem = GetEvCount("view_item"),
+                    viewItemUsers = GetEvUsers("view_item"),
+                    addToCart = GetEvCount("add_to_cart"),
+                    addToCartUsers = GetEvUsers("add_to_cart"),
+                    beginCheckout = GetEvCount("begin_checkout"),
+                    beginCheckoutUsers = GetEvUsers("begin_checkout"),
+                    purchase = GetEvCount("purchase"),
+                    purchaseUsers = GetEvUsers("purchase"),
+                    searches = GetEvCount("search", "view_search_results")
                 };
 
+                // --- Parse Deduplicated Traffic Sources (Merges m.facebook.com + l.facebook.com + facebook!) ---
+                var sourceAgg = new Dictionary<string, (long Users, long Sessions, double WeightedEng)>();
+                long totalSourceUsers = 0;
+                if (sourcesTask.Result != null)
+                {
+                    foreach (var row in sourcesTask.Result.Rows)
+                    {
+                        var normName = NormalizeTrafficSourceName(row.DimensionValues[0].Value);
+                        long u = ParseLong(row.MetricValues[0].Value);
+                        long s = ParseLong(row.MetricValues[1].Value);
+                        double eng = ParseDouble(row.MetricValues[2].Value);
+
+                        if (sourceAgg.TryGetValue(normName, out var ex))
+                            sourceAgg[normName] = (ex.Users + u, ex.Sessions + s, ex.WeightedEng + (eng * s));
+                        else
+                            sourceAgg[normName] = (u, s, eng * s);
+
+                        totalSourceUsers += u;
+                    }
+                }
+                var trafficSources = sourceAgg
+                    .OrderByDescending(x => x.Value.Users)
+                    .Take(10)
+                    .Select(kvp => new
+                    {
+                        name = kvp.Key,
+                        users = kvp.Value.Users,
+                        sessions = kvp.Value.Sessions,
+                        percent = totalSourceUsers > 0 ? $"{Math.Round((double)kvp.Value.Users / totalSourceUsers * 100, 1)}%" : "0%",
+                        engagementRate = kvp.Value.Sessions > 0 ? $"{Math.Round(kvp.Value.WeightedEng / kvp.Value.Sessions * 100, 1)}%" : "0%"
+                    })
+                    .ToArray();
+
+                // --- Parse Campaigns (UTM) ---
+                var campaignsList = new List<object>();
+                if (campaignsTask.Result != null)
+                {
+                    foreach (var row in campaignsTask.Result.Rows)
+                    {
+                        var camp = row.DimensionValues[0].Value;
+                        var src = NormalizeTrafficSourceName(row.DimensionValues[1].Value);
+                        if (string.IsNullOrWhiteSpace(camp) || camp == "(not set)" || camp == "(direct)" || camp == "(organic)" || camp == "(referral)")
+                            continue;
+
+                        if (campaignsList.Count < 10)
+                        {
+                            campaignsList.Add(new
+                            {
+                                campaign = camp,
+                                source = src,
+                                users = ParseLong(row.MetricValues[0].Value),
+                                sessions = ParseLong(row.MetricValues[1].Value),
+                                engagementRate = $"{Math.Round(ParseDouble(row.MetricValues[2].Value) * 100, 1)}%"
+                            });
+                        }
+                    }
+                }
+
+                // --- Parse OS & Devices ---
                 var osList = new List<object>();
-                string mobilePercent = "0%";
-                string desktopPercent = "0%";
-                try 
+                string mobilePercent = "0%", desktopPercent = "0%";
+                if (osTask.Result != null)
                 {
-                    var osResponse = await client.RunReportAsync(osRequest);
-                    long totalOsUsers = 0;
-                    long mobileUsers = 0;
-                    long desktopUsers = 0;
+                    long totalOsUsers = 0, mobileUsers = 0, desktopUsers = 0;
                     var osMap = new Dictionary<string, long>();
-
-                    foreach(var row in osResponse.Rows)
+                    foreach (var row in osTask.Result.Rows)
                     {
                         var osName = row.DimensionValues[0].Value;
-                        long.TryParse(row.MetricValues[0].Value, out long u);
-                        osMap[osName] = u;
+                        long u = ParseLong(row.MetricValues[0].Value);
+                        osMap[osName] = osMap.GetValueOrDefault(osName) + u;
                         totalOsUsers += u;
-
-                        var cat = osName.ToLower();
+                        var cat = osName.ToLowerInvariant();
                         if (cat.Contains("android") || cat.Contains("ios")) mobileUsers += u;
                         else desktopUsers += u;
                     }
-                    
                     if (totalOsUsers > 0)
                     {
                         mobilePercent = $"{Math.Round((double)mobileUsers / totalOsUsers * 100)}%";
                         desktopPercent = $"{Math.Round((double)desktopUsers / totalOsUsers * 100)}%";
-
-                        foreach (var kvp in osMap)
+                        foreach (var kvp in osMap.OrderByDescending(x => x.Value).Take(6))
                         {
-                            var pct = Math.Round((double)kvp.Value / totalOsUsers * 100);
-                            osList.Add(new { name = kvp.Key, percent = $"{pct}%" });
+                            osList.Add(new
+                            {
+                                name = kvp.Key,
+                                users = kvp.Value,
+                                percent = $"{Math.Round((double)kvp.Value / totalOsUsers * 100, 1)}%"
+                            });
                         }
                     }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch OS metrics");
-                }
 
-                // 6. Browsers Data
-                var browserRequest = new RunReportRequest
-                {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "browser" } },
-                    Metrics = { new Metric { Name = "activeUsers" } },
-                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } }
-                };
-
+                // --- Parse Browsers ---
                 var browserList = new List<object>();
-                try
+                if (browserTask.Result != null)
                 {
-                    var browserResponse = await client.RunReportAsync(browserRequest);
                     long totalBrowserUsers = 0;
                     var browserMap = new Dictionary<string, long>();
-                    foreach (var row in browserResponse.Rows)
+                    foreach (var row in browserTask.Result.Rows)
                     {
                         var bName = row.DimensionValues[0].Value;
-                        long.TryParse(row.MetricValues[0].Value, out long u);
-                        browserMap[bName] = u;
+                        long u = ParseLong(row.MetricValues[0].Value);
+                        browserMap[bName] = browserMap.GetValueOrDefault(bName) + u;
                         totalBrowserUsers += u;
                     }
                     if (totalBrowserUsers > 0)
                     {
-                        foreach (var kvp in browserMap)
+                        foreach (var kvp in browserMap.OrderByDescending(x => x.Value).Take(6))
                         {
-                            var pct = Math.Round((double)kvp.Value / totalBrowserUsers * 100);
-                            browserList.Add(new { name = kvp.Key, percent = $"{pct}%" });
+                            browserList.Add(new
+                            {
+                                name = kvp.Key,
+                                users = kvp.Value,
+                                percent = $"{Math.Round((double)kvp.Value / totalBrowserUsers * 100, 1)}%"
+                            });
                         }
                     }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch browser metrics");
-                }
 
-                // 7. New vs Returning Visitors
-                var userTypeRequest = new RunReportRequest
+                // --- Parse New vs Returning ---
+                string newPercent = "0%", returningPercent = "0%";
+                if (userTypeTask.Result != null)
                 {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "newVsReturning" } },
-                    Metrics = { new Metric { Name = "activeUsers" } }
-                };
-
-                string newPercent = "70%";
-                string returningPercent = "30%";
-                try
-                {
-                    var userTypeResponse = await client.RunReportAsync(userTypeRequest);
-                    long newUsers = 0;
-                    long returningUsers = 0;
-                    long totalTypeUsers = 0;
-                    foreach (var row in userTypeResponse.Rows)
+                    long nUsers = 0, rUsers = 0, totalType = 0;
+                    foreach (var row in userTypeTask.Result.Rows)
                     {
-                        var type = row.DimensionValues[0].Value.ToLower();
-                        long.TryParse(row.MetricValues[0].Value, out long u);
-                        totalTypeUsers += u;
-                        if (type.Contains("new")) newUsers += u;
-                        else returningUsers += u;
+                        var type = row.DimensionValues[0].Value.ToLowerInvariant();
+                        long u = ParseLong(row.MetricValues[0].Value);
+                        totalType += u;
+                        if (type.Contains("new")) nUsers += u;
+                        else rUsers += u;
                     }
-                    if (totalTypeUsers > 0)
+                    if (totalType > 0)
                     {
-                        double nPct = Math.Round((double)newUsers / totalTypeUsers * 100, 1);
-                        double rPct = Math.Round(100.0 - nPct, 1);
+                        double nPct = Math.Round((double)nUsers / totalType * 100, 1);
                         newPercent = $"{nPct}%";
-                        returningPercent = $"{rPct}%";
+                        returningPercent = $"{Math.Round(100.0 - nPct, 1)}%";
                     }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch user loyalty metrics");
-                }
 
-                // 8. Internal Site Search Terms (Filter out admin/employee SKU lookups & test queries)
-                var searchRequest = new RunReportRequest
-                {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "searchTerm" } },
-                    Metrics = { new Metric { Name = "eventCount" } },
-                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "eventCount" }, Desc = true } },
-                    Limit = 20
-                };
-
+                // --- Parse Top 20 Search Terms ---
                 var searchTermsList = new List<object>();
-                try
+                if (searchTask.Result != null)
                 {
-                    var searchResponse = await client.RunReportAsync(searchRequest);
-                    foreach (var row in searchResponse.Rows)
+                    foreach (var row in searchTask.Result.Rows)
                     {
                         var term = row.DimensionValues[0].Value?.Trim();
-                        if (!string.IsNullOrWhiteSpace(term) && term != "(not set)")
+                        if (string.IsNullOrWhiteSpace(term) || term == "(not set)") continue;
+                        bool isEmployeeCode = Regex.IsMatch(term, @"^(SPT|ORD|INV|POS|RET)-\d+", RegexOptions.IgnoreCase) ||
+                                              term.StartsWith("admin", StringComparison.OrdinalIgnoreCase) ||
+                                              term.StartsWith("pos", StringComparison.OrdinalIgnoreCase) ||
+                                              term.StartsWith("test", StringComparison.OrdinalIgnoreCase);
+                        if (!isEmployeeCode && searchTermsList.Count < 20)
                         {
-                            // Filter out admin/staff internal codes, SKUs (e.g. SPT-..., ORD-..., POS-...), or technical words
-                            bool isEmployeeCode = System.Text.RegularExpressions.Regex.IsMatch(term, @"^(SPT|ORD|INV|POS|RET)-\d+", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
-                                                  term.StartsWith("admin", StringComparison.OrdinalIgnoreCase) ||
-                                                  term.StartsWith("pos", StringComparison.OrdinalIgnoreCase) ||
-                                                  term.StartsWith("test", StringComparison.OrdinalIgnoreCase);
-
-                            if (!isEmployeeCode && searchTermsList.Count < 6)
-                            {
-                                long.TryParse(row.MetricValues[0].Value, out long count);
-                                searchTermsList.Add(new { term = term, count = count });
-                            }
+                            searchTermsList.Add(new { term, count = ParseLong(row.MetricValues[0].Value) });
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch search terms");
-                }
-
-                // 9. Traffic Sources Data (sessionSource)
-                var sourcesRequest = new RunReportRequest
-                {
-                    Property = $"properties/{_propertyId}",
-                    DateRanges = { new DateRange { StartDate = start, EndDate = end } },
-                    Dimensions = { new Dimension { Name = "sessionSource" } },
-                    Metrics = { new Metric { Name = "activeUsers" } },
-                    OrderBys = { new OrderBy { Metric = new OrderBy.Types.MetricOrderBy { MetricName = "activeUsers" }, Desc = true } },
-                    Limit = 5
-                };
-
-                var trafficSources = new List<object>();
-                try
-                {
-                    var sourcesResponse = await client.RunReportAsync(sourcesRequest);
-                    long totalSourceUsers = 0;
-                    var sourceCounts = new Dictionary<string, long>();
-
-                    foreach (var row in sourcesResponse.Rows)
-                    {
-                        var src = row.DimensionValues[0].Value;
-                        long.TryParse(row.MetricValues[0].Value, out long u);
-                        sourceCounts[src] = u;
-                        totalSourceUsers += u;
-                    }
-
-                    if (totalSourceUsers > 0)
-                    {
-                        foreach (var kvp in sourceCounts)
-                        {
-                            var name = kvp.Key;
-                            if (name.Contains("facebook", StringComparison.OrdinalIgnoreCase) || name.Equals("fb", StringComparison.OrdinalIgnoreCase) || name.Contains("an", StringComparison.OrdinalIgnoreCase)) name = "فيسبوك (Facebook Ads)";
-                            else if (name.Contains("instagram", StringComparison.OrdinalIgnoreCase) || name.Equals("ig", StringComparison.OrdinalIgnoreCase)) name = "إنستجرام (Instagram)";
-                            else if (name.Contains("google", StringComparison.OrdinalIgnoreCase)) name = "بحث جوجل (Google)";
-                            else if (name.Contains("direct", StringComparison.OrdinalIgnoreCase) || name == "(direct)") name = "زيارة مباشرة / واتساب";
-                            else if (name.Contains("tiktok", StringComparison.OrdinalIgnoreCase)) name = "تيك توك (TikTok)";
-
-                            var pct = Math.Round((double)kvp.Value / totalSourceUsers * 100, 1);
-                            trafficSources.Add(new { name = name, users = kvp.Value, percent = $"{pct}%" });
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to fetch traffic sources");
                 }
 
                 var result = new
@@ -468,34 +702,45 @@ namespace Sportive.API.Services
                     isConnected = true,
                     isMock = false,
                     propertyId = _propertyId,
-                    activeUsers = activeUsers,
+                    activeUsers,
                     totalUsers = totalPeriodUsers,
+                    newUsers = newUsersCount,
                     sessions = totalSessions,
-                    devices = new { mobile = mobilePercent, desktop = desktopPercent }, 
+                    screenPageViews = totalPageViews,
+                    engagedSessions,
+                    engagementRate = engagementRateStr,
+                    pagesPerSession,
+                    sessionDuration = avgDurationStr,
+                    bounceRate = bounceRateStr,
+                    devices = new { mobile = mobilePercent, desktop = desktopPercent },
+                    userLoyalty = new { newPercent, returningPercent },
+                    dailyTrend,
+                    hourlyTraffic,
+                    ecommerceFunnel,
+                    topEvents,
                     countries = countriesList.ToArray(),
                     cities = citiesList,
-                    topPages = topPages,
-                    topProducts = topProducts,
-                    trafficSources = trafficSources.ToArray(),
+                    topPages,
+                    topProducts,
+                    landingPages,
+                    trafficSources,
+                    campaigns = campaignsList,
                     operatingSystems = osList,
                     browsers = browserList,
-                    userLoyalty = new { newPercent = newPercent, returningPercent = returningPercent },
-                    searchTerms = searchTermsList,
-                    sessionDuration = avgDurationStr, 
-                    bounceRate = bounceRateStr 
+                    searchTerms = searchTermsList
                 };
 
-                _cache.Set(cacheKey, result, TimeSpan.FromMinutes(2)); // Cache for 2 minutes
+                _cache.Set(cacheKey, result, TimeSpan.FromMinutes(2));
                 return result;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error fetching GA4 stats");
-                return GetMockData(ex.Message); 
+                return GetDisconnectedResult(ex.Message);
             }
         }
 
-        private object GetMockData(string errorMsg = "No Error")
+        private object GetDisconnectedResult(string errorMsg = "No Error")
         {
             return new
             {
@@ -505,19 +750,38 @@ namespace Sportive.API.Services
                 error = errorMsg,
                 activeUsers = 0,
                 totalUsers = 0,
+                newUsers = 0,
                 sessions = 0,
+                screenPageViews = 0,
+                engagedSessions = 0,
+                engagementRate = "0%",
+                pagesPerSession = 0,
+                sessionDuration = "00:00",
+                bounceRate = "0%",
                 devices = new { mobile = "0%", desktop = "0%" },
+                userLoyalty = new { newPercent = "0%", returningPercent = "0%" },
+                dailyTrend = Array.Empty<object>(),
+                hourlyTraffic = Array.Empty<object>(),
+                ecommerceFunnel = new
+                {
+                    pageViews = 0, pageViewUsers = 0,
+                    viewItem = 0, viewItemUsers = 0,
+                    addToCart = 0, addToCartUsers = 0,
+                    beginCheckout = 0, beginCheckoutUsers = 0,
+                    purchase = 0, purchaseUsers = 0,
+                    searches = 0
+                },
+                topEvents = Array.Empty<object>(),
                 countries = Array.Empty<object>(),
                 cities = Array.Empty<object>(),
                 topPages = Array.Empty<object>(),
                 topProducts = Array.Empty<object>(),
+                landingPages = Array.Empty<object>(),
                 trafficSources = Array.Empty<object>(),
+                campaigns = Array.Empty<object>(),
                 operatingSystems = Array.Empty<object>(),
                 browsers = Array.Empty<object>(),
-                userLoyalty = new { newPercent = "0%", returningPercent = "0%" },
-                searchTerms = Array.Empty<object>(),
-                sessionDuration = "00:00",
-                bounceRate = "0%"
+                searchTerms = Array.Empty<object>()
             };
         }
     }
