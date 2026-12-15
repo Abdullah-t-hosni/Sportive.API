@@ -82,7 +82,10 @@ public class SettingsController : ControllerBase
             "ALTER TABLE `StoreSettings` ADD `ReturnPolicyEn` longtext NULL;",
             "ALTER TABLE `StoreSettings` ADD `EnablePrepaidDiscount` tinyint(1) NOT NULL DEFAULT 1;",
             "ALTER TABLE `StoreSettings` ADD `PrepaidDiscountPercentage` decimal(18,2) NOT NULL DEFAULT 5.0;",
-            "ALTER TABLE `Orders` ADD `PrepaidDiscount` decimal(18,2) NOT NULL DEFAULT 0.0;"
+            "ALTER TABLE `Orders` ADD `PrepaidDiscount` decimal(18,2) NOT NULL DEFAULT 0.0;",
+            "ALTER TABLE `StoreSettings` ADD `PosRevenueRevealText` varchar(100) NULL;",
+            "ALTER TABLE `StoreSettings` ADD `PosRevenueHideText` varchar(100) NULL;",
+            "ALTER TABLE `StoreSettings` ADD `PosRevenuePinHash` varchar(128) NULL;"
         };
 
 
@@ -476,6 +479,108 @@ public class SettingsController : ControllerBase
             var innerMsg = ex.InnerException != null ? $" | Inner: {ex.InnerException.Message}" : "";
             return StatusCode(500, new { message = "Update error", error = ex.Message + innerMsg });
         }
+    }
+
+    public static string HashPosRevenuePin(string pin)
+    {
+        var normalized = pin.Trim();
+        var bytes = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"Sportive:PosRevenuePin:v1:{normalized}")
+        );
+        return Convert.ToHexString(bytes);
+    }
+
+    public static bool VerifyPosRevenuePinHash(string? storedHash, string? candidatePin)
+    {
+        if (string.IsNullOrWhiteSpace(storedHash) || string.IsNullOrWhiteSpace(candidatePin))
+            return false;
+        var computed = HashPosRevenuePin(candidatePin);
+        var a = System.Text.Encoding.UTF8.GetBytes(storedHash.Trim());
+        var b = System.Text.Encoding.UTF8.GetBytes(computed);
+        return a.Length == b.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    public record VerifyPosRevenuePinDto(string? Pin);
+
+    public record UpdatePosRevenueDisplayDto(
+        string? PosRevenueRevealText,
+        string? PosRevenuePin,
+        bool ClearPosRevenuePin = false,
+        string? PosRevenueHideText = null
+    );
+
+    // POST /api/settings/verify-pos-revenue-pin
+    [HttpPost("verify-pos-revenue-pin")]
+    [Authorize]
+    public async Task<IActionResult> VerifyPosRevenuePin([FromBody] VerifyPosRevenuePinDto? dto)
+    {
+        await EnsureBostaColumnsExistAsync();
+        var info = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(x => x.StoreConfigId == 1);
+        if (info == null || string.IsNullOrWhiteSpace(info.PosRevenuePinHash))
+        {
+            return Ok(new { valid = true, pinRequired = false });
+        }
+
+        var isValid = VerifyPosRevenuePinHash(info.PosRevenuePinHash, dto?.Pin);
+        return Ok(new
+        {
+            valid = isValid,
+            pinRequired = true,
+            message = isValid ? null : "رمز الـ PIN غير صحيح"
+        });
+    }
+
+    // PUT /api/settings/pos-revenue-display
+    [HttpPut("pos-revenue-display")]
+    [RequirePermission(ModuleKeys.Settings, requireEdit: true)]
+    public async Task<IActionResult> UpdatePosRevenueDisplay([FromBody] UpdatePosRevenueDisplayDto dto)
+    {
+        if (!dto.ClearPosRevenuePin && !string.IsNullOrWhiteSpace(dto.PosRevenuePin))
+        {
+            var trimmedPin = dto.PosRevenuePin.Trim();
+            if (trimmedPin.Length < 3 || trimmedPin.Length > 12)
+            {
+                return BadRequest(new { message = "يجب أن يكون رمز الـ PIN بين 3 و 12 رقماً أو حرفاً." });
+            }
+        }
+
+        await EnsureBostaColumnsExistAsync();
+        var info = await _db.StoreInfo.FirstOrDefaultAsync(x => x.StoreConfigId == 1);
+        if (info == null)
+        {
+            info = new StoreInfo { StoreConfigId = 1 };
+            _db.StoreInfo.Add(info);
+        }
+
+        info.PosRevenueRevealText = string.IsNullOrWhiteSpace(dto.PosRevenueRevealText)
+            ? null
+            : dto.PosRevenueRevealText.Trim();
+
+        info.PosRevenueHideText = string.IsNullOrWhiteSpace(dto.PosRevenueHideText)
+            ? null
+            : dto.PosRevenueHideText.Trim();
+
+        if (dto.ClearPosRevenuePin)
+        {
+            info.PosRevenuePinHash = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(dto.PosRevenuePin))
+        {
+            info.PosRevenuePinHash = HashPosRevenuePin(dto.PosRevenuePin.Trim());
+        }
+
+        await _db.SaveChangesAsync();
+        _timeService.InvalidateCache();
+        await _cache.RemoveAsync(SettingsCacheKey);
+
+        try { await _audit.LogAsync("UpdatePosRevenueDisplay", "StoreInfo", "1", "Updated POS Net Sales reveal text / PIN", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+
+        return Ok(new
+        {
+            posRevenueRevealText = info.PosRevenueRevealText,
+            posRevenueHideText = info.PosRevenueHideText,
+            hasPosRevenuePin = info.HasPosRevenuePin
+        });
     }
 }
 

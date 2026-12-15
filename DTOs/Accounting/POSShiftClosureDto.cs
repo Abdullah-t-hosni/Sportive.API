@@ -36,6 +36,8 @@ namespace Sportive.API.DTOs
         public string? JournalEntryReference { get; set; }
 
         public int? BranchId { get; set; }
+
+        public CreateJournalEntryDto? ClosingJournalEntry { get; set; }
     }
 
     public class UpdatePOSShiftClosureDto
@@ -56,5 +58,24 @@ namespace Sportive.API.DTOs
         public decimal SafeDrops { get; set; }
         public decimal Returns { get; set; }
         public decimal Discounts { get; set; }
+    }
+
+    public class SweepPOSShiftClosureDto
+    {
+        public int? TargetCashAccountId { get; set; }
+        public decimal FloatRetainedInDrawer { get; set; }
+        public decimal? SweptCashAmount { get; set; }
+
+        public bool SweepVodafone { get; set; }
+        public int? TargetVodafoneAccountId { get; set; }
+        public decimal? SweptVodafoneAmount { get; set; }
+
+        public bool SweepInstapay { get; set; }
+        public int? TargetInstapayAccountId { get; set; }
+        public decimal? SweptInstapayAmount { get; set; }
+
+        public bool SweepCard { get; set; }
+        public int? TargetCardAccountId { get; set; }
+        public decimal? SweptCardAmount { get; set; }
     }
 }

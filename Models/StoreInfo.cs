@@ -768,6 +768,31 @@ public class StoreInfo
     [JsonPropertyName("whatsAppPosPhoneNumber")]
     public string? WhatsAppPosPhoneNumber { get; set; }
 
+    // --- POS Net Sales Privacy PIN & Label ---
+    [MaxLength(100)]
+    [JsonPropertyName("posRevenueRevealText")]
+    public string? PosRevenueRevealText { get; set; }
+
+    [MaxLength(100)]
+    [JsonPropertyName("posRevenueHideText")]
+    public string? PosRevenueHideText { get; set; }
+
+    [MaxLength(128)]
+    [JsonIgnore]
+    public string? PosRevenuePinHash { get; set; }
+
+    [NotMapped]
+    [JsonPropertyName("hasPosRevenuePin")]
+    public bool HasPosRevenuePin => !string.IsNullOrWhiteSpace(PosRevenuePinHash);
+
+    [NotMapped]
+    [JsonPropertyName("posRevenuePin")]
+    public string? PosRevenuePin { get; set; }
+
+    [NotMapped]
+    [JsonPropertyName("clearPosRevenuePin")]
+    public bool ClearPosRevenuePin { get; set; }
+
     // --- Subscription Info (Not Mapped to Tenant DB) ---
     [NotMapped]
     [JsonPropertyName("subscriptionExpiresAt")]

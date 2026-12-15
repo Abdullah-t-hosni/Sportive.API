@@ -75,6 +75,34 @@ namespace Sportive.API.Services
             return raw.Trim();
         }
 
+        private static string? ExtractProductSlug(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            var clean = path.Split('?')[0].Trim().TrimEnd('/');
+            var idx = clean.IndexOf("/products/", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) return Uri.UnescapeDataString(clean.Substring(idx + "/products/".Length)).Trim().ToLowerInvariant();
+            idx = clean.IndexOf("/product/", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) return Uri.UnescapeDataString(clean.Substring(idx + "/product/".Length)).Trim().ToLowerInvariant();
+            return null;
+        }
+
+        private static string FriendlyPageLabel(string path, string fallbackTitle, Dictionary<string, (int Id, string NameAr, string SKU, int Stock, decimal Price)> slugMap)
+        {
+            var slug = ExtractProductSlug(path);
+            if (slug != null && slugMap.TryGetValue(slug, out var prod) && !string.IsNullOrWhiteSpace(prod.NameAr))
+                return prod.NameAr;
+
+            var clean = (path ?? "").Split('?')[0].Trim().TrimEnd('/').ToLowerInvariant();
+            if (clean == "" || clean == "/") return "الصفحة الرئيسية";
+            if (clean == "/store") return "صفحة المتجر الرئيسية";
+            if (clean == "/cart") return "سلة التسوق";
+            if (clean == "/checkout") return "صفحة إتمام الطلب";
+            if (clean == "/offers" || clean == "/sale") return "صفحة العروض والخصومات";
+            if (clean == "/wishlist") return "المفضلة";
+            if (clean == "/account" || clean == "/profile") return "حساب العميل";
+            return !string.IsNullOrWhiteSpace(fallbackTitle) && fallbackTitle != "Sportive" ? fallbackTitle : path;
+        }
+
         private async Task<RunReportResponse?> SafeRunReportAsync(BetaAnalyticsDataClient client, RunReportRequest req, string label)
         {
             try
@@ -92,7 +120,7 @@ namespace Sportive.API.Services
         {
             var start = startDate?.ToString("yyyy-MM-dd") ?? "2020-01-01";
             var end = endDate?.ToString("yyyy-MM-dd") ?? "today";
-            string cacheKey = $"GA4_StoreVisitorsStats_v3_{start}_{end}";
+            string cacheKey = $"GA4_StoreVisitorsStats_v4_{start}_{end}";
 
             if (_cache.TryGetValue(cacheKey, out object? cachedResult) && cachedResult != null)
             {
@@ -436,9 +464,77 @@ namespace Sportive.API.Services
                     }
                 }
 
-                // --- Parse Top Pages & Top Viewed Products ---
+                // --- SQL Enrichment: Real Arabic Product Names, Stock, Actual Units Sold & Search Demand Gap ---
+                var productSlugMap = new Dictionary<string, (int Id, string NameAr, string SKU, int Stock, decimal Price)>(StringComparer.OrdinalIgnoreCase);
+                var productSoldMap = new Dictionary<int, int>();
+                var inStockProductsForSearch = new List<(string NameAr, string NameEn, string CatAr)>();
+
+                try
+                {
+                    using var enrichScope = _scopeFactory.CreateScope();
+                    var enrichDb = enrichScope.ServiceProvider.GetService<AppDbContext>();
+                    if (enrichDb != null)
+                    {
+                        var allProds = await enrichDb.Products.AsNoTracking()
+                            .Select(p => new
+                            {
+                                p.Id,
+                                p.Slug,
+                                p.NameAr,
+                                p.NameEn,
+                                p.SKU,
+                                p.TotalStock,
+                                p.Status,
+                                Price = p.OnlineDiscountPrice ?? p.OnlinePrice ?? p.DiscountPrice ?? p.Price,
+                                CatAr = p.Category != null ? p.Category.NameAr : ""
+                            })
+                            .ToListAsync();
+
+                        foreach (var p in allProds)
+                        {
+                            if (!string.IsNullOrWhiteSpace(p.Slug))
+                            {
+                                var key = p.Slug.Trim().ToLowerInvariant();
+                                if (!productSlugMap.ContainsKey(key))
+                                    productSlugMap[key] = (p.Id, string.IsNullOrWhiteSpace(p.NameAr) ? p.NameEn : p.NameAr, p.SKU ?? "", p.TotalStock, p.Price);
+                            }
+                            if (p.Status == Sportive.API.Models.ProductStatus.Active && p.TotalStock > 0)
+                            {
+                                inStockProductsForSearch.Add((p.NameAr ?? "", p.NameEn ?? "", p.CatAr ?? ""));
+                            }
+                        }
+
+                        var salesQuery = enrichDb.OrderItems.AsNoTracking()
+                            .Where(oi => oi.ProductId.HasValue
+                                && oi.Order.Source == Sportive.API.Models.OrderSource.Website
+                                && !oi.Order.OrderNumber.EndsWith("-RTN")
+                                && oi.Order.Status != Sportive.API.Models.OrderStatus.Cancelled
+                                && oi.Order.Status != Sportive.API.Models.OrderStatus.Returned);
+                        if (startDate.HasValue) salesQuery = salesQuery.Where(oi => oi.Order.CreatedAt >= startDate.Value.Date);
+                        if (endDate.HasValue)
+                        {
+                            var endInc = endDate.Value.Date.AddDays(1).AddTicks(-1);
+                            salesQuery = salesQuery.Where(oi => oi.Order.CreatedAt <= endInc);
+                        }
+
+                        var soldAgg = await salesQuery
+                            .GroupBy(oi => oi.ProductId!.Value)
+                            .Select(g => new { ProductId = g.Key, Units = g.Sum(x => x.Quantity - x.ReturnedQuantity) })
+                            .ToListAsync();
+                        foreach (var s in soldAgg)
+                            productSoldMap[s.ProductId] = s.Units > 0 ? s.Units : 0;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "GA4 SQL product enrichment failed");
+                }
+
+                // --- Parse Top Pages & Top Viewed Products (with real Arabic names, stock, sales & conversion!) ---
                 var topPages = new List<object>();
                 var topProducts = new List<object>();
+                var productOpportunities = new List<object>();
+
                 if (pagesTask.Result != null)
                 {
                     foreach (var row in pagesTask.Result.Rows)
@@ -456,19 +552,79 @@ namespace Sportive.API.Services
                                            path.StartsWith("admin", StringComparison.OrdinalIgnoreCase);
                         if (isAdminPage) continue;
 
+                        var friendlyTitle = FriendlyPageLabel(path, title, productSlugMap);
+
                         if (topPages.Count < 12)
                         {
-                            topPages.Add(new { path, title, views, users, avgDuration = avgDur, bounceRate = $"{bounce}%" });
+                            topPages.Add(new { path, title = friendlyTitle, views, users, avgDuration = avgDur, bounceRate = $"{bounce}%" });
                         }
 
-                        if ((path.Contains("/product/", StringComparison.OrdinalIgnoreCase) || path.Contains("/products/", StringComparison.OrdinalIgnoreCase)) && topProducts.Count < 15)
+                        var slug = ExtractProductSlug(path);
+                        if (slug != null && topProducts.Count < 15)
                         {
-                            topProducts.Add(new { name = title, path, views, users, avgDuration = avgDur, bounceRate = $"{bounce}%" });
+                            bool found = productSlugMap.TryGetValue(slug, out var prod);
+                            int soldUnits = found && productSoldMap.TryGetValue(prod.Id, out var uSold) ? uSold : 0;
+                            double convRate = users > 0 ? Math.Round((double)soldUnits / users * 100, 2) : 0.0;
+                            string displayName = found && !string.IsNullOrWhiteSpace(prod.NameAr) ? prod.NameAr : friendlyTitle;
+
+                            topProducts.Add(new
+                            {
+                                productId = found ? prod.Id : (int?)null,
+                                sku = found ? prod.SKU : "",
+                                name = displayName,
+                                path,
+                                views,
+                                users,
+                                avgDuration = avgDur,
+                                bounceRate = $"{bounce}%",
+                                price = found ? prod.Price : 0m,
+                                stock = found ? prod.Stock : (int?)null,
+                                soldUnits,
+                                conversionRate = convRate
+                            });
+
+                            if (found && productOpportunities.Count < 6)
+                            {
+                                if (prod.Stock <= 3 && views >= 150)
+                                {
+                                    productOpportunities.Add(new
+                                    {
+                                        type = "out_of_stock",
+                                        severity = "critical",
+                                        name = displayName,
+                                        sku = prod.SKU,
+                                        views,
+                                        users,
+                                        soldUnits,
+                                        stock = prod.Stock,
+                                        conversionRate = convRate,
+                                        messageAr = prod.Stock == 0
+                                            ? $"نفذ من المخزون رغم مشاهدته {views:N0} مرة — أوقف الإعلان أو أعد التوفير فوراً!"
+                                            : $"المخزون أوشك على النفاد ({prod.Stock} قطع فقط) مع {views:N0} مشاهدة!"
+                                    });
+                                }
+                                else if (users >= 200 && convRate < 0.8)
+                                {
+                                    productOpportunities.Add(new
+                                    {
+                                        type = "low_conversion",
+                                        severity = "warning",
+                                        name = displayName,
+                                        sku = prod.SKU,
+                                        views,
+                                        users,
+                                        soldUnits,
+                                        stock = prod.Stock,
+                                        conversionRate = convRate,
+                                        messageAr = $"مشاهدات عالية ({views:N0}) وتحويل ضعيف ({convRate}%) — راجع السعر أو المقاسات المتاحة أو صور المنتج."
+                                    });
+                                }
+                            }
                         }
                     }
                 }
 
-                // --- Parse Landing Pages ---
+                // --- Parse Landing Pages (with friendly Arabic names) ---
                 var landingPages = new List<object>();
                 if (landingPagesTask.Result != null)
                 {
@@ -484,6 +640,7 @@ namespace Sportive.API.Services
                             landingPages.Add(new
                             {
                                 path,
+                                title = FriendlyPageLabel(path, path, productSlugMap),
                                 sessions = ParseLong(row.MetricValues[0].Value),
                                 users = ParseLong(row.MetricValues[1].Value),
                                 bounceRate = $"{Math.Round(ParseDouble(row.MetricValues[2].Value) * 100, 1)}%",
@@ -692,7 +849,11 @@ namespace Sportive.API.Services
                                               term.StartsWith("test", StringComparison.OrdinalIgnoreCase);
                         if (!isEmployeeCode && searchTermsList.Count < 20)
                         {
-                            searchTermsList.Add(new { term, count = ParseLong(row.MetricValues[0].Value) });
+                            int matchingInStock = inStockProductsForSearch.Count(p =>
+                                p.NameAr.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                                p.NameEn.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                                p.CatAr.Contains(term, StringComparison.OrdinalIgnoreCase));
+                            searchTermsList.Add(new { term, count = ParseLong(row.MetricValues[0].Value), matchingInStock });
                         }
                     }
                 }
@@ -722,6 +883,7 @@ namespace Sportive.API.Services
                     cities = citiesList,
                     topPages,
                     topProducts,
+                    productOpportunities,
                     landingPages,
                     trafficSources,
                     campaigns = campaignsList,
@@ -776,6 +938,7 @@ namespace Sportive.API.Services
                 cities = Array.Empty<object>(),
                 topPages = Array.Empty<object>(),
                 topProducts = Array.Empty<object>(),
+                productOpportunities = Array.Empty<object>(),
                 landingPages = Array.Empty<object>(),
                 trafficSources = Array.Empty<object>(),
                 campaigns = Array.Empty<object>(),

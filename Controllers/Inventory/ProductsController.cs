@@ -307,5 +307,256 @@ public class ProductsController : ControllerBase
 
         return Ok(new { variantId = variant.Id, isActive = variant.IsActive });
     }
+
+    [HttpGet("customer-last-prices")]
+    public async Task<IActionResult> GetCustomerLastPrices(
+        [FromQuery] int customerId,
+        [FromQuery] string? productIds = null)
+    {
+        if (customerId <= 0) return Ok(new Dictionary<string, decimal>());
+
+        var pIdList = string.IsNullOrWhiteSpace(productIds)
+            ? new List<int>()
+            : productIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Select(s => int.TryParse(s, out var id) ? id : 0)
+                        .Where(id => id > 0)
+                        .Distinct()
+                        .ToList();
+
+        var query = _db.OrderItems
+            .AsNoTracking()
+            .Where(oi => oi.Order.CustomerId == customerId && oi.Order.Status != OrderStatus.Cancelled);
+
+        if (pIdList.Count > 0)
+        {
+            query = query.Where(oi => oi.ProductId.HasValue && pIdList.Contains(oi.ProductId.Value));
+        }
+
+        var items = await query
+            .Where(oi => oi.ProductId.HasValue)
+            .OrderByDescending(oi => oi.Order.CreatedAt)
+            .Select(oi => new {
+                ProductId = oi.ProductId!.Value,
+                oi.ProductVariantId,
+                oi.UnitPrice
+            })
+            .ToListAsync();
+
+        var result = new Dictionary<string, decimal>();
+        foreach (var item in items)
+        {
+            if (item.ProductVariantId.HasValue && item.ProductVariantId.Value > 0)
+            {
+                var vKey = $"{item.ProductId}_{item.ProductVariantId.Value}";
+                if (!result.ContainsKey(vKey))
+                {
+                    result[vKey] = item.UnitPrice;
+                }
+            }
+
+            var pKey = $"{item.ProductId}";
+            if (!result.ContainsKey(pKey))
+            {
+                result[pKey] = item.UnitPrice;
+            }
+        }
+
+        return Ok(result);
+    }
+
+    [HttpGet("{id:int}/sales-intelligence")]
+    public async Task<IActionResult> GetSalesIntelligence(
+        int id,
+        [FromQuery] int? customerId = null,
+        [FromQuery] int? variantId = null)
+    {
+        var product = await _db.Products
+            .AsNoTracking()
+            .Include(p => p.Brand)
+            .Include(p => p.Category)
+            .Include(p => p.Unit)
+            .Include(p => p.Variants)
+            .FirstOrDefaultAsync(p => p.Id == id);
+
+        if (product == null) return NotFound("الصنف غير موجود");
+
+        // 1. Last sale to this specific customer
+        decimal? lastCustomerSalePrice = null;
+        DateTime? lastCustomerSaleDate = null;
+        string? lastCustomerOrderNumber = null;
+        int? lastCustomerSaleQty = null;
+
+        if (customerId.HasValue && customerId.Value > 0)
+        {
+            var lastOrderQuery = _db.OrderItems
+                .AsNoTracking()
+                .Include(oi => oi.Order)
+                .Where(oi => oi.ProductId == id
+                          && oi.Order.CustomerId == customerId.Value
+                          && oi.Order.Status != OrderStatus.Cancelled);
+
+            var matchedSale = variantId.HasValue && variantId.Value > 0
+                ? await lastOrderQuery
+                    .Where(oi => oi.ProductVariantId == variantId.Value)
+                    .OrderByDescending(oi => oi.Order.CreatedAt)
+                    .Select(oi => new { oi.UnitPrice, oi.Order.CreatedAt, oi.Order.OrderNumber, oi.Quantity })
+                    .FirstOrDefaultAsync()
+                : null;
+
+            matchedSale ??= await lastOrderQuery
+                .OrderByDescending(oi => oi.Order.CreatedAt)
+                .Select(oi => new { oi.UnitPrice, oi.Order.CreatedAt, oi.Order.OrderNumber, oi.Quantity })
+                .FirstOrDefaultAsync();
+
+            if (matchedSale != null)
+            {
+                lastCustomerSalePrice = matchedSale.UnitPrice;
+                lastCustomerSaleDate = matchedSale.CreatedAt;
+                lastCustomerOrderNumber = matchedSale.OrderNumber;
+                lastCustomerSaleQty = matchedSale.Quantity;
+            }
+        }
+
+        // 2 & 3. Purchase history
+        var purchaseHistory = await _db.PurchaseInvoiceItems
+            .AsNoTracking()
+            .Include(pi => pi.Invoice)
+                .ThenInclude(inv => inv.Supplier)
+            .Where(pi => pi.ProductId == id
+                      && pi.Invoice.Status != PurchaseInvoiceStatus.Cancelled
+                      && pi.Invoice.Status != PurchaseInvoiceStatus.Draft)
+            .OrderByDescending(pi => pi.Invoice.InvoiceDate)
+            .ThenByDescending(pi => pi.Id)
+            .Select(pi => new {
+                Quantity = pi.Quantity,
+                pi.Unit,
+                pi.UnitCost,
+                pi.Invoice.InvoiceDate,
+                pi.Invoice.InvoiceNumber,
+                SupplierName = pi.Invoice.Supplier != null ? pi.Invoice.Supplier.Name : null
+            })
+            .ToListAsync();
+
+        var lastPurchase = purchaseHistory.FirstOrDefault();
+
+        // Opening balance items (or fallback OpeningBalance movements)
+        var obItems = await _db.InventoryOpeningBalanceItems
+            .AsNoTracking()
+            .Where(oi => oi.ProductId == id && oi.Quantity > 0)
+            .Select(oi => new { oi.Quantity, oi.CostPrice })
+            .ToListAsync();
+
+        decimal openingBalancePieces = 0m;
+        decimal openingBalanceSpend = 0m;
+        decimal openingBalanceAvgCost = 0m;
+
+        if (obItems.Count > 0)
+        {
+            openingBalancePieces = obItems.Sum(x => (decimal)x.Quantity);
+            openingBalanceSpend = obItems.Sum(x => (decimal)x.Quantity * x.CostPrice);
+        }
+        else
+        {
+            var obMovements = await _db.InventoryMovements
+                .AsNoTracking()
+                .Where(m => m.ProductId == id && m.Type == InventoryMovementType.OpeningBalance)
+                .Select(m => new { m.Quantity, m.UnitCost })
+                .ToListAsync();
+            var netObQty = obMovements.Sum(m => (decimal)m.Quantity);
+            if (netObQty > 0m)
+            {
+                openingBalancePieces = netObQty;
+                openingBalanceSpend = obMovements.Sum(m => (decimal)m.Quantity * m.UnitCost);
+            }
+        }
+
+        if (openingBalancePieces > 0m && openingBalanceSpend > 0m)
+        {
+            openingBalanceAvgCost = Math.Round(openingBalanceSpend / openingBalancePieces, 2);
+        }
+
+        decimal masterCostPrice = product.CostPrice ?? 0m;
+        decimal totalPurchasedQty = purchaseHistory.Sum(p => p.Quantity);
+        decimal totalPurchaseSpend = purchaseHistory.Sum(p => p.Quantity * p.UnitCost);
+        decimal averagePurchasePrice = purchaseHistory.Count > 0
+            ? (totalPurchasedQty > 0m
+                ? Math.Round(totalPurchaseSpend / totalPurchasedQty, 2)
+                : Math.Round(purchaseHistory.Average(p => p.UnitCost), 2))
+            : masterCostPrice;
+
+        // 4. Warehouse stocks
+        var warehouseStocks = await _db.ProductWarehouseStocks
+            .AsNoTracking()
+            .Include(pws => pws.Warehouse)
+            .Include(pws => pws.ProductVariant)
+            .Where(pws => pws.ProductVariant.ProductId == id && pws.Warehouse.IsActive)
+            .GroupBy(pws => new { pws.WarehouseId, pws.Warehouse.Name })
+            .Select(g => new {
+                warehouseId = g.Key.WarehouseId,
+                warehouseName = g.Key.Name,
+                stock = (decimal)g.Sum(x => x.Quantity)
+            })
+            .ToListAsync();
+
+        var selectedVariant = variantId.HasValue
+            ? product.Variants.FirstOrDefault(v => v.Id == variantId.Value)
+            : null;
+
+        decimal effectiveCost = masterCostPrice > 0m
+            ? masterCostPrice
+            : (averagePurchasePrice > 0m ? averagePurchasePrice : (lastPurchase?.UnitCost ?? 0m));
+
+        decimal currentSellingPrice = product.Price + (selectedVariant?.PriceAdjustment ?? 0m);
+        decimal profitMarginAmount = Math.Round(currentSellingPrice - effectiveCost, 2, MidpointRounding.AwayFromZero);
+        decimal profitMarginPercent = currentSellingPrice > 0m ? Math.Round((profitMarginAmount / currentSellingPrice) * 100m, 1) : 0m;
+
+        return Ok(new
+        {
+            productId = product.Id,
+            variantId = selectedVariant?.Id,
+            productNameAr = product.NameAr,
+            productNameEn = product.NameEn,
+            sku = product.SKU,
+            brandNameAr = product.Brand?.NameAr,
+            brandNameEn = product.Brand?.NameEn,
+            categoryNameAr = product.Category?.NameAr,
+            categoryNameEn = product.Category?.NameEn,
+            productUnitNameAr = product.Unit?.NameAr,
+            productUnitNameEn = product.Unit?.NameEn,
+            costingMethod = "WeightedAverage",
+            currentSellingPrice,
+            masterCostPrice,
+            totalStock = (decimal)product.TotalStock,
+
+            lastCustomerSalePrice,
+            lastCustomerSaleDate = lastCustomerSaleDate?.ToString("yyyy-MM-dd HH:mm"),
+            lastCustomerOrderNumber,
+            lastCustomerSaleQty,
+
+            lastPurchasePrice = lastPurchase?.UnitCost,
+            lastPurchaseUnit = lastPurchase?.Unit,
+            lastPurchaseDate = lastPurchase?.InvoiceDate.ToString("yyyy-MM-dd"),
+            lastPurchaseInvoiceNumber = lastPurchase?.InvoiceNumber,
+            lastPurchaseSupplierName = lastPurchase?.SupplierName,
+            lastPurchaseQty = lastPurchase?.Quantity,
+
+            averagePurchasePrice,
+            hasPurchaseHistory = purchaseHistory.Count > 0,
+            totalPurchasedQty,
+            totalPurchasedPieces = totalPurchasedQty,
+            totalPurchaseInvoicesCount = purchaseHistory.Count,
+            hasOpeningBalance = openingBalancePieces > 0m,
+            openingBalanceContributesToWac = openingBalancePieces > 0m,
+            openingBalancePieces,
+            openingBalancePieceCost = openingBalanceAvgCost,
+            combinedInflowPieces = openingBalancePieces + totalPurchasedQty,
+
+            effectiveCost,
+            profitMarginAmount,
+            profitMarginPercent,
+
+            warehouseStocks
+        });
+    }
 }
 
