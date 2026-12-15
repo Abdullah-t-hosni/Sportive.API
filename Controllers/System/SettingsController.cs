@@ -121,6 +121,26 @@ public class SettingsController : ControllerBase
         }
     }
 
+    private static StoreInfo StripSecretsForPublic(StoreInfo source)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(source);
+        var copy = System.Text.Json.JsonSerializer.Deserialize<StoreInfo>(json) ?? new StoreInfo();
+        copy.Ga4CredentialsJson = null;
+        copy.FacebookCapiToken = null;
+        copy.ResendApiKey = null;
+        copy.EtaClientSecret = null;
+        copy.ZatcaCertificate = null;
+        copy.WapilotApiKey = null;
+        copy.BostaApiKey = null;
+        return copy;
+    }
+
+    private bool IsPrivilegedSettingsReader()
+    {
+        if (User?.Identity?.IsAuthenticated != true) return false;
+        return User.IsInRole("Admin") || User.IsInRole("SuperAdmin") || User.IsInRole("Manager") || User.IsInRole("Accountant");
+    }
+
     // GET /api/settings
     [HttpGet]
     [AllowAnonymous]
@@ -132,7 +152,7 @@ public class SettingsController : ControllerBase
             var cached = await _cache.GetAsync<StoreInfo>(SettingsCacheKey);
             if (cached != null)
             {
-                return Ok(cached);
+                return Ok(IsPrivilegedSettingsReader() ? cached : StripSecretsForPublic(cached));
             }
 
             StoreInfo? info;
@@ -206,7 +226,7 @@ public class SettingsController : ControllerBase
             }
 
             await _cache.SetAsync(SettingsCacheKey, info, TimeSpan.FromMinutes(5));
-            return Ok(info);
+            return Ok(IsPrivilegedSettingsReader() ? info : StripSecretsForPublic(info));
         }
         catch (Exception ex)
         {
