@@ -120,7 +120,7 @@ namespace Sportive.API.Services
         {
             var start = startDate?.ToString("yyyy-MM-dd") ?? "2020-01-01";
             var end = endDate?.ToString("yyyy-MM-dd") ?? "today";
-            string cacheKey = $"GA4_StoreVisitorsStats_v6_{start}_{end}";
+            string cacheKey = $"GA4_StoreVisitorsStats_v7_{start}_{end}";
 
             if (_cache.TryGetValue(cacheKey, out object? cachedResult) && cachedResult != null)
             {
@@ -560,32 +560,35 @@ namespace Sportive.API.Services
                         }
 
                         var slug = ExtractProductSlug(path);
-                        if (slug != null && topProducts.Count < 15)
+                        if (slug != null)
                         {
                             bool found = productSlugMap.TryGetValue(slug, out var prod);
                             int soldUnits = found && productSoldMap.TryGetValue(prod.Id, out var uSold) ? uSold : 0;
                             double convRate = users > 0 ? Math.Round((double)soldUnits / users * 100, 2) : 0.0;
                             string displayName = found && !string.IsNullOrWhiteSpace(prod.NameAr) ? prod.NameAr : friendlyTitle;
 
-                            topProducts.Add(new
+                            if (topProducts.Count < 25)
                             {
-                                productId = found ? prod.Id : (int?)null,
-                                sku = found ? prod.SKU : "",
-                                name = displayName,
-                                path,
-                                views,
-                                users,
-                                avgDuration = avgDur,
-                                bounceRate = $"{bounce}%",
-                                price = found ? prod.Price : 0m,
-                                stock = found ? prod.Stock : (int?)null,
-                                soldUnits,
-                                conversionRate = convRate
-                            });
+                                topProducts.Add(new
+                                {
+                                    productId = found ? prod.Id : (int?)null,
+                                    sku = found ? prod.SKU : "",
+                                    name = displayName,
+                                    path,
+                                    views,
+                                    users,
+                                    avgDuration = avgDur,
+                                    bounceRate = $"{bounce}%",
+                                    price = found ? prod.Price : 0m,
+                                    stock = found ? prod.Stock : (int?)null,
+                                    soldUnits,
+                                    conversionRate = convRate
+                                });
+                            }
 
-                            if (found && productOpportunities.Count < 6)
+                            if (found && productOpportunities.Count < 60)
                             {
-                                if (prod.Stock <= 3 && views >= 150)
+                                if (prod.Stock <= 3 && views >= 80)
                                 {
                                     productOpportunities.Add(new
                                     {
@@ -595,17 +598,19 @@ namespace Sportive.API.Services
                                         severity = "critical",
                                         name = displayName,
                                         sku = prod.SKU,
+                                        price = prod.Price,
                                         views,
                                         users,
                                         soldUnits,
                                         stock = prod.Stock,
                                         conversionRate = convRate,
+                                        bounceRate = $"{bounce}%",
                                         messageAr = prod.Stock == 0
                                             ? $"نفذ من المخزون رغم مشاهدته {views:N0} مرة — أوقف الإعلان أو أعد التوفير فوراً!"
                                             : $"المخزون أوشك على النفاد ({prod.Stock} قطع فقط) مع {views:N0} مشاهدة!"
                                     });
                                 }
-                                else if (users >= 200 && convRate < 0.8)
+                                else if (users >= 100 && convRate < 0.8)
                                 {
                                     productOpportunities.Add(new
                                     {
@@ -615,12 +620,34 @@ namespace Sportive.API.Services
                                         severity = "warning",
                                         name = displayName,
                                         sku = prod.SKU,
+                                        price = prod.Price,
                                         views,
                                         users,
                                         soldUnits,
                                         stock = prod.Stock,
                                         conversionRate = convRate,
+                                        bounceRate = $"{bounce}%",
                                         messageAr = $"مشاهدات عالية ({views:N0}) وتحويل ضعيف ({convRate}%) — راجع السعر أو المقاسات المتاحة أو صور المنتج."
+                                    });
+                                }
+                                else if (convRate >= 2.0 && soldUnits >= 4 && prod.Stock >= 5)
+                                {
+                                    productOpportunities.Add(new
+                                    {
+                                        productId = prod.Id,
+                                        path,
+                                        type = "scale_winner",
+                                        severity = "opportunity",
+                                        name = displayName,
+                                        sku = prod.SKU,
+                                        price = prod.Price,
+                                        views,
+                                        users,
+                                        soldUnits,
+                                        stock = prod.Stock,
+                                        conversionRate = convRate,
+                                        bounceRate = $"{bounce}%",
+                                        messageAr = $"منتج نجم بتحويل ممتاز ({convRate}%) ومخزون جاهز ({prod.Stock} قطعة) — مرشح لزيادة ميزانية الإعلانات!"
                                     });
                                 }
                             }
