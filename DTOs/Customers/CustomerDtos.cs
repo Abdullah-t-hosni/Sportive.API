@@ -45,7 +45,8 @@ public record CustomerBasicDto(
     decimal Balance = 0,
     decimal LoyaltyPoints = 0,
     int LoyaltyTier = 1,
-    string LoyaltyTierName = "Bronze"
+    string LoyaltyTierName = "Bronze",
+    string? SecondaryPhone = null
 );
 
 public record CustomerLookupDto(
@@ -54,7 +55,8 @@ public record CustomerLookupDto(
     [property: JsonPropertyName("phone")] string? Phone,
     [property: JsonPropertyName("mainAccountId")] int? MainAccountId,
     [property: JsonPropertyName("supplierId")] int? SupplierId = null,
-    [property: JsonPropertyName("supplierName")] string? SupplierName = null
+    [property: JsonPropertyName("supplierName")] string? SupplierName = null,
+    [property: JsonPropertyName("secondaryPhone")] string? SecondaryPhone = null
 );
 
 public record CustomerDetailDto(
@@ -79,8 +81,10 @@ public record CustomerDetailDto(
     [property: JsonPropertyName("loyaltyPoints")] decimal LoyaltyPoints = 0,
     [property: JsonPropertyName("lifetimePoints")] decimal LifetimePoints = 0,
     [property: JsonPropertyName("loyaltyTier")] int LoyaltyTier = 1,
-    [property: JsonPropertyName("loyaltyTierName")] string LoyaltyTierName = "Bronze",
-    [property: JsonPropertyName("source")] string? Source = "POS"
+    [property: JsonPropertyName("loyaltyTierName")] string LoyaltyTierName = "Bronze",
+
+    [property: JsonPropertyName("source")] string? Source = "POS",
+    [property: JsonPropertyName("secondaryPhone")] string? SecondaryPhone = null
 );
 
 // ========== LOYALTY DTOs ==========
@@ -161,7 +165,8 @@ public record CustomerRfmDto(
     [property: JsonPropertyName("companyName")]      string?   CompanyName = null,
     [property: JsonPropertyName("categoryName")]     string?   CategoryName = null,
     [property: JsonPropertyName("loyaltyPoints")]    decimal   LoyaltyPoints = 0,
-    [property: JsonPropertyName("categoryId")]       int?      CategoryId = null
+    [property: JsonPropertyName("categoryId")]       int?      CategoryId = null,
+    [property: JsonPropertyName("secondaryPhone")]   string?   SecondaryPhone = null
 );
 
 // ========== ADDRESS ==========
@@ -214,7 +219,8 @@ public record CreateCustomerDto(
     [property: JsonPropertyName("email")] string? Email = null,
     [property: JsonPropertyName("phone")] string? Phone = null,
     [property: JsonPropertyName("fixedDiscount")] decimal FixedDiscount = 0,
-    [property: JsonPropertyName("tags")] List<string>? Tags = null
+    [property: JsonPropertyName("tags")] List<string>? Tags = null,
+    [property: JsonPropertyName("secondaryPhone")] string? SecondaryPhone = null
 );
 
 public record UpdateCustomerDto(
@@ -224,7 +230,8 @@ public record UpdateCustomerDto(
     [property: JsonPropertyName("isActive")] bool IsActive = true,
     [property: JsonPropertyName("mainAccountId")] int? MainAccountId = null,
     [property: JsonPropertyName("fixedDiscount")] decimal FixedDiscount = 0,
-    [property: JsonPropertyName("tags")] List<string>? Tags = null
+    [property: JsonPropertyName("tags")] List<string>? Tags = null,
+    [property: JsonPropertyName("secondaryPhone")] string? SecondaryPhone = null
 );
 
 public record CustomerInsightsDto(

@@ -83,6 +83,7 @@ public class CustomersController : ControllerBase
             return Ok(result); 
         }
         catch (KeyNotFoundException) { return NotFound(); }
+        catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
     /// <summary>إضافة عميل جديد — Admin, Manager, Cashier</summary>

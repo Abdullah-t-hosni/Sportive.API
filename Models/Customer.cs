@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Identity;
+using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 using Sportive.API.Utils;
 
@@ -92,6 +93,9 @@ public class Customer : BaseEntity
 
     public int? CategoryId { get; set; }
     public CustomerCategory? Category { get; set; }
+
+    [MaxLength(50)]
+    public string? SecondaryPhone { get; set; }
 
     // Dual Entity Linking
     public int? SupplierId { get; set; }

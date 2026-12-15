@@ -555,7 +555,9 @@ try
             "ALTER TABLE `ReceiptVouchers` ADD COLUMN `FeeAccountId` INT NULL;",
             "ALTER TABLE `receiptvouchers` ADD COLUMN `FeeAccountId` INT NULL;",
             "ALTER TABLE `PayrollItems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
-            "ALTER TABLE `payrollitems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;"
+            "ALTER TABLE `payrollitems` ADD COLUMN `CommissionSnapshotJson` LONGTEXT NULL;",
+            "ALTER TABLE `Customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;",
+            "ALTER TABLE `customers` ADD COLUMN `SecondaryPhone` VARCHAR(50) NULL;"
         };
         foreach (var cmd in feeAlterCmds)
         {

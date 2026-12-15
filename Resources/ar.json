@@ -109,7 +109,7 @@
   "Cart.QuantityMax": "أقصى كمية هي 100",
   "Customers.FullNameRequired": "الاسم الكامل مطلوب",
   "Customers.EmailInvalid": "صيغة البريد الإلكتروني غير صالحة",
-  "Customers.PhoneInvalid": "رقم هاتف مصري غير صالح (مثال: 01012345678)",
+  "Customers.PhoneInvalid": "رقم هاتف غير صالح (مثال: 01012345678 أو +966501234567)",
   "Addresses.LatitudeInvalid": "خط العرض يجب أن يكون بين -90 و 90",
   "Addresses.LongitudeInvalid": "خط الطول يجب أن يكون بين -180 و 180",
   "نقطة البيع.ItemsRequired": "يجب أن يحتوي الطلب على صنف واحد على الأقل",

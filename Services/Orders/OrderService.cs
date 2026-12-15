@@ -209,7 +209,8 @@ public class OrderService : IOrderService
             o.LoyaltyPointsRedeemed,
             o.DeliveryFee,
             o.SubTotal,
-            o.PrepaidDiscount
+            o.PrepaidDiscount,
+            o.Customer != null ? o.Customer.SecondaryPhone : null
         ));
     }
 
@@ -234,7 +235,7 @@ public class OrderService : IOrderService
 
         var customerId = o.CustomerId;
         var customerDto = o.Customer != null 
-            ? new CustomerBasicDto(o.Customer.Id, o.Customer.FullName, o.Customer.Email, o.Customer.Phone, o.Customer.FixedDiscount)
+            ? new CustomerBasicDto(o.Customer.Id, o.Customer.FullName, o.Customer.Email, o.Customer.Phone, o.Customer.FixedDiscount, SecondaryPhone: o.Customer.SecondaryPhone)
             : new CustomerBasicDto(customerId, _t.Get("Orders.UnknownCustomer"), "", "");
 
         var salesPersonName = "";
@@ -443,7 +444,8 @@ public class OrderService : IOrderService
             o.LoyaltyDiscountAmount,
             o.LoyaltyPointsEarned,
             o.Customer?.LoyaltyPointsBalance ?? 0,
-            o.PrepaidDiscount
+            o.PrepaidDiscount,
+            o.Customer?.SecondaryPhone
         );
     }
 
@@ -2603,7 +2605,10 @@ public class OrderService : IOrderService
             }
 
             var storeSettings = await db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
-            var customerPhone = order.Customer?.Phone;
+            var storeCountry = CountryPricingHelper.ResolveTenantCountry(storeSettings);
+            var customerPhone = order.Customer != null
+                ? PhoneNumberHelper.ResolveCustomerWhatsAppPhone(order.Customer.Phone, order.Customer.SecondaryPhone, storeCountry)
+                : string.Empty;
 
             if (!string.IsNullOrEmpty(customerPhone))
             {

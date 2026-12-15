@@ -228,7 +228,8 @@ public class OrdersController : ControllerBase
                 i.UnitPrice,
                 i.TotalPrice > 0 ? i.TotalPrice : (i.UnitPrice * i.Quantity),
                 i.ProductVariant?.ImageUrl ?? i.Product?.Images?.FirstOrDefault()?.ImageUrl
-            )).ToList()
+            )).ToList(),
+            o.Customer != null ? o.Customer.SecondaryPhone : null
         )).ToList();
 
         return Ok(dtos);

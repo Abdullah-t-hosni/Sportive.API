@@ -98,34 +98,19 @@ public class CustomerService : ICustomerService
 
         if (!string.IsNullOrWhiteSpace(search))
         {
-            var s = search.ToLower().Trim();
+            var s = PhoneNumberHelper.NormalizeDigits(search).ToLowerInvariant();
+            var tenantCountry = await PhoneNumberHelper.ResolveTenantCountryAsync(_db);
+            var hashes = PhoneNumberHelper.ComputeLookupHashes(_encryptionHelper, search, tenantCountry);
             var searchHash = _encryptionHelper.ComputeSearchHash(s);
-            var cleanPhone = s.Replace(" ", "").Replace("-", "");
-            var searchHashClean = _encryptionHelper.ComputeSearchHash(cleanPhone);
-            string intlPhone = cleanPhone.StartsWith("0") ? "2" + cleanPhone : cleanPhone.StartsWith("2") ? cleanPhone : "2" + cleanPhone;
-            var searchHashIntl = _encryptionHelper.ComputeSearchHash(intlPhone);
+            var partialPhoneMatchIds = await PhoneNumberHelper.FindMatchingCustomerIdsByPartialPhoneAsync(
+                _db.Customers.AsNoTracking(), _encryptionHelper, search, tenantCountry);
 
-            var phoneCustomerIds = await GetCustomerIdsByPhoneAsync(s);
-
-            if (phoneCustomerIds.Count > 0)
-            {
-                query = query.Where(c =>
-                    c.FullName.ToLower().Contains(s) ||
-                    c.EmailHash == searchHash ||
-                    c.PhoneHash == searchHash ||
-                    c.PhoneHash == searchHashClean ||
-                    c.PhoneHash == searchHashIntl ||
-                    phoneCustomerIds.Contains(c.Id));
-            }
-            else
-            {
-                query = query.Where(c =>
-                    c.FullName.ToLower().Contains(s) ||
-                    c.EmailHash == searchHash ||
-                    c.PhoneHash == searchHash ||
-                    c.PhoneHash == searchHashClean ||
-                    c.PhoneHash == searchHashIntl);
-            }
+            query = query.Where(c =>
+                c.FullName.ToLower().Contains(s) ||
+                c.EmailHash == searchHash ||
+                (c.PhoneHash != null && hashes.Contains(c.PhoneHash)) ||
+                (c.SecondaryPhone != null && c.SecondaryPhone.Contains(s)) ||
+                partialPhoneMatchIds.Contains(c.Id));
         }
 
         var accountSets = await PartnerLedgerHelper.ResolvePartnerAccountSetsAsync(_db);
@@ -136,7 +121,7 @@ public class CustomerService : ICustomerService
         // We include Balance calculation directly in SQL projection
         var projectedQuery = query.Select(c => new
         {
-            c.Id, c.FullName, c.Email, c.Phone, c.AppUserId,
+            c.Id, c.FullName, c.Email, c.Phone, c.SecondaryPhone, c.AppUserId,
             c.MainAccountId, c.CategoryId, 
             CategoryNameAr = c.Category != null ? c.Category.NameAr : null,
             CategoryNameEn = c.Category != null ? c.Category.NameEn : null,
@@ -154,7 +139,7 @@ public class CustomerService : ICustomerService
                 .Where(l => custAccIds.Contains(l.AccountId) || (c.MainAccountId.HasValue && !cashAccIds.Contains(c.MainAccountId.Value) && l.AccountId == c.MainAccountId.Value))
                 .Sum(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0
         }).Select(x => new {
-            x.Id, x.FullName, x.Email, x.Phone, x.AppUserId,
+            x.Id, x.FullName, x.Email, x.Phone, x.SecondaryPhone, x.AppUserId,
             x.MainAccountId, x.CategoryId, x.CategoryNameAr, x.CategoryNameEn,
             x.FixedDiscount, x.CreatedAt, x.Tags, x.OrderCount, x.OrderTotal,
             x.SupplierId, x.SupplierName,
@@ -217,7 +202,8 @@ public class CustomerService : ICustomerService
             LifetimePoints: c.LifetimePointsEarned,
             LoyaltyTier: (int)c.CurrentTier,
             LoyaltyTierName: c.CurrentTier.ToString(),
-            Source: (c.AppUserId != null || c.HasWebsiteOrders) ? "Website" : "POS"
+            Source: (c.AppUserId != null || c.HasWebsiteOrders) ? "Website" : "POS",
+            SecondaryPhone: c.SecondaryPhone
         )).ToList();
 
         return new PaginatedResult<CustomerDetailDto>(
@@ -265,34 +251,19 @@ public class CustomerService : ICustomerService
 
         if (!string.IsNullOrWhiteSpace(search))
         {
-            var s = search.ToLower().Trim();
+            var s = PhoneNumberHelper.NormalizeDigits(search).ToLowerInvariant();
+            var tenantCountry = await PhoneNumberHelper.ResolveTenantCountryAsync(_db);
+            var hashes = PhoneNumberHelper.ComputeLookupHashes(_encryptionHelper, search, tenantCountry);
             var searchHash = _encryptionHelper.ComputeSearchHash(s);
-            var cleanPhone = s.Replace(" ", "").Replace("-", "");
-            var searchHashClean = _encryptionHelper.ComputeSearchHash(cleanPhone);
-            string intlPhone = cleanPhone.StartsWith("0") ? "2" + cleanPhone : cleanPhone.StartsWith("2") ? cleanPhone : "2" + cleanPhone;
-            var searchHashIntl = _encryptionHelper.ComputeSearchHash(intlPhone);
+            var partialPhoneMatchIds = await PhoneNumberHelper.FindMatchingCustomerIdsByPartialPhoneAsync(
+                _db.Customers.AsNoTracking(), _encryptionHelper, search, tenantCountry);
 
-            var phoneCustomerIds = await GetCustomerIdsByPhoneAsync(s);
-
-            if (phoneCustomerIds.Count > 0)
-            {
-                query = query.Where(c =>
-                    c.FullName.ToLower().Contains(s) ||
-                    c.EmailHash == searchHash ||
-                    c.PhoneHash == searchHash ||
-                    c.PhoneHash == searchHashClean ||
-                    c.PhoneHash == searchHashIntl ||
-                    phoneCustomerIds.Contains(c.Id));
-            }
-            else
-            {
-                query = query.Where(c =>
-                    c.FullName.ToLower().Contains(s) ||
-                    c.EmailHash == searchHash ||
-                    c.PhoneHash == searchHash ||
-                    c.PhoneHash == searchHashClean ||
-                    c.PhoneHash == searchHashIntl);
-            }
+            query = query.Where(c =>
+                c.FullName.ToLower().Contains(s) ||
+                c.EmailHash == searchHash ||
+                (c.PhoneHash != null && hashes.Contains(c.PhoneHash)) ||
+                (c.SecondaryPhone != null && c.SecondaryPhone.Contains(s)) ||
+                partialPhoneMatchIds.Contains(c.Id));
         }
 
         var raw = await query
@@ -302,6 +273,7 @@ public class CustomerService : ICustomerService
                 c.Id,
                 c.FullName,
                 c.PhoneEncrypted,
+                c.SecondaryPhone,
                 c.MainAccountId,
                 c.SupplierId,
                 SupplierName = c.Supplier != null ? c.Supplier.Name : null
@@ -314,7 +286,8 @@ public class CustomerService : ICustomerService
             c.PhoneEncrypted != null ? _encryptionHelper.Decrypt(c.PhoneEncrypted) : null,
             c.MainAccountId,
             c.SupplierId,
-            c.SupplierName
+            c.SupplierName,
+            c.SecondaryPhone
         )).ToList();
 
         if (cacheKey != null)
@@ -390,6 +363,7 @@ public class CustomerService : ICustomerService
                 c.Id,
                 c.FullName,
                 c.PhoneEncrypted,
+                c.SecondaryPhone,
                 c.CreatedAt,
                 c.CategoryId,
                 CategoryName = c.Category != null ? c.Category.NameAr : null,
@@ -470,7 +444,8 @@ public class CustomerService : ICustomerService
                 null,
                 c.CategoryName,
                 c.LoyaltyPointsBalance,
-                c.CategoryId
+                c.CategoryId,
+                c.SecondaryPhone
             );
         }).ToList();
 
@@ -506,7 +481,7 @@ public class CustomerService : ICustomerService
             .Where(c => c.Id == id && (c.AppUserId == null || !staffUserIds.Contains(c.AppUserId)))
             .Select(c => new
             {
-                c.Id, c.FullName, c.Email, c.Phone, c.AppUserId, c.CreatedAt,
+                c.Id, c.FullName, c.Email, c.Phone, c.SecondaryPhone, c.AppUserId, c.CreatedAt,
                 c.MainAccountId, c.CategoryId,
                 CategoryNameAr = c.Category != null ? c.Category.NameAr : null,
                 c.FixedDiscount, c.Tags,
@@ -554,7 +529,8 @@ public class CustomerService : ICustomerService
             LoyaltyPoints: rawResult.LoyaltyPointsBalance,
             LifetimePoints: rawResult.LifetimePointsEarned,
             LoyaltyTier: (int)rawResult.CurrentTier,
-            LoyaltyTierName: rawResult.CurrentTier.ToString()
+            LoyaltyTierName: rawResult.CurrentTier.ToString(),
+            SecondaryPhone: rawResult.SecondaryPhone
         );
     }
 
@@ -579,7 +555,7 @@ public class CustomerService : ICustomerService
             .Where(c => c.EmailHash == emailHash && (c.AppUserId == null || !staffUserIds.Contains(c.AppUserId)))
             .Select(c => new
             {
-                c.Id, c.FullName, c.Email, c.Phone, c.AppUserId, c.CreatedAt,
+                c.Id, c.FullName, c.Email, c.Phone, c.SecondaryPhone, c.AppUserId, c.CreatedAt,
                 c.MainAccountId, c.CategoryId,
                 CategoryNameAr = c.Category != null ? c.Category.NameAr : null,
                 c.FixedDiscount, c.Tags,
@@ -622,7 +598,8 @@ public class CustomerService : ICustomerService
             LoyaltyPoints: rawResult.LoyaltyPointsBalance,
             LifetimePoints: rawResult.LifetimePointsEarned,
             LoyaltyTier: (int)rawResult.CurrentTier,
-            LoyaltyTierName: rawResult.CurrentTier.ToString()
+            LoyaltyTierName: rawResult.CurrentTier.ToString(),
+            SecondaryPhone: rawResult.SecondaryPhone
         );
     }
 
@@ -647,7 +624,7 @@ public class CustomerService : ICustomerService
             .Where(c => c.AppUserId == userId && (c.AppUserId == null || !staffUserIds.Contains(c.AppUserId)))
             .Select(c => new
             {
-                c.Id, c.FullName, c.Email, c.Phone, c.AppUserId, c.CreatedAt,
+                c.Id, c.FullName, c.Email, c.Phone, c.SecondaryPhone, c.AppUserId, c.CreatedAt,
                 c.MainAccountId, c.CategoryId,
                 CategoryNameAr = c.Category != null ? c.Category.NameAr : null,
                 c.FixedDiscount, c.Tags,
@@ -690,36 +667,59 @@ public class CustomerService : ICustomerService
             LoyaltyPoints: rawResult.LoyaltyPointsBalance,
             LifetimePoints: rawResult.LifetimePointsEarned,
             LoyaltyTier: (int)rawResult.CurrentTier,
-            LoyaltyTierName: rawResult.CurrentTier.ToString()
+            LoyaltyTierName: rawResult.CurrentTier.ToString(),
+            SecondaryPhone: rawResult.SecondaryPhone
         );
     }
 
     public async Task<CustomerDetailDto> CreateCustomerAsync(CreateCustomerDto dto)
     {
-        // 1. Check for existing customer
-        var phoneHash = !string.IsNullOrEmpty(dto.Phone) ? _encryptionHelper.ComputeSearchHash(dto.Phone) : "";
-        var emailHash = !string.IsNullOrEmpty(dto.Email) ? _encryptionHelper.ComputeSearchHash(dto.Email) : "";
-        Customer? existing = await _db.Customers
-            .FirstOrDefaultAsync(c => 
-                (!string.IsNullOrEmpty(dto.Phone) && c.PhoneHash == phoneHash) || 
-                (!string.IsNullOrEmpty(dto.Email) && c.EmailHash == emailHash));
-        
-        if (existing != null)
-            throw new InvalidOperationException("هذا العميل (أو الهاتف) مسجل بالفعل في ملفات العملاء.");
+        var cleanPhone = !string.IsNullOrWhiteSpace(dto.Phone) ? PhoneNumberHelper.NormalizeForStorage(dto.Phone) : null;
+        if (string.IsNullOrWhiteSpace(cleanPhone)) cleanPhone = null;
+        var cleanSecondaryPhone = !string.IsNullOrWhiteSpace(dto.SecondaryPhone) ? PhoneNumberHelper.NormalizeForStorage(dto.SecondaryPhone) : null;
+        if (string.IsNullOrWhiteSpace(cleanSecondaryPhone)) cleanSecondaryPhone = null;
+        var cleanEmail = !string.IsNullOrWhiteSpace(dto.Email) ? dto.Email.Trim().ToLowerInvariant() : null;
+        var tenantCountry = await PhoneNumberHelper.ResolveTenantCountryAsync(_db);
 
-        // 2. Staff can also be registered as customers (e.g. for staff purchases/POS orders)
+        // 1. Validate & check duplicate phone
+        if (!string.IsNullOrEmpty(cleanPhone))
+        {
+            var phoneValidation = PhoneNumberHelper.ValidatePhoneNumber(cleanPhone, tenantCountry);
+            if (!phoneValidation.IsValid)
+                throw new InvalidOperationException(phoneValidation.Message);
 
-        // 3. (REMOVED) Identity Users Conflict Check (Staff and Customers are now separated)
-        var generatedEmail = dto.Email;
-        if (string.IsNullOrWhiteSpace(generatedEmail) && !string.IsNullOrWhiteSpace(dto.Phone))
-            generatedEmail = $"{dto.Phone}@sportive.com";
+            var phoneHashes = PhoneNumberHelper.ComputeLookupHashes(_encryptionHelper, cleanPhone, tenantCountry, forDuplicateCheck: true);
+            var phoneExists = phoneHashes.Count > 0 && await _db.Customers.AnyAsync(c => c.PhoneHash != null && phoneHashes.Contains(c.PhoneHash));
+            if (phoneExists)
+                throw new InvalidOperationException("رقم الهاتف هذا مسجل بالفعل لعميل آخر.");
+        }
+
+        if (!string.IsNullOrEmpty(cleanSecondaryPhone))
+        {
+            var secondaryValidation = PhoneNumberHelper.ValidatePhoneNumber(cleanSecondaryPhone, tenantCountry);
+            if (!secondaryValidation.IsValid)
+                throw new InvalidOperationException(secondaryValidation.Message);
+        }
+
+        if (!string.IsNullOrEmpty(cleanEmail))
+        {
+            var emailHash = _encryptionHelper.ComputeSearchHash(cleanEmail);
+            var emailExists = await _db.Customers.AnyAsync(c => c.EmailHash == emailHash);
+            if (emailExists)
+                throw new InvalidOperationException("البريد الإلكتروني هذا مسجل بالفعل لعميل آخر.");
+        }
+
+        var generatedEmail = cleanEmail;
+        if (string.IsNullOrWhiteSpace(generatedEmail) && !string.IsNullOrWhiteSpace(cleanPhone))
+            generatedEmail = $"{PhoneNumberHelper.SanitizeEmailLocalPart(cleanPhone)}@sportive.com";
 
         // 4. Create New
         var customer = new Customer
         {
             FullName = dto.FullName,
             Email = generatedEmail ?? $"{Guid.NewGuid().ToString().Substring(0, 8)}@pos.com",
-            Phone = dto.Phone,
+            Phone = cleanPhone,
+            SecondaryPhone = cleanSecondaryPhone,
             CreatedAt = TimeHelper.GetEgyptTime(),
             IsActive = true,
             FixedDiscount = dto.FixedDiscount,
@@ -745,9 +745,60 @@ public class CustomerService : ICustomerService
         var customer = await _db.Customers.FirstOrDefaultAsync(c => c.Id == id)
             ?? throw new KeyNotFoundException($"Customer {id} not found");
 
+        var cleanPhone = !string.IsNullOrWhiteSpace(dto.Phone) ? PhoneNumberHelper.NormalizeForStorage(dto.Phone) : null;
+        if (string.IsNullOrWhiteSpace(cleanPhone)) cleanPhone = null;
+        var cleanEmail = !string.IsNullOrWhiteSpace(dto.Email) ? dto.Email.Trim().ToLowerInvariant() : null;
+        var tenantCountry = await PhoneNumberHelper.ResolveTenantCountryAsync(_db);
+
+        if (!string.IsNullOrEmpty(cleanPhone))
+        {
+            var existingNormalizedPhone = !string.IsNullOrWhiteSpace(customer.Phone)
+                ? PhoneNumberHelper.NormalizeForStorage(customer.Phone)
+                : null;
+
+            if (!string.Equals(cleanPhone, existingNormalizedPhone, StringComparison.Ordinal))
+            {
+                var phoneValidation = PhoneNumberHelper.ValidatePhoneNumber(cleanPhone, tenantCountry);
+                if (!phoneValidation.IsValid)
+                    throw new InvalidOperationException(phoneValidation.Message);
+            }
+
+            var phoneHashes = PhoneNumberHelper.ComputeLookupHashes(_encryptionHelper, cleanPhone, tenantCountry, forDuplicateCheck: true);
+            var phoneExists = phoneHashes.Count > 0 && await _db.Customers.AnyAsync(c => c.Id != id && c.PhoneHash != null && phoneHashes.Contains(c.PhoneHash));
+            if (phoneExists)
+                throw new InvalidOperationException("رقم الهاتف هذا مسجل بالفعل لعميل آخر.");
+        }
+
+        var cleanSecondaryPhone = !string.IsNullOrWhiteSpace(dto.SecondaryPhone)
+            ? PhoneNumberHelper.NormalizeForStorage(dto.SecondaryPhone)
+            : null;
+        if (string.IsNullOrWhiteSpace(cleanSecondaryPhone)) cleanSecondaryPhone = null;
+
+        if (!string.IsNullOrEmpty(cleanSecondaryPhone))
+        {
+            var existingSecondary = !string.IsNullOrWhiteSpace(customer.SecondaryPhone)
+                ? PhoneNumberHelper.NormalizeForStorage(customer.SecondaryPhone)
+                : null;
+            if (!string.Equals(cleanSecondaryPhone, existingSecondary, StringComparison.Ordinal))
+            {
+                var secondaryValidation = PhoneNumberHelper.ValidatePhoneNumber(cleanSecondaryPhone, tenantCountry);
+                if (!secondaryValidation.IsValid)
+                    throw new InvalidOperationException(secondaryValidation.Message);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(cleanEmail))
+        {
+            var emailHash = _encryptionHelper.ComputeSearchHash(cleanEmail);
+            var emailExists = await _db.Customers.AnyAsync(c => c.Id != id && c.EmailHash == emailHash);
+            if (emailExists)
+                throw new InvalidOperationException("البريد الإلكتروني هذا مسجل بالفعل لعميل آخر.");
+        }
+
         customer.FullName = dto.FullName;
-        customer.Email = dto.Email ?? customer.Email;
-        customer.Phone = dto.Phone;
+        customer.Email = cleanEmail ?? customer.Email;
+        customer.Phone = cleanPhone;
+        customer.SecondaryPhone = cleanSecondaryPhone;
         customer.IsActive = dto.IsActive;
         customer.MainAccountId = dto.MainAccountId;
         customer.FixedDiscount = dto.FixedDiscount;
@@ -1110,20 +1161,31 @@ public class CustomerService : ICustomerService
         {
             var raw = await _db.Customers
                 .AsNoTracking()
-                .Where(c => c.PhoneEncrypted != null && c.PhoneEncrypted != "")
-                .Select(c => new { c.Id, c.PhoneEncrypted })
+                .Where(c => (c.PhoneEncrypted != null && c.PhoneEncrypted != "") || (c.SecondaryPhone != null && c.SecondaryPhone != ""))
+                .Select(c => new { c.Id, c.PhoneEncrypted, c.SecondaryPhone })
                 .ToListAsync();
 
             phoneIndex = new List<CachedCustomerPhone>(raw.Count);
             foreach (var c in raw)
             {
-                var decrypted = _encryptionHelper.Decrypt(c.PhoneEncrypted!);
-                if (!string.IsNullOrEmpty(decrypted))
+                if (!string.IsNullOrEmpty(c.PhoneEncrypted))
                 {
-                    var clean = NormalizePhoneDigits(decrypted);
-                    if (!string.IsNullOrEmpty(clean))
+                    var decrypted = _encryptionHelper.Decrypt(c.PhoneEncrypted);
+                    if (!string.IsNullOrEmpty(decrypted))
                     {
-                        phoneIndex.Add(new CachedCustomerPhone(c.Id, clean));
+                        var clean = NormalizePhoneDigits(decrypted);
+                        if (!string.IsNullOrEmpty(clean))
+                        {
+                            phoneIndex.Add(new CachedCustomerPhone(c.Id, clean));
+                        }
+                    }
+                }
+                if (!string.IsNullOrEmpty(c.SecondaryPhone))
+                {
+                    var cleanSec = NormalizePhoneDigits(c.SecondaryPhone);
+                    if (!string.IsNullOrEmpty(cleanSec))
+                    {
+                        phoneIndex.Add(new CachedCustomerPhone(c.Id, cleanSec));
                     }
                 }
             }

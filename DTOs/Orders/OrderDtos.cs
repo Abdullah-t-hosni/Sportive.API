@@ -202,7 +202,8 @@ public record OrderSummaryDto(
     decimal? LoyaltyPointsRedeemed = 0,
     decimal DeliveryFee = 0,
     decimal SubTotal = 0,
-    decimal? PrepaidDiscount = 0
+    decimal? PrepaidDiscount = 0,
+    string? CustomerSecondaryPhone = null
 );
 
 public record StorePickupItemDto(
@@ -232,7 +233,8 @@ public record StorePickupOrderDto(
     DateTime? PickupScheduledAt,
     string? CustomerNotes,
     string? BranchName,
-    List<StorePickupItemDto> Items
+    List<StorePickupItemDto> Items,
+    string? CustomerSecondaryPhone = null
 );
 
 
@@ -281,7 +283,8 @@ public record OrderDetailDto(
     decimal LoyaltyDiscountAmount = 0,
     decimal LoyaltyPointsEarned = 0,
     decimal CustomerLoyaltyBalance = 0,
-    decimal PrepaidDiscount = 0
+    decimal PrepaidDiscount = 0,
+    string? CustomerSecondaryPhone = null
 );
 
 public record UpdateBostaShipmentDto(

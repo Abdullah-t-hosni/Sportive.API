@@ -76,14 +76,40 @@ namespace Sportive.API.Services
 
                 if (string.IsNullOrWhiteSpace(jsonCreds))
                 {
-                    _logger.LogWarning("GA4 credentials not configured (GoogleAnalytics:CredentialsJson). Returning mock data.");
+                    _logger.LogWarning("GA4 credentials not configured (GoogleAnalytics:CredentialsJson).");
                     return GetMockData("Credentials not configured");
                 }
 
+                // Normalize BOM, whitespace, and accidental double-encoded JSON string
+                jsonCreds = jsonCreds.Trim().TrimStart('\uFEFF');
+                if (jsonCreds.StartsWith("\"") && jsonCreds.EndsWith("\""))
+                {
+                    try
+                    {
+                        var unwrapped = System.Text.Json.JsonSerializer.Deserialize<string>(jsonCreds);
+                        if (!string.IsNullOrWhiteSpace(unwrapped))
+                            jsonCreds = unwrapped.Trim();
+                    }
+                    catch { }
+                }
+
+                GoogleCredential credential;
+                try
+                {
 #pragma warning disable CS0618 // Type or member is obsolete
-                var credential = GoogleCredential.FromJson(jsonCreds)
-                    .CreateScoped("https://www.googleapis.com/auth/analytics.readonly");
+                    credential = GoogleCredential.FromJson(jsonCreds)
+                        .CreateScoped("https://www.googleapis.com/auth/analytics.readonly");
 #pragma warning restore CS0618 // Type or member is obsolete
+                }
+                catch (Exception credEx)
+                {
+                    var detail = credEx.InnerException != null
+                        ? $"{credEx.Message} ({credEx.InnerException.Message})"
+                        : credEx.Message;
+                    _logger.LogError(credEx, "Failed to parse GA4 credentials JSON (length={Len}, startsWith={Start})",
+                        jsonCreds.Length, jsonCreds.Length > 20 ? jsonCreds.Substring(0, 20) : jsonCreds);
+                    return GetMockData($"{detail} [len={jsonCreds.Length}]");
+                }
 
                 var clientBuilder = new BetaAnalyticsDataClientBuilder
                 {
