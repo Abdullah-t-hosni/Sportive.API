@@ -4477,13 +4477,25 @@ public class OrderService : IOrderService
 
     public async Task<OnlineStoreDashboardSummaryDto> GetOnlineStoreDashboardSummaryAsync(OnlineOrderQueryRequest request, int? isolatedBranchId = null)
     {
-        var filteredQuery = await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: true);
+        List<int>? preResolvedCustomerIds = null;
+        if (!string.IsNullOrWhiteSpace(request.Search))
+        {
+            var s = request.Search.Trim().TrimStart('#').Trim();
+            bool looksLikeOrderPrefix = s.StartsWith("SPT-", StringComparison.OrdinalIgnoreCase) ||
+                                        s.StartsWith("ORD-", StringComparison.OrdinalIgnoreCase) ||
+                                        s.StartsWith("POS-", StringComparison.OrdinalIgnoreCase);
+            preResolvedCustomerIds = looksLikeOrderPrefix
+                ? new List<int>()
+                : await _customerService.SearchCustomerIdsAsync(s);
+        }
+
+        var filteredQuery = await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: true, preResolvedCustomerIds: preResolvedCustomerIds);
 
         bool hasStatusPill = (!string.IsNullOrWhiteSpace(request.Status) && !request.Status.Equals("all", StringComparison.OrdinalIgnoreCase))
                              || request.FulfillmentType.HasValue;
 
         var nonStatusQuery = hasStatusPill
-            ? await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: false)
+            ? await BuildOnlineStoreFilteredQueryAsync(request, isolatedBranchId, applyStatusPill: false, preResolvedCustomerIds: preResolvedCustomerIds)
             : filteredQuery;
 
         var now = TimeHelper.GetEgyptTime();
@@ -4986,7 +4998,8 @@ public class OrderService : IOrderService
         OnlineOrderQueryRequest request,
         int? isolatedBranchId,
         bool applyStatusPill = true,
-        string? excludeColumnFilter = null)
+        string? excludeColumnFilter = null,
+        List<int>? preResolvedCustomerIds = null)
     {
         var query = _db.Orders.AsNoTracking();
 
@@ -5110,30 +5123,33 @@ public class OrderService : IOrderService
                  ?? o.CreatedAt) < dEnd);
         }
 
-        // Search filter
+        // Search filter — resolve customer IDs first so Orders query avoids expensive LEFT JOIN Customers full-table scans
         if (!string.IsNullOrWhiteSpace(request.Search))
         {
             var s = request.Search.Trim().TrimStart('#').Trim();
             var isNumeric = int.TryParse(s, out var numericId);
-            var phoneHash = _encryptionHelper.ComputeSearchHash(s);
-            var matchingCustomerIds = await _customerService.SearchCustomerIdsAsync(s);
+            bool looksLikeOrderPrefix = s.StartsWith("SPT-", StringComparison.OrdinalIgnoreCase) ||
+                                        s.StartsWith("ORD-", StringComparison.OrdinalIgnoreCase) ||
+                                        s.StartsWith("POS-", StringComparison.OrdinalIgnoreCase);
+
+            var matchingCustomerIds = preResolvedCustomerIds ?? (looksLikeOrderPrefix
+                ? new List<int>()
+                : await _customerService.SearchCustomerIdsAsync(s));
 
             if (matchingCustomerIds.Count > 0)
             {
                 query = query.Where(o =>
                     o.OrderNumber.Contains(s) ||
                     (isNumeric && o.Id == numericId) ||
-                    (o.Customer != null && o.Customer.FullName.Contains(s)) ||
-                    (o.Customer != null && o.Customer.PhoneHash != null && o.Customer.PhoneHash == phoneHash) ||
                     matchingCustomerIds.Contains(o.CustomerId));
+            }
+            else if (isNumeric)
+            {
+                query = query.Where(o => o.OrderNumber.Contains(s) || o.Id == numericId);
             }
             else
             {
-                query = query.Where(o =>
-                    o.OrderNumber.Contains(s) ||
-                    (isNumeric && o.Id == numericId) ||
-                    (o.Customer != null && o.Customer.FullName.Contains(s)) ||
-                    (o.Customer != null && o.Customer.PhoneHash != null && o.Customer.PhoneHash == phoneHash));
+                query = query.Where(o => o.OrderNumber.Contains(s));
             }
         }
 
