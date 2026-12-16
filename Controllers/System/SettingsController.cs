@@ -360,7 +360,7 @@ public class SettingsController : ControllerBase
             info.InMaintenance           = dto.InMaintenance;
             info.BackupTime              = dto.BackupTime;
             info.BackupUtcOffset         = dto.BackupUtcOffset;
-            info.ResendApiKey            = dto.ResendApiKey;
+            if (dto.ResendApiKey != null) info.ResendApiKey = dto.ResendApiKey;
             info.BusinessDayEndHour      = dto.BusinessDayEndHour;
 
             // New fields
@@ -376,7 +376,7 @@ public class SettingsController : ControllerBase
             info.WhatsAppPayrollTemplate = dto.WhatsAppPayrollTemplate;
 
             // Wapilot WhatsApp API
-            info.WapilotApiKey           = dto.WapilotApiKey;
+            if (dto.WapilotApiKey != null) info.WapilotApiKey = dto.WapilotApiKey;
             info.WapilotPosInstanceId    = dto.WapilotPosInstanceId;
             info.WapilotWebInstanceId    = dto.WapilotWebInstanceId;
             info.AutoSendWhatsAppInvoices = dto.AutoSendWhatsAppInvoices;
@@ -387,7 +387,7 @@ public class SettingsController : ControllerBase
 
             // Bosta Courier Integration
             info.EnableBostaIntegration  = dto.EnableBostaIntegration;
-            info.BostaApiKey             = dto.BostaApiKey;
+            if (dto.BostaApiKey != null) info.BostaApiKey = dto.BostaApiKey;
             info.BostaBusinessId         = dto.BostaBusinessId;
             info.BostaPickupCity         = dto.BostaPickupCity;
             info.BostaAutoCreateShipment = dto.BostaAutoCreateShipment;
@@ -398,11 +398,11 @@ public class SettingsController : ControllerBase
             info.TaxAuthorityType = dto.TaxAuthorityType;
             info.EtaTaxNumber = dto.EtaTaxNumber;
             info.EtaClientId = dto.EtaClientId;
-            info.EtaClientSecret = dto.EtaClientSecret;
+            if (dto.EtaClientSecret != null) info.EtaClientSecret = dto.EtaClientSecret;
             info.EtaEnvironment = dto.EtaEnvironment;
             info.ZatcaEnvironment = dto.ZatcaEnvironment;
             info.ZatcaTaxNumber = dto.ZatcaTaxNumber;
-            info.ZatcaCertificate = dto.ZatcaCertificate;
+            if (dto.ZatcaCertificate != null) info.ZatcaCertificate = dto.ZatcaCertificate;
             info.WhatsAppInstallmentFriendlyTemplate = dto.WhatsAppInstallmentFriendlyTemplate;
             info.WhatsAppInstallmentNoticeTemplate   = dto.WhatsAppInstallmentNoticeTemplate;
             info.WhatsAppInstallmentWarningTemplate  = dto.WhatsAppInstallmentWarningTemplate;
@@ -412,9 +412,9 @@ public class SettingsController : ControllerBase
             info.ReceiptExtraCopies       = dto.ReceiptExtraCopies;
             info.GoogleAnalyticsId        = dto.GoogleAnalyticsId;
             info.Ga4PropertyId            = dto.Ga4PropertyId;
-            info.Ga4CredentialsJson       = dto.Ga4CredentialsJson;
+            if (dto.Ga4CredentialsJson != null) info.Ga4CredentialsJson = dto.Ga4CredentialsJson;
             info.FacebookPixelId          = dto.FacebookPixelId;
-            info.FacebookCapiToken        = dto.FacebookCapiToken;
+            if (dto.FacebookCapiToken != null) info.FacebookCapiToken = dto.FacebookCapiToken;
             info.FacebookTestEventCode    = dto.FacebookTestEventCode;
             info.FacebookAdAccountId      = dto.FacebookAdAccountId;
             info.TikTokPixelId            = dto.TikTokPixelId;
