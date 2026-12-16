@@ -5921,16 +5921,19 @@ public class OperationalReportsController : ControllerBase
         // ════════════════════════════════════════════════════════════════════════
         // 6. RECONCILIATION: مذكرة المطابقة بين التشغيل والدفاتر المحاسبية
         // ════════════════════════════════════════════════════════════════════════
-        var inShippingOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.OutForDelivery || o.Status == OrderStatus.ReturnInShipping).Sum(o => o.SubTotal);
-        var reconciliationInShippingCount = allOrders.Count(o => o.Status == OrderStatus.OutForDelivery || o.Status == OrderStatus.ReturnInShipping);
+        // Only actual OutForDelivery shipments (exclude ReturnInShipping so it matches OnlineStoreDashboard exactly)
+        var inShippingOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.OutForDelivery).Sum(o => o.TotalAmount);
+        var reconciliationInShippingCount = allOrders.Count(o => o.Status == OrderStatus.OutForDelivery);
+        var returnInShippingCount = allOrders.Count(o => o.Status == OrderStatus.ReturnInShipping);
+        var returnInShippingAmount = allOrders.Where(o => o.Status == OrderStatus.ReturnInShipping).Sum(o => o.TotalAmount);
         var pendingOrdersCount = allOrders.Count(o => o.Status == OrderStatus.Pending);
-        var pendingOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Pending).Sum(o => o.SubTotal);
+        var pendingOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Pending).Sum(o => o.TotalAmount);
         var confirmedProcessingCount = allOrders.Count(o => o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing);
-        var confirmedProcessingAmount = allOrders.Where(o => o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing).Sum(o => o.SubTotal);
-        var pendingOrConfirmedOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Pending || o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing).Sum(o => o.SubTotal);
+        var confirmedProcessingAmount = allOrders.Where(o => o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing).Sum(o => o.TotalAmount);
+        var pendingOrConfirmedOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Pending || o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing).Sum(o => o.TotalAmount);
         var pendingOrConfirmedOrdersCount = allOrders.Count(o => o.Status == OrderStatus.Pending || o.Status == OrderStatus.Confirmed || o.Status == OrderStatus.Processing);
         var deliveredOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Delivered).Sum(o => o.SubTotal);
-        var returnedOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Returned).Sum(o => o.SubTotal);
+        var returnedOrdersAmount = allOrders.Where(o => o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping).Sum(o => o.SubTotal);
 
         var reconciliation = new {
             operationalPlacedOrdersGross = grossProductSales,
@@ -5938,6 +5941,8 @@ public class OperationalReportsController : ControllerBase
             varianceAmount = grossProductSales - glGrossSales,
             inShippingAmount = inShippingOrdersAmount,
             inShippingCount = reconciliationInShippingCount,
+            returnInShippingCount,
+            returnInShippingAmount,
             pendingOrdersCount,
             pendingOrdersAmount,
             confirmedProcessingCount,
