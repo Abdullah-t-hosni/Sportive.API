@@ -278,6 +278,7 @@ public class JournalAccountingService
 
         // تحديث الأسطر (مسح الحالية وإعادتها)
         _db.JournalLines.RemoveRange(entry.Lines);
+        entry.Lines.Clear();
 
         // ✅ PERF FIX: batch-load all accounts needed by this entry in ONE query (avoid N+1 round-trips)
         var neededAccountIds = dto.Lines.Select(l => l.AccountId).Distinct().ToList();
@@ -459,8 +460,312 @@ public class JournalAccountingService
             }
         }
 
+        await SyncVoucherFromJournalEntryAsync(_db, entry, accountsMap, dto.BranchId, dryRun: false);
+
         await _db.SaveChangesAsync();
         try { Hangfire.BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync()); } catch { /* non-critical */ }
         return entry;
+    }
+
+    public record VoucherSyncItemDto(
+        string VoucherType,
+        string VoucherNumber,
+        string EntryNumber,
+        DateTime EntryDate,
+        string? Description,
+        decimal OldAmount,
+        decimal NewAmount,
+        decimal OldFee,
+        decimal NewFee,
+        List<string> ChangedFields,
+        string Summary);
+
+    private static bool IsBankFeeLine(JournalLine line, int? existingFeeAccountId, Dictionary<int, Account> accountsMap)
+    {
+        if (existingFeeAccountId.HasValue && line.AccountId == existingFeeAccountId.Value)
+            return true;
+
+        var desc = (line.Description ?? string.Empty).ToLowerInvariant();
+        if (desc.Contains("عمولة") || desc.Contains("رسوم بنكية") || desc.Contains("commission") || desc.Contains("bank fee"))
+            return true;
+
+        if (accountsMap.TryGetValue(line.AccountId, out var acc))
+        {
+            var name = $"{acc.NameAr} {acc.NameEn}".ToLowerInvariant();
+            if (name.Contains("عمولات بنكية") || name.Contains("رسوم بنكية") || name.Contains("bank commission") || name.Contains("bank fee"))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static VoucherPaymentMethod InferVoucherPaymentMethod(Account? cashAccount, VoucherPaymentMethod fallback)
+    {
+        if (cashAccount == null) return fallback;
+        var code = cashAccount.Code ?? string.Empty;
+        var name = $"{cashAccount.NameAr} {cashAccount.NameEn}".ToUpperInvariant();
+
+        if (name.Contains("VODAFONE") || name.Contains("فودافون") || code.StartsWith("110301"))
+            return VoucherPaymentMethod.Vodafone;
+        if (name.Contains("INSTAPAY") || name.Contains("انستاباي") || name.Contains("انستا") || code.StartsWith("110303"))
+            return VoucherPaymentMethod.InstaPay;
+        if (name.Contains("شيك") || name.Contains("CHECK"))
+            return VoucherPaymentMethod.Check;
+        if (code.StartsWith("1102") || name.Contains("بنك") || name.Contains("BANK") || name.Contains("فيزا") || name.Contains("VISA") || name.Contains("شبكة"))
+            return VoucherPaymentMethod.BankTransfer;
+        if (code.StartsWith("1101") || name.Contains("نقدية") || name.Contains("خزينة") || name.Contains("درج") || name.Contains("CASH"))
+            return VoucherPaymentMethod.Cash;
+
+        return fallback;
+    }
+
+    public static async Task<List<VoucherSyncItemDto>> SyncVoucherFromJournalEntryAsync(
+        AppDbContext db,
+        JournalEntry entry,
+        Dictionary<int, Account> accountsMap,
+        int? overrideBranchId = null,
+        bool dryRun = false)
+    {
+        var now = TimeHelper.GetEgyptTime();
+        var items = new List<VoucherSyncItemDto>();
+
+        var paymentVoucher = await db.PaymentVouchers.FirstOrDefaultAsync(v =>
+            v.JournalEntryId == entry.Id ||
+            (!string.IsNullOrEmpty(entry.Reference) && v.VoucherNumber == entry.Reference));
+
+        if (paymentVoucher != null)
+        {
+            var oldAmount = paymentVoucher.Amount;
+            var oldFee = paymentVoucher.FeeAmount;
+            var debitLines = entry.Lines.Where(l => l.Debit > 0).ToList();
+            var creditLines = entry.Lines.Where(l => l.Credit > 0).ToList();
+
+            var feeLines = debitLines.Count > 1
+                ? debitLines.Where(l => IsBankFeeLine(l, paymentVoucher.FeeAccountId, accountsMap)).ToList()
+                : new List<JournalLine>();
+            var nonFeeDebits = debitLines.Except(feeLines).ToList();
+            if (!nonFeeDebits.Any() && debitLines.Any())
+            {
+                feeLines.Clear();
+                nonFeeDebits = debitLines;
+            }
+
+            var mainDebitLine = nonFeeDebits.OrderByDescending(l => l.Debit).FirstOrDefault();
+            var mainCreditLine = creditLines.OrderByDescending(l => l.Credit).FirstOrDefault();
+            var newFeeAmount = feeLines.Sum(l => l.Debit);
+            var newFeeAccountId = newFeeAmount > 0 ? feeLines.First().AccountId : (int?)null;
+            var newAmount = nonFeeDebits.Any() ? nonFeeDebits.Sum(l => l.Debit) : debitLines.Sum(l => l.Debit);
+            var newToAccountId = mainDebitLine?.AccountId ?? paymentVoucher.ToAccountId;
+            var newCashAccountId = mainCreditLine?.AccountId ?? paymentVoucher.CashAccountId;
+            var newPaymentMethod = mainCreditLine != null
+                ? InferVoucherPaymentMethod(accountsMap.GetValueOrDefault(mainCreditLine.AccountId), paymentVoucher.PaymentMethod)
+                : paymentVoucher.PaymentMethod;
+            var newBranchId = overrideBranchId ?? mainDebitLine?.BranchId ?? mainCreditLine?.BranchId ?? paymentVoucher.BranchId;
+
+            var changedFields = new List<string>();
+            if (Math.Abs(paymentVoucher.Amount - newAmount) > 0.01m)
+                changedFields.Add($"المبلغ: {oldAmount:N2} ← {newAmount:N2}");
+            if (Math.Abs(paymentVoucher.FeeAmount - newFeeAmount) > 0.01m || paymentVoucher.FeeAccountId != newFeeAccountId)
+                changedFields.Add($"العمولة: {oldFee:N2} ← {newFeeAmount:N2}");
+            if (paymentVoucher.ToAccountId != newToAccountId)
+            {
+                var oldAccName = accountsMap.TryGetValue(paymentVoucher.ToAccountId, out var oa) ? oa.NameAr : paymentVoucher.ToAccountId.ToString();
+                var newAccName = accountsMap.TryGetValue(newToAccountId, out var na) ? na.NameAr : newToAccountId.ToString();
+                changedFields.Add($"الحساب المقابل: {oldAccName} ← {newAccName}");
+            }
+            if (paymentVoucher.CashAccountId != newCashAccountId)
+            {
+                var oldAccName = accountsMap.TryGetValue(paymentVoucher.CashAccountId, out var oa) ? oa.NameAr : paymentVoucher.CashAccountId.ToString();
+                var newAccName = accountsMap.TryGetValue(newCashAccountId, out var na) ? na.NameAr : newCashAccountId.ToString();
+                changedFields.Add($"حساب الصرف: {oldAccName} ← {newAccName}");
+            }
+            if (paymentVoucher.PaymentMethod != newPaymentMethod)
+                changedFields.Add($"طريقة الدفع: {paymentVoucher.PaymentMethod} ← {newPaymentMethod}");
+            if (Math.Abs((paymentVoucher.VoucherDate - entry.EntryDate).TotalMinutes) > 1)
+                changedFields.Add($"التاريخ: {paymentVoucher.VoucherDate:yyyy-MM-dd} ← {entry.EntryDate:yyyy-MM-dd}");
+            if ((paymentVoucher.Description ?? "").Trim() != (entry.Description ?? "").Trim())
+                changedFields.Add($"البيان: \"{(paymentVoucher.Description ?? "-")}\" ← \"{(entry.Description ?? "-")}\"");
+            if (paymentVoucher.BranchId.HasValue && newBranchId.HasValue && paymentVoucher.BranchId != newBranchId)
+                changedFields.Add($"الفرع: #{paymentVoucher.BranchId} ← #{newBranchId}");
+
+            if (changedFields.Any())
+            {
+                var summary = string.Join(" | ", changedFields);
+                items.Add(new VoucherSyncItemDto(
+                    "PV",
+                    paymentVoucher.VoucherNumber,
+                    entry.EntryNumber,
+                    entry.EntryDate,
+                    entry.Description,
+                    oldAmount,
+                    newAmount,
+                    oldFee,
+                    newFeeAmount,
+                    changedFields,
+                    summary));
+
+                if (!dryRun)
+                {
+                    paymentVoucher.VoucherDate = entry.EntryDate;
+                    paymentVoucher.Amount = newAmount;
+                    paymentVoucher.FeeAmount = newFeeAmount;
+                    paymentVoucher.FeeAccountId = newFeeAccountId;
+                    if (mainDebitLine != null)
+                    {
+                        if (!mainDebitLine.SupplierId.HasValue && paymentVoucher.SupplierId.HasValue && mainDebitLine.AccountId == paymentVoucher.ToAccountId)
+                            mainDebitLine.SupplierId = paymentVoucher.SupplierId;
+                        if (!mainDebitLine.EmployeeId.HasValue && paymentVoucher.EmployeeId.HasValue && mainDebitLine.AccountId == paymentVoucher.ToAccountId)
+                            mainDebitLine.EmployeeId = paymentVoucher.EmployeeId;
+
+                        paymentVoucher.ToAccountId = mainDebitLine.AccountId;
+                        paymentVoucher.SupplierId = mainDebitLine.SupplierId ?? paymentVoucher.SupplierId;
+                        paymentVoucher.EmployeeId = mainDebitLine.EmployeeId ?? paymentVoucher.EmployeeId;
+                    }
+                    if (mainCreditLine != null)
+                    {
+                        paymentVoucher.CashAccountId = mainCreditLine.AccountId;
+                        paymentVoucher.PaymentMethod = newPaymentMethod;
+                    }
+                    paymentVoucher.Description = entry.Description;
+                    paymentVoucher.CostCenter = entry.CostCenter;
+                    paymentVoucher.BranchId = newBranchId;
+                    paymentVoucher.JournalEntryId ??= entry.Id;
+                    paymentVoucher.UpdatedAt = now;
+
+                    if (paymentVoucher.PurchaseInvoiceId.HasValue && Math.Abs(oldAmount - newAmount) > 0.01m)
+                    {
+                        var invoice = await db.PurchaseInvoices.FindAsync(paymentVoucher.PurchaseInvoiceId.Value);
+                        if (invoice != null)
+                        {
+                            invoice.PaidAmount = Math.Max(0, (invoice.PaidAmount - oldAmount) + paymentVoucher.Amount);
+                            invoice.Status = invoice.PaidAmount >= invoice.TotalAmount - 0.1m
+                                ? PurchaseInvoiceStatus.Paid
+                                : (invoice.PaidAmount > 0 ? PurchaseInvoiceStatus.PartPaid : PurchaseInvoiceStatus.Received);
+                            invoice.UpdatedAt = now;
+                        }
+                    }
+                }
+            }
+        }
+
+        var receiptVoucher = await db.ReceiptVouchers.FirstOrDefaultAsync(v =>
+            v.JournalEntryId == entry.Id ||
+            (!string.IsNullOrEmpty(entry.Reference) && v.VoucherNumber == entry.Reference));
+
+        if (receiptVoucher != null)
+        {
+            var oldAmount = receiptVoucher.Amount;
+            var oldFee = receiptVoucher.FeeAmount;
+            var debitLines = entry.Lines.Where(l => l.Debit > 0).ToList();
+            var creditLines = entry.Lines.Where(l => l.Credit > 0).ToList();
+
+            var feeLines = debitLines.Count > 1
+                ? debitLines.Where(l => IsBankFeeLine(l, receiptVoucher.FeeAccountId, accountsMap)).ToList()
+                : new List<JournalLine>();
+            var cashDebitLines = debitLines.Except(feeLines).ToList();
+            if (!cashDebitLines.Any() && debitLines.Any())
+            {
+                feeLines.Clear();
+                cashDebitLines = debitLines;
+            }
+
+            var mainCreditLine = creditLines.OrderByDescending(l => l.Credit).FirstOrDefault();
+            var newFeeAmount = feeLines.Sum(l => l.Debit);
+            var newFeeAccountId = newFeeAmount > 0 ? feeLines.First().AccountId : (int?)null;
+            var newAmount = mainCreditLine != null ? creditLines.Sum(l => l.Credit) : cashDebitLines.Sum(l => l.Debit);
+            var newCashAccountId = cashDebitLines.Any() ? cashDebitLines.First().AccountId : receiptVoucher.CashAccountId;
+            var newFromAccountId = mainCreditLine?.AccountId ?? receiptVoucher.FromAccountId;
+            var newPaymentMethod = cashDebitLines.Any()
+                ? InferVoucherPaymentMethod(accountsMap.GetValueOrDefault(cashDebitLines.First().AccountId), receiptVoucher.PaymentMethod)
+                : receiptVoucher.PaymentMethod;
+            var newBranchId = overrideBranchId ?? mainCreditLine?.BranchId ?? cashDebitLines.FirstOrDefault()?.BranchId ?? receiptVoucher.BranchId;
+
+            var changedFields = new List<string>();
+            if (Math.Abs(receiptVoucher.Amount - newAmount) > 0.01m)
+                changedFields.Add($"المبلغ: {oldAmount:N2} ← {newAmount:N2}");
+            if (Math.Abs(receiptVoucher.FeeAmount - newFeeAmount) > 0.01m || receiptVoucher.FeeAccountId != newFeeAccountId)
+                changedFields.Add($"العمولة: {oldFee:N2} ← {newFeeAmount:N2}");
+            if (receiptVoucher.FromAccountId != newFromAccountId)
+            {
+                var oldAccName = accountsMap.TryGetValue(receiptVoucher.FromAccountId, out var oa) ? oa.NameAr : receiptVoucher.FromAccountId.ToString();
+                var newAccName = accountsMap.TryGetValue(newFromAccountId, out var na) ? na.NameAr : newFromAccountId.ToString();
+                changedFields.Add($"الحساب المقابل: {oldAccName} ← {newAccName}");
+            }
+            if (receiptVoucher.CashAccountId != newCashAccountId)
+            {
+                var oldAccName = accountsMap.TryGetValue(receiptVoucher.CashAccountId, out var oa) ? oa.NameAr : receiptVoucher.CashAccountId.ToString();
+                var newAccName = accountsMap.TryGetValue(newCashAccountId, out var na) ? na.NameAr : newCashAccountId.ToString();
+                changedFields.Add($"حساب التحصيل: {oldAccName} ← {newAccName}");
+            }
+            if (receiptVoucher.PaymentMethod != newPaymentMethod)
+                changedFields.Add($"طريقة الدفع: {receiptVoucher.PaymentMethod} ← {newPaymentMethod}");
+            if (Math.Abs((receiptVoucher.VoucherDate - entry.EntryDate).TotalMinutes) > 1)
+                changedFields.Add($"التاريخ: {receiptVoucher.VoucherDate:yyyy-MM-dd} ← {entry.EntryDate:yyyy-MM-dd}");
+            if ((receiptVoucher.Description ?? "").Trim() != (entry.Description ?? "").Trim())
+                changedFields.Add($"البيان: \"{(receiptVoucher.Description ?? "-")}\" ← \"{(entry.Description ?? "-")}\"");
+            if (receiptVoucher.BranchId.HasValue && newBranchId.HasValue && receiptVoucher.BranchId != newBranchId)
+                changedFields.Add($"الفرع: #{receiptVoucher.BranchId} ← #{newBranchId}");
+
+            if (changedFields.Any())
+            {
+                var summary = string.Join(" | ", changedFields);
+                items.Add(new VoucherSyncItemDto(
+                    "RV",
+                    receiptVoucher.VoucherNumber,
+                    entry.EntryNumber,
+                    entry.EntryDate,
+                    entry.Description,
+                    oldAmount,
+                    newAmount,
+                    oldFee,
+                    newFeeAmount,
+                    changedFields,
+                    summary));
+
+                if (!dryRun)
+                {
+                    receiptVoucher.VoucherDate = entry.EntryDate;
+                    receiptVoucher.Amount = newAmount;
+                    receiptVoucher.FeeAmount = newFeeAmount;
+                    receiptVoucher.FeeAccountId = newFeeAccountId;
+                    if (cashDebitLines.Any())
+                    {
+                        receiptVoucher.CashAccountId = cashDebitLines.First().AccountId;
+                        receiptVoucher.PaymentMethod = newPaymentMethod;
+                    }
+                    if (mainCreditLine != null)
+                    {
+                        if (!mainCreditLine.CustomerId.HasValue && receiptVoucher.CustomerId.HasValue && mainCreditLine.AccountId == receiptVoucher.FromAccountId)
+                            mainCreditLine.CustomerId = receiptVoucher.CustomerId;
+                        if (!mainCreditLine.EmployeeId.HasValue && receiptVoucher.EmployeeId.HasValue && mainCreditLine.AccountId == receiptVoucher.FromAccountId)
+                            mainCreditLine.EmployeeId = receiptVoucher.EmployeeId;
+
+                        receiptVoucher.FromAccountId = mainCreditLine.AccountId;
+                        receiptVoucher.CustomerId = mainCreditLine.CustomerId ?? receiptVoucher.CustomerId;
+                        receiptVoucher.EmployeeId = mainCreditLine.EmployeeId ?? receiptVoucher.EmployeeId;
+                    }
+                    receiptVoucher.Description = entry.Description;
+                    receiptVoucher.CostCenter = entry.CostCenter;
+                    receiptVoucher.BranchId = newBranchId;
+                    receiptVoucher.JournalEntryId ??= entry.Id;
+                    receiptVoucher.UpdatedAt = now;
+
+                    if (receiptVoucher.OrderId.HasValue && Math.Abs(oldAmount - newAmount) > 0.01m)
+                    {
+                        var linkedOrder = await db.Orders.FindAsync(receiptVoucher.OrderId.Value);
+                        if (linkedOrder != null)
+                        {
+                            linkedOrder.PaidAmount = Math.Clamp((linkedOrder.PaidAmount - oldAmount) + receiptVoucher.Amount, 0, linkedOrder.TotalAmount);
+                            linkedOrder.PaymentStatus = linkedOrder.PaidAmount >= linkedOrder.TotalAmount - 0.01m
+                                ? PaymentStatus.Paid
+                                : (linkedOrder.PaidAmount > 0 ? PaymentStatus.PartiallyPaid : PaymentStatus.Pending);
+                            linkedOrder.UpdatedAt = now;
+                        }
+                    }
+                }
+            }
+        }
+
+        return items;
     }
 }

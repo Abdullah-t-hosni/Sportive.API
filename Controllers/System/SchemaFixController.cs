@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Sportive.API.Data;
 using Sportive.API.Models;
 using Sportive.API.Utils;
+using Sportive.API.Services;
 
 namespace Sportive.API.Controllers;
 
@@ -1259,6 +1260,84 @@ public class SchemaFixController : ControllerBase
         catch (Exception ex)
         {
             return StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("sync-vouchers-from-journals")]
+    [HttpGet("sync-vouchers-from-journals")]
+    public async Task<IActionResult> SyncVouchersFromJournals([FromQuery] bool apply = false)
+    {
+        var logs = new List<string>();
+        var allItems = new List<object>();
+        int totalMatchedEntries = 0;
+        int totalUpdatedVouchers = 0;
+
+        try
+        {
+            var pvNumbers = await _db.PaymentVouchers.Select(v => v.VoucherNumber).ToListAsync();
+            var pvEntryIds = await _db.PaymentVouchers.Where(v => v.JournalEntryId.HasValue).Select(v => v.JournalEntryId!.Value).ToListAsync();
+            var rvNumbers = await _db.ReceiptVouchers.Select(v => v.VoucherNumber).ToListAsync();
+            var rvEntryIds = await _db.ReceiptVouchers.Where(v => v.JournalEntryId.HasValue).Select(v => v.JournalEntryId!.Value).ToListAsync();
+
+            var allVoucherNumbers = pvNumbers.Concat(rvNumbers).Where(n => !string.IsNullOrEmpty(n)).Distinct().ToList();
+            var allVoucherEntryIds = pvEntryIds.Concat(rvEntryIds).Distinct().ToList();
+
+            if (allVoucherNumbers.Any() || allVoucherEntryIds.Any())
+            {
+                var candidateEntries = await _db.JournalEntries
+                    .Include(e => e.Lines)
+                    .Where(e => e.Status != JournalEntryStatus.Reversed &&
+                                (allVoucherEntryIds.Contains(e.Id) ||
+                                 (!string.IsNullOrEmpty(e.Reference) && allVoucherNumbers.Contains(e.Reference))))
+                    .ToListAsync();
+
+                var accountsMap = await _db.Accounts.AsNoTracking().ToDictionaryAsync(a => a.Id);
+
+                foreach (var entry in candidateEntries)
+                {
+                    totalMatchedEntries++;
+                    var diffItems = await JournalAccountingService.SyncVoucherFromJournalEntryAsync(
+                        _db, entry, accountsMap, overrideBranchId: null, dryRun: !apply);
+
+                    foreach (var item in diffItems)
+                    {
+                        totalUpdatedVouchers++;
+                        logs.Add($"{(apply ? "FIXED" : "WOULD FIX")} ({entry.EntryNumber}): {item.Summary}");
+                        allItems.Add(new
+                        {
+                            item.VoucherType,
+                            item.VoucherNumber,
+                            item.EntryNumber,
+                            item.EntryDate,
+                            item.Description,
+                            item.OldAmount,
+                            item.NewAmount,
+                            item.OldFee,
+                            item.NewFee,
+                            item.ChangedFields,
+                            item.Summary
+                        });
+                    }
+                }
+
+                if (apply && totalUpdatedVouchers > 0)
+                {
+                    await _db.SaveChangesAsync();
+                }
+            }
+
+            return Ok(new
+            {
+                Mode = apply ? "APPLY" : "DRY_RUN (add ?apply=true to save)",
+                TotalMatchedEntries = totalMatchedEntries,
+                TotalMismatchedVouchers = totalUpdatedVouchers,
+                Items = allItems,
+                Logs = logs
+            });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(500, new { message = ex.Message, logs });
         }
     }
 }
