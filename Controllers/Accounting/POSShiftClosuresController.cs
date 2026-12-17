@@ -259,7 +259,7 @@ namespace Sportive.API.Controllers
                         var msgAr = $"الكاشير: {closure.ClosedBy} • صافي المبيعات: {closure.NetSales:N2} {sym} • المتوقع بالدرج: {serverExpectedCash:N2} {sym} • الفعلي: {closure.ActualCash:N2} {sym}";
                         var msgEn = $"Cashier: {closure.ClosedBy} • Net Sales: {closure.NetSales:N2} {code} • Expected: {serverExpectedCash:N2} {code} • Actual: {closure.ActualCash:N2} {code}";
 
-                        await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, "ShiftClosure", null);
+                        await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, "ShiftClosure", null, branchId: closure.BranchId);
                     }
                 }
                 catch { }

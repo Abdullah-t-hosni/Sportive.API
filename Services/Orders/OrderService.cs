@@ -2559,7 +2559,7 @@ public class OrderService : IOrderService
             adminTitleAr, adminTitleEn,
             string.Join(" • ", partsAr),
             string.Join(" • ", partsEn),
-            isPos ? "POSOrder" : "OnlineOrder", order.Id);
+            isPos ? "POSOrder" : "OnlineOrder", order.Id, branchId: order.BranchId);
 
         /*
         // 2. Admin Email Alert (Commented out to save email quota)

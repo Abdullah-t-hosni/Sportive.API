@@ -13,7 +13,7 @@ namespace Sportive.API.Services;
 
 public interface INotificationService
 {
-    Task SendAsync(string? userId, string titleAr, string titleEn, string msgAr, string msgEn, string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null);
+    Task SendAsync(string? userId, string titleAr, string titleEn, string msgAr, string msgEn, string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null, int? branchId = null);
     Task<List<Notification>> GetMyNotificationsAsync(string userId, int count = 50);
     Task MarkAsReadAsync(string userId, int notificationId);
     Task MarkAllAsReadAsync(string userId);
@@ -281,7 +281,7 @@ public class NotificationService : INotificationService
 
     public async Task SendAsync(
         string? userId, string titleAr, string titleEn, string msgAr, string msgEn, 
-        string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null)
+        string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null, int? branchId = null)
     {
         var finalUserId = userId ?? string.Empty;
         var prefix = GetPrefix();
@@ -351,7 +351,7 @@ public class NotificationService : INotificationService
                 .Where(u => u.IsActive && (
                     (u.NotificationPreferences != null && u.NotificationPreferences != "") ||
                     adminBroadcastRoleUserIds.Contains(u.Id)))
-                .Select(u => new { u.Id, u.NotificationPreferences })
+                .Select(u => new { u.Id, u.NotificationPreferences, u.BranchId })
                 .ToListAsync();
 
             foreach (var u in users)
@@ -364,9 +364,13 @@ public class NotificationService : INotificationService
                 // Never broadcast internal staff/order notifications to storefront customers
                 if (isPureCustomer) continue;
 
+                // Branch-scoped filtering: branch-assigned non-admin staff only receive their branch's alerts
+                var isAdminDefaultFallback = adminBroadcastRoleUserIds.Contains(u.Id);
+                if (branchId.HasValue && u.BranchId.HasValue && u.BranchId.Value != branchId.Value && !isAdminDefaultFallback)
+                    continue;
+
                 // Only Admin/SuperAdmin default to all types when NotificationPreferences is completely unset;
                 // all other users (Manager, Staff, Cashier, etc.) receive ONLY what the Admin explicitly assigned.
-                var isAdminDefaultFallback = adminBroadcastRoleUserIds.Contains(u.Id);
                 if (DoesAccountAllowType(u.NotificationPreferences, isAdminDefaultFallback, type))
                 {
                     adminUserIds.Add(u.Id);
