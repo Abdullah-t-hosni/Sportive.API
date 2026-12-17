@@ -365,6 +365,32 @@ public class ReceiptVouchersController : ControllerBase
         
         try { await _audit.LogChangeAsync<ReceiptVoucher>("CreateReceiptVoucher", "ReceiptVoucher", voucher.Id.ToString(), null, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                string? partyName = null;
+                if (voucher.CustomerId.HasValue)
+                    partyName = await _db.Customers.AsNoTracking().Where(c => c.Id == voucher.CustomerId.Value).Select(c => c.FullName).FirstOrDefaultAsync();
+                if (string.IsNullOrWhiteSpace(partyName) && voucher.FromAccountId > 0)
+                    partyName = await _db.Accounts.AsNoTracking().Where(a => a.Id == voucher.FromAccountId).Select(a => a.NameAr).FirstOrDefaultAsync();
+
+                var actorName = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("FullName") ?? "مستخدم";
+                var partyAr = !string.IsNullOrWhiteSpace(partyName) ? $"من: {partyName} • " : "";
+                var descAr = !string.IsNullOrWhiteSpace(voucher.Description) ? $" • البيان: {voucher.Description}" : "";
+                await notifySvc.SendAsync(
+                    null,
+                    $"💵 سند قبض جديد #{voucher.VoucherNumber}",
+                    $"💵 New Receipt Voucher #{voucher.VoucherNumber}",
+                    $"{partyAr}المبلغ: {voucher.Amount:N2} ج.م • بواسطة: {actorName}{descAr}",
+                    $"Amount: {voucher.Amount:N2} EGP • From: {partyName ?? "Account"} • By: {actorName}",
+                    "Financial",
+                    voucher.OrderId);
+            }
+        }
+        catch { }
+
         return Ok(new {
             id = voucher.Id,
             voucherNumber = voucher.VoucherNumber,

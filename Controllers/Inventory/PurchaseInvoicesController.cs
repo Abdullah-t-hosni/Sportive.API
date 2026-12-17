@@ -559,6 +559,29 @@ public class PurchaseInvoicesController : ControllerBase
                 var userName = User.FindFirstValue(ClaimTypes.Name);
                 try { await _auditLog.LogChangeAsync<PurchaseInvoice>("CreatePurchaseInvoice", "PurchaseInvoice", invoice.Id.ToString(), null, invoice, userId, userName); } catch { }
 
+                if (invoice.Status != PurchaseInvoiceStatus.Draft)
+                {
+                    try
+                    {
+                        var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                        if (notifySvc != null)
+                        {
+                            var suppName = !string.IsNullOrWhiteSpace(supplier?.Name) ? supplier.Name : "مورد";
+                            var actor = !string.IsNullOrWhiteSpace(userName) ? $" • بواسطة: {userName}" : "";
+                            var itemsCount = dto.Items?.Count ?? 0;
+                            await notifySvc.SendAsync(
+                                null,
+                                $"📦 فاتورة مشتريات جديدة #{invoice.InvoiceNumber}",
+                                $"📦 New Purchase Invoice #{invoice.InvoiceNumber}",
+                                $"المورد: {suppName} • الإجمالي: {invoice.TotalAmount:N2} ج.م • المدفوع: {invoice.PaidAmount:N2} ج.م • الأصناف: {itemsCount}{actor}",
+                                $"Supplier: {suppName} • Total: {invoice.TotalAmount:N2} EGP • Paid: {invoice.PaidAmount:N2} EGP • Items: {itemsCount}",
+                                "Purchase",
+                                null);
+                        }
+                    }
+                    catch { }
+                }
+
                 return CreatedAtAction(nameof(GetById), new { id = invoice.Id }, new { id = invoice.Id, invoiceNumber = invoice.InvoiceNumber, warnings });
             }
             catch (Exception ex)

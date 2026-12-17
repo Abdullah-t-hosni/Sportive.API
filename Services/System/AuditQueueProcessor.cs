@@ -133,25 +133,43 @@ namespace Sportive.API.Services
         private static async Task CheckAndTriggerAlertAsync(INotificationService notificationService, string action, string entityType, string? entityId, string? userName)
         {
             var isCritical = false;
-            var alertTitleEn = "Security Alert";
-            var alertTitleAr = "تنبيه أمني";
+            var alertTitleEn = "🛡️ Security Alert";
+            var alertTitleAr = "🛡️ تنبيه أمني";
             var alertMsgEn = "";
             var alertMsgAr = "";
+            var actorAr = !string.IsNullOrWhiteSpace(userName) ? userName : "مستخدم غير معروف";
+            var actorEn = !string.IsNullOrWhiteSpace(userName) ? userName : "Unknown user";
+            var idSuffixAr = !string.IsNullOrWhiteSpace(entityId) ? $" رقم ({entityId})" : "";
+            var idSuffixEn = !string.IsNullOrWhiteSpace(entityId) ? $" (#{entityId})" : "";
 
             if (action.Contains("DELETE", StringComparison.OrdinalIgnoreCase))
             {
-                if (entityType == "JournalEntry" || entityType == "Account" || entityType == "PaymentVoucher" || entityType == "ReceiptVoucher" || entityType == "AuditLog")
+                var (entityAr, entityEn) = entityType switch
+                {
+                    "JournalEntry" => ("قيد محاسبي", "Journal Entry"),
+                    "Account" => ("حساب مالي", "Financial Account"),
+                    "PaymentVoucher" => ("سند صرف", "Payment Voucher"),
+                    "ReceiptVoucher" => ("سند قبض", "Receipt Voucher"),
+                    "AuditLog" => ("سجل تدقيق", "Audit Log"),
+                    _ => (string.Empty, string.Empty)
+                };
+
+                if (!string.IsNullOrEmpty(entityAr))
                 {
                     isCritical = true;
-                    alertMsgEn = $"Critical Deletion: {entityType} ({entityId}) deleted by {userName}.";
-                    alertMsgAr = $"حذف حرج: تم حذف {entityType} ({entityId}) بواسطة {userName}.";
+                    alertTitleAr = $"🛡️ تنبيه أمني: حذف {entityAr}";
+                    alertTitleEn = $"🛡️ Security Alert: {entityEn} Deleted";
+                    alertMsgAr = $"قام المستخدم ({actorAr}) بحذف {entityAr}{idSuffixAr}. يرجى مراجعة سجل النظام.";
+                    alertMsgEn = $"User ({actorEn}) deleted {entityEn}{idSuffixEn}. Please review the audit logs.";
                 }
             }
             else if (action.Contains("UPDATE", StringComparison.OrdinalIgnoreCase) && entityType == "OpeningBalance")
             {
                 isCritical = true;
-                alertMsgEn = $"Opening Balance modified by {userName}.";
-                alertMsgAr = $"تعديل رصيد افتتاحي بواسطة {userName}.";
+                alertTitleAr = "🛡️ تنبيه أمني: تعديل رصيد افتتاحي";
+                alertTitleEn = "🛡️ Security Alert: Opening Balance Modified";
+                alertMsgAr = $"قام المستخدم ({actorAr}) بتعديل رصيد افتتاحي{idSuffixAr}. يرجى مراجعة سجل النظام.";
+                alertMsgEn = $"User ({actorEn}) modified an Opening Balance{idSuffixEn}. Please review the audit logs.";
             }
 
             if (isCritical)
@@ -167,7 +185,7 @@ namespace Sportive.API.Services
                         titleEn: alertTitleEn,
                         msgAr: alertMsgAr,
                         msgEn: alertMsgEn,
-                        type: "Alert",
+                        type: "SecurityAlert",
                         orderId: parsedId
                     );
                 }

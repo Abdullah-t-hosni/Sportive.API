@@ -306,6 +306,34 @@ public class PaymentVouchersController : ControllerBase
         
         try { await _audit.LogChangeAsync<PaymentVoucher>("CreatePaymentVoucher", "PaymentVoucher", voucher.Id.ToString(), null, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                string? targetName = null;
+                if (voucher.SupplierId.HasValue)
+                    targetName = await _db.Suppliers.AsNoTracking().Where(s => s.Id == voucher.SupplierId.Value).Select(s => s.Name).FirstOrDefaultAsync();
+                else if (voucher.EmployeeId.HasValue)
+                    targetName = await _db.Employees.AsNoTracking().Where(e => e.Id == voucher.EmployeeId.Value).Select(e => e.Name).FirstOrDefaultAsync();
+                if (string.IsNullOrWhiteSpace(targetName) && voucher.ToAccountId > 0)
+                    targetName = await _db.Accounts.AsNoTracking().Where(a => a.Id == voucher.ToAccountId).Select(a => a.NameAr).FirstOrDefaultAsync();
+
+                var actorName = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("FullName") ?? "مستخدم";
+                var toAr = !string.IsNullOrWhiteSpace(targetName) ? $"إلى: {targetName} • " : "";
+                var descAr = !string.IsNullOrWhiteSpace(voucher.Description) ? $" • البيان: {voucher.Description}" : "";
+                await notifySvc.SendAsync(
+                    null,
+                    $"💸 سند صرف جديد #{voucher.VoucherNumber}",
+                    $"💸 New Payment Voucher #{voucher.VoucherNumber}",
+                    $"{toAr}المبلغ: {voucher.Amount:N2} ج.م • بواسطة: {actorName}{descAr}",
+                    $"Amount: {voucher.Amount:N2} EGP • To: {targetName ?? "Account"} • By: {actorName}",
+                    "Financial",
+                    null);
+            }
+        }
+        catch { }
+
         return Ok(new {
             id = voucher.Id,
             voucherNumber = voucher.VoucherNumber,

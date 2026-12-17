@@ -2451,6 +2451,7 @@ public class OrderService : IOrderService
             .Include(o => o.Customer)
             .Include(o => o.Items)
             .Include(o => o.DeliveryAddress)
+            .Include(o => o.Branch)
             .FirstOrDefaultAsync(o => o.Id == orderId);
         if (order == null) return;
 
@@ -2458,17 +2459,107 @@ public class OrderService : IOrderService
         if (order.Customer != null && !string.IsNullOrEmpty(order.Customer.AppUserId))
         {
             await notificationService.SendAsync(order.Customer.AppUserId, 
-                "تم استلام طلبك", "Order Received",
-                $"طلبك رقم {order.OrderNumber} قيد الانتظار.", $"Your order #{order.OrderNumber} is pending.",
+                $"✅ تم استلام طلبك #{order.OrderNumber}", $"✅ Order Received #{order.OrderNumber}",
+                $"تم تسجيل طلبك رقم #{order.OrderNumber} بإجمالي {order.TotalAmount:N2} ج.م بنجاح وجارٍ مراجعته وتجهيزه.",
+                $"Your order #{order.OrderNumber} totaling {order.TotalAmount:N2} EGP has been received and is being processed.",
                 "CustomerOrder", order.Id);
         }
 
-        // 1.5 Admin App Notification
+        // 1.5 Admin / Staff App Notification (Rich, clear, self-explanatory message)
+        var isPos = order.Source == OrderSource.POS;
+        var customerName = !string.IsNullOrWhiteSpace(order.Customer?.FullName)
+            ? order.Customer.FullName.Trim()
+            : (isPos ? "عميل نقدي" : "عميل المتجر");
+        var customerNameEn = !string.IsNullOrWhiteSpace(order.Customer?.FullName)
+            ? order.Customer.FullName.Trim()
+            : (isPos ? "Walk-in Customer" : "Store Customer");
+
+        var (paymentAr, paymentEn) = order.PaymentMethod switch
+        {
+            PaymentMethod.Cash => ("نقدي", "Cash"),
+            PaymentMethod.CreditCard => ("بطاقة ائتمان", "Credit Card"),
+            PaymentMethod.Vodafone => ("فودافون كاش", "Vodafone Cash"),
+            PaymentMethod.InstaPay => ("إنستاباي", "InstaPay"),
+            PaymentMethod.Credit => ("آجل", "Credit"),
+            PaymentMethod.Bank => ("بنك / فيزا", "Bank / Card"),
+            PaymentMethod.Mixed => ("دفع مختلط", "Split Payment"),
+            PaymentMethod.CostPrice => ("بسعر التكلفة", "Cost Price"),
+            PaymentMethod.CustomerBalance => ("رصيد العميل", "Customer Balance"),
+            _ => ("نقدي", "Cash")
+        };
+
+        var totalQty = order.Items.Where(i => i.Quantity > 0).Sum(i => i.Quantity);
+        if (totalQty <= 0) totalQty = order.Items.Count;
+
+        string? salesPersonName = null;
+        if (!string.IsNullOrWhiteSpace(order.SalesPersonId))
+        {
+            salesPersonName = await db.Users.AsNoTracking()
+                .Where(u => u.Id == order.SalesPersonId)
+                .Select(u => u.FullName)
+                .FirstOrDefaultAsync();
+        }
+
+        var partsAr = new List<string>
+        {
+            $"العميل: {customerName}",
+            $"الإجمالي: {order.TotalAmount:N2} ج.م ({paymentAr})"
+        };
+        var partsEn = new List<string>
+        {
+            $"Customer: {customerNameEn}",
+            $"Total: {order.TotalAmount:N2} EGP ({paymentEn})"
+        };
+
+        if (order.PaymentMethod == PaymentMethod.Credit || order.PaymentStatus == PaymentStatus.PartiallyPaid)
+        {
+            var remainingAmt = Math.Max(0m, order.TotalAmount - order.PaidAmount);
+            if (remainingAmt > 0.01m)
+            {
+                partsAr.Add($"المتبقي آجل: {remainingAmt:N2} ج.م");
+                partsEn.Add($"Remaining: {remainingAmt:N2} EGP");
+            }
+        }
+
+        if (totalQty > 0)
+        {
+            partsAr.Add($"الأصناف: {totalQty}");
+            partsEn.Add($"Items: {totalQty}");
+        }
+
+        if (isPos)
+        {
+            if (!string.IsNullOrWhiteSpace(salesPersonName))
+            {
+                partsAr.Add($"الكاشير: {salesPersonName}");
+                partsEn.Add($"Cashier: {salesPersonName}");
+            }
+            if (!string.IsNullOrWhiteSpace(order.Branch?.Name))
+            {
+                partsAr.Add($"الفرع: {order.Branch.Name}");
+                partsEn.Add($"Branch: {order.Branch.Name}");
+            }
+        }
+        else
+        {
+            var fulfillAr = order.FulfillmentType == FulfillmentType.Pickup ? "استلام من الفرع" : "توصيل";
+            var fulfillEn = order.FulfillmentType == FulfillmentType.Pickup ? "Branch Pickup" : "Delivery";
+            partsAr.Add(fulfillAr);
+            partsEn.Add(fulfillEn);
+        }
+
+        var adminTitleAr = isPos
+            ? $"🧾 فاتورة مبيعات جديدة #{order.OrderNumber}"
+            : $"🛒 طلب جديد من المتجر #{order.OrderNumber}";
+        var adminTitleEn = isPos
+            ? $"🧾 New POS Invoice #{order.OrderNumber}"
+            : $"🛒 New Online Order #{order.OrderNumber}";
+
         await notificationService.SendAsync(null,
-            $"طلب جديد: {order.OrderNumber}", "New Order",
-            $"تم استلام طلب جديد رقم {order.OrderNumber} بقيمة {order.TotalAmount:N2} ج.م",
-            $"New order received #{order.OrderNumber} with amount {order.TotalAmount:N2} EGP",
-            order.Source == OrderSource.POS ? "POSOrder" : "OnlineOrder", order.Id);
+            adminTitleAr, adminTitleEn,
+            string.Join(" • ", partsAr),
+            string.Join(" • ", partsEn),
+            isPos ? "POSOrder" : "OnlineOrder", order.Id);
 
         /*
         // 2. Admin Email Alert (Commented out to save email quota)
@@ -2748,9 +2839,9 @@ public class OrderService : IOrderService
                 var cust = await db.Customers.FindAsync(order.CustomerId);
                 if (cust != null && !string.IsNullOrEmpty(cust.AppUserId)) {
                    await notificationService.SendAsync(cust.AppUserId, 
-                      "تهانينا! تم توصيل طلبك", "Order Delivered!",
-                      $"تم توصيل طلبك رقم {order.OrderNumber} بنجاح. يسعدنا تقييم تجربتك!", 
-                      $"Your order #{order.OrderNumber} has been delivered. We'd love to hear your feedback!",
+                      $"🎉 تم توصيل طلبك #{order.OrderNumber}", $"🎉 Order Delivered #{order.OrderNumber}",
+                      $"تم تسليم طلبك رقم #{order.OrderNumber} بنجاح. يسعدنا تقييمك وتجربتك معنا!", 
+                      $"Your order #{order.OrderNumber} has been delivered successfully. We'd love your feedback!",
                       "CustomerOrder", order.Id);
                 }
             });
