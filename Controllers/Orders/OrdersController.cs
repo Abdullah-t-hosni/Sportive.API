@@ -874,6 +874,13 @@ public class OrdersController : ControllerBase
     [RequirePermission(ModuleKeys.OrdersEdit + "," + ModuleKeys.Orders + "," + ModuleKeys.OrdersMain)]
     public async Task<ActionResult<OrderDetailDto>> UpdateOrder(int id, [FromBody] UpdateOrderDto dto)
     {
+        var existingOrderSnap = await _db.Orders.AsNoTracking()
+            .Where(o => o.Id == id)
+            .Select(o => new { o.TotalAmount, ItemsCount = o.Items.Count })
+            .FirstOrDefaultAsync();
+        var oldTotal = existingOrderSnap?.TotalAmount ?? 0m;
+        var oldItemsCount = existingOrderSnap?.ItemsCount ?? 0;
+
         var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value!;
         var order = await _orderService.UpdateOrderAsync(id, dto, userId);
         
@@ -884,14 +891,16 @@ public class OrdersController : ControllerBase
             if (notifySvc != null)
             {
                 var actor = User.FindFirstValue(ClaimTypes.Name) ?? "موظف";
+                var newItemsCount = order.Items?.Count ?? 0;
                 await notifySvc.SendAsync(
                     null,
                     $"تعديل فاتورة / طلب #{order.OrderNumber}",
                     $"Order / Invoice Edited #{order.OrderNumber}",
-                    $"قام {actor} بتعديل الطلب/الفاتورة #{order.OrderNumber} (الإجمالي بعد التعديل: {order.TotalAmount:N2} ج.م).",
-                    $"{actor} edited order/invoice #{order.OrderNumber} (New total: {order.TotalAmount:N2}).",
+                    $"قام {actor} بتعديل الطلب/الفاتورة #{order.OrderNumber} (الإجمالي: {oldTotal:N2} ← {order.TotalAmount:N2} ج.م | الأصناف: {oldItemsCount} ← {newItemsCount}).",
+                    $"{actor} edited order/invoice #{order.OrderNumber} (Total: {oldTotal:N2} -> {order.TotalAmount:N2} | Items: {oldItemsCount} -> {newItemsCount}).",
                     type: "Edit",
-                    orderId: order.Id
+                    orderId: order.Id,
+                    excludeUserId: userId
                 );
             }
         }

@@ -13,7 +13,7 @@ namespace Sportive.API.Services;
 
 public interface INotificationService
 {
-    Task SendAsync(string? userId, string titleAr, string titleEn, string msgAr, string msgEn, string type = "General", int? orderId = null, string? link = null);
+    Task SendAsync(string? userId, string titleAr, string titleEn, string msgAr, string msgEn, string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null);
     Task<List<Notification>> GetMyNotificationsAsync(string userId, int count = 50);
     Task MarkAsReadAsync(string userId, int notificationId);
     Task MarkAllAsReadAsync(string userId);
@@ -281,7 +281,7 @@ public class NotificationService : INotificationService
 
     public async Task SendAsync(
         string? userId, string titleAr, string titleEn, string msgAr, string msgEn, 
-        string type = "General", int? orderId = null, string? link = null)
+        string type = "General", int? orderId = null, string? link = null, string? excludeUserId = null)
     {
         var finalUserId = userId ?? string.Empty;
         var prefix = GetPrefix();
@@ -390,10 +390,10 @@ public class NotificationService : INotificationService
             });
         }
 
-        // Add notifications for all admins
+        // Add notifications for all admins (excluding the actor if excludeUserId is provided)
         foreach (var adminId in adminUserIds)
         {
-            if (adminId != finalUserId)
+            if (adminId != finalUserId && adminId != excludeUserId)
             {
                 notificationsToSave.Add(new Notification {
                     UserId = adminId,
@@ -552,7 +552,11 @@ public class NotificationService : INotificationService
                 return orderId.HasValue ? $"/admin/products/edit/{orderId.Value}" : "/admin/products";
             if (orderId.HasValue)
                 return $"/admin/orders?viewId={orderId.Value}";
-            return "/admin/audit-logs";
+            var isDel = combined.Contains("حذف", StringComparison.OrdinalIgnoreCase) ||
+                        combined.Contains("Deleted", StringComparison.OrdinalIgnoreCase) ||
+                        combined.Contains("عكس", StringComparison.OrdinalIgnoreCase) ||
+                        combined.Contains("Reversed", StringComparison.OrdinalIgnoreCase);
+            return isDel ? "/admin/audit-logs?action=Delete" : "/admin/audit-logs?action=Update";
         }
 
         if (string.Equals(type, "Alert", StringComparison.OrdinalIgnoreCase))

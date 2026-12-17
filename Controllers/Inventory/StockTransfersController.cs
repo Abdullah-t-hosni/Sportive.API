@@ -325,6 +325,7 @@ public class StockTransfersController : ControllerBase
         await _db.SaveChangesAsync();
         
         try { await _audit.LogChangeAsync<StockTransfer>("DeleteStockTransfer", "StockTransfer", id.ToString(), transfer, null, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف تحويل مخزني #{id}", $"Stock Transfer Deleted #{id}", $"حذف التحويل المخزني #{id}", $"deleted stock transfer #{id}", null, "/admin/stock-transfers");
 
         return NoContent();
     }

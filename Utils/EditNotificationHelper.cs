@@ -22,13 +22,14 @@ public static class EditNotificationHelper
             var notifySvc = httpContext?.RequestServices.GetService<INotificationService>();
             if (notifySvc == null) return;
 
+            var actorId = user?.FindFirstValue(ClaimTypes.NameIdentifier);
             var actor = user?.FindFirstValue(ClaimTypes.Name);
             if (string.IsNullOrWhiteSpace(actor)) actor = "موظف";
 
             var msgAr = $"قام {actor} بـ {actionDescAr}.";
             var msgEn = $"{actor} {actionDescEn}.";
 
-            await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, type: "Edit", orderId: entityId, link: link);
+            await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, type: "Edit", orderId: entityId, link: link, excludeUserId: actorId);
         }
         catch
         {

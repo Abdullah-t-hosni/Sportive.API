@@ -697,6 +697,7 @@ public class PurchaseReturnsController : ControllerBase
                 await _db.SaveChangesAsync();
                 await transaction.CommitAsync();
                 try { await _audit.LogChangeAsync<PurchaseReturn>("DeletePurchaseReturn", "PurchaseReturn", id.ToString(), pReturn, null, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف مرتجع مشتريات #{pReturn.Id}", $"Purchase Return Deleted #{pReturn.Id}", $"حذف مرتجع المشتريات #{pReturn.Id}", $"deleted purchase return #{pReturn.Id}", null, "/admin/purchases");
 
                 return NoContent();
             }

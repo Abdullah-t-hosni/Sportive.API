@@ -131,6 +131,7 @@ public class ProductsController : ControllerBase
             var oldProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             await _products.DeleteProductAsync(id); 
             try { await _audit.LogChangeAsync<Product>("DeleteProduct", "Product", id.ToString(), oldProduct, null, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف منتج ({oldProduct?.NameAr ?? $"#{id}"})", $"Product Deleted ({oldProduct?.NameEn ?? $"#{id}"})", $"حذف المنتج ({oldProduct?.NameAr ?? $"#{id}"})", $"deleted product ({oldProduct?.NameEn ?? $"#{id}"})", null, "/admin/products");
             return NoContent(); 
         }
         catch (KeyNotFoundException) { return NotFound(); }
@@ -145,7 +146,7 @@ public class ProductsController : ControllerBase
         if (success) { 
             var newProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             try { await _audit.LogChangeAsync<Product>("UpdateProductCost", "Product", id.ToString(), oldProduct, newProduct, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } 
-            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تكلفة منتج #{id}", $"Product Cost Edited #{id}", $"تعديل تكلفة المنتج #{id}", $"edited cost of product #{id}", id, $"/admin/products/edit/{id}");
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تكلفة منتج #{id}", $"Product Cost Edited #{id}", $"تعديل تكلفة المنتج #{id}: {oldProduct?.CostPrice ?? 0m:N2} ← {newProduct?.CostPrice ?? 0m:N2} ج.م", $"edited cost of product #{id}: {oldProduct?.CostPrice ?? 0m:N2} -> {newProduct?.CostPrice ?? 0m:N2}", id, $"/admin/products/edit/{id}");
             return Ok(); 
         }
         return NotFound();
@@ -212,7 +213,7 @@ public class ProductsController : ControllerBase
         if (success) { 
             var newProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             try { await _audit.LogChangeAsync<Product>("UpdateProductStock", "Product", id.ToString(), oldProduct, newProduct, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } 
-            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مخزون منتج #{id}", $"Product Stock Edited #{id}", $"تعديل مخزون المنتج #{id} يدوياً", $"edited stock of product #{id}", id, $"/admin/products/edit/{id}");
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مخزون منتج #{id}", $"Product Stock Edited #{id}", $"تعديل مخزون المنتج #{id}: {oldProduct?.TotalStock ?? 0} ← {newProduct?.TotalStock ?? quantity}", $"edited stock of product #{id}: {oldProduct?.TotalStock ?? 0} -> {newProduct?.TotalStock ?? quantity}", id, $"/admin/products/edit/{id}");
             return Ok(); 
         }
         return NotFound();

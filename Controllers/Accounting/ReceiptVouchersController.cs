@@ -518,7 +518,8 @@ public class ReceiptVouchersController : ControllerBase
                     $"Receipt Voucher Edited #{voucher.VoucherNumber}",
                     $"قام {actor} بتعديل سند القبض #{voucher.VoucherNumber} ({amtPartAr}{feePartAr}).",
                     $"{actor} edited receipt voucher #{voucher.VoucherNumber} ({amtPartEn}{feePartEn}).",
-                    type: "Edit"
+                    type: "Edit",
+                    excludeUserId: User.FindFirstValue(ClaimTypes.NameIdentifier)
                 );
             }
         }
@@ -576,6 +577,7 @@ public class ReceiptVouchersController : ControllerBase
         
         var vNo = voucher.VoucherNumber;
         try { await _audit.LogChangeAsync<ReceiptVoucher>("DeleteReceiptVoucher", "ReceiptVoucher", id.ToString(), voucher, null, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف سند قبض #{voucher.VoucherNumber}", $"Receipt Voucher Deleted #{voucher.VoucherNumber}", $"حذف سند القبض #{voucher.VoucherNumber} (المبلغ: {voucher.Amount:N2} ج.م)", $"deleted receipt voucher #{voucher.VoucherNumber} (Amount: {voucher.Amount:N2})", null, "/admin/accounting?tab=receipt");
 
         return NoContent();
     }

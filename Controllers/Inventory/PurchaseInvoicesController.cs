@@ -970,10 +970,11 @@ public class PurchaseInvoicesController : ControllerBase
                             null,
                             $"تعديل فاتورة مشتريات #{inv.InvoiceNumber}",
                             $"Purchase Invoice Edited #{inv.InvoiceNumber}",
-                            $"قام {actor} بتعديل فاتورة المشتريات #{inv.InvoiceNumber}.",
-                            $"{actor} edited purchase invoice #{inv.InvoiceNumber}.",
+                            $"قام {actor} بتعديل فاتورة المشتريات #{inv.InvoiceNumber} (الإجمالي: {oldInvoice?.TotalAmount ?? 0m:N2} ← {inv.TotalAmount:N2} ج.م).",
+                            $"{actor} edited purchase invoice #{inv.InvoiceNumber} (Total: {oldInvoice?.TotalAmount ?? 0m:N2} -> {inv.TotalAmount:N2}).",
                             type: "Edit",
-                            orderId: inv.Id
+                            orderId: inv.Id,
+                            excludeUserId: userId
                         );
                     }
                 }
@@ -1331,6 +1332,7 @@ public class PurchaseInvoicesController : ControllerBase
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
         var userName = User.FindFirstValue(ClaimTypes.Name);
         try { await _auditLog.LogChangeAsync<PurchaseInvoice>("DeletePurchaseInvoice", "PurchaseInvoice", id.ToString(), inv, null, userId, userName); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف فاتورة مشتريات #{inv.InvoiceNumber}", $"Purchase Invoice Deleted #{inv.InvoiceNumber}", $"حذف فاتورة المشتريات #{inv.InvoiceNumber} (الإجمالي: {inv.TotalAmount:N2} ج.م)", $"deleted purchase invoice #{inv.InvoiceNumber} (Total: {inv.TotalAmount:N2})", null, "/admin/purchases");
 
         return NoContent();
     }

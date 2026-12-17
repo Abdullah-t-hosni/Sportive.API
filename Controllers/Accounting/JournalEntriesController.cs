@@ -556,7 +556,8 @@ public class JournalEntriesController : ControllerBase
                         $"Journal Entry Edited #{entry.EntryNumber}",
                         $"قام {actor} بتعديل القيد #{entry.EntryNumber} ({detailAr}).",
                         $"{actor} edited journal entry #{entry.EntryNumber} ({detailEn}).",
-                        type: "Edit"
+                        type: "Edit",
+                        excludeUserId: userId
                     );
                 }
             }
@@ -644,6 +645,8 @@ public class JournalEntriesController : ControllerBase
 
                 // Log Audit Reversal
                 await _audit.LogChangeAsync<object>("ReverseJournalEntry", "JournalEntry", id.ToString(), BuildAuditSnapshot(oldEntry), BuildAuditSnapshot(reversedEntry), userId, userName);
+                var revTotal = oldEntry?.Lines?.Sum(l => l.Debit) ?? 0m;
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"عكس قيد محاسبي #{oldEntry?.EntryNumber ?? id.ToString()}", $"Journal Entry Reversed #{oldEntry?.EntryNumber ?? id.ToString()}", $"عكس القيد المحاسبي #{oldEntry?.EntryNumber ?? id.ToString()} (الإجمالي: {revTotal:N2} ج.م)", $"reversed journal entry #{oldEntry?.EntryNumber ?? id.ToString()} (Total: {revTotal:N2})", null, "/admin/accounting?tab=journal");
 
                 return Ok(new { message = _t.Get("Accounting.ReverseSuccessMessage") });
             } catch (Exception ex) {
@@ -722,6 +725,8 @@ public class JournalEntriesController : ControllerBase
 
         // Log Audit Deletion
         await _audit.LogChangeAsync<object>("DeleteJournalEntry", "JournalEntry", id.ToString(), BuildAuditSnapshot(entry), null, userId, userName);
+        var delTotal = entry.Lines?.Sum(l => l.Debit) ?? 0m;
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف قيد محاسبي #{entry.EntryNumber}", $"Journal Entry Deleted #{entry.EntryNumber}", $"حذف القيد المحاسبي #{entry.EntryNumber} (الإجمالي: {delTotal:N2} ج.م)", $"deleted journal entry #{entry.EntryNumber} (Total: {delTotal:N2})", null, "/admin/accounting?tab=journal");
 
         _db.JournalLines.RemoveRange(entry.Lines);
         _db.JournalEntries.Remove(entry);

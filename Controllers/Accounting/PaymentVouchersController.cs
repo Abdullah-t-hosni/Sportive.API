@@ -448,7 +448,8 @@ public class PaymentVouchersController : ControllerBase
                     $"Payment Voucher Edited #{voucher.VoucherNumber}",
                     $"قام {actor} بتعديل سند الصرف #{voucher.VoucherNumber} ({amtPartAr}{feePartAr}).",
                     $"{actor} edited payment voucher #{voucher.VoucherNumber} ({amtPartEn}{feePartEn}).",
-                    type: "Edit"
+                    type: "Edit",
+                    excludeUserId: User.FindFirstValue(ClaimTypes.NameIdentifier)
                 );
             }
         }
@@ -531,6 +532,7 @@ public class PaymentVouchersController : ControllerBase
         
         var vNo = voucher.VoucherNumber;
         try { await _audit.LogChangeAsync<PaymentVoucher>("DeletePaymentVoucher", "PaymentVoucher", id.ToString(), voucher, null, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف سند صرف #{voucher.VoucherNumber}", $"Payment Voucher Deleted #{voucher.VoucherNumber}", $"حذف سند الصرف #{voucher.VoucherNumber} (المبلغ: {voucher.Amount:N2} ج.م)", $"deleted payment voucher #{voucher.VoucherNumber} (Amount: {voucher.Amount:N2})", null, "/admin/accounting?tab=payment");
 
         return NoContent();
     }

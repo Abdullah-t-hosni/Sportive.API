@@ -663,6 +663,7 @@ public class InventoryAuditsController : ControllerBase
                 await _db.SaveChangesAsync();
                 
                 try { await _auditLog.LogAsync("DeleteInventoryAudit", "InventoryAudit", id.ToString(), $"Deleted inventory count", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"حذف جلسة جرد #{id}", $"Inventory Audit Deleted #{id}", $"حذف جلسة الجرد #{id}", $"deleted inventory audit #{id}", null, "/admin/inventory-count");
 
                 await transaction.CommitAsync();
                 result = NoContent();
