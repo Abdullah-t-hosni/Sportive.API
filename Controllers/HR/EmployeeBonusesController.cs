@@ -275,6 +275,7 @@ public class EmployeeBonusesController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdateEmployeeBonus", "EmployeeBonus", id.ToString(), $"Updated bonus {bon.BonusNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مكافأة موظف #{bon.BonusNumber}", $"Employee Bonus Edited #{bon.BonusNumber}", $"تعديل مكافأة الموظف #{bon.BonusNumber}", $"edited employee bonus #{bon.BonusNumber}", null, "/admin/hr");
         return NoContent();
     }
 }

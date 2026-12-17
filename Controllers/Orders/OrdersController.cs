@@ -878,6 +878,24 @@ public class OrdersController : ControllerBase
         var order = await _orderService.UpdateOrderAsync(id, dto, userId);
         
         await _audit.LogAsync("UpdateOrder", "Order", id.ToString(), $"Order {order.OrderNumber} updated by admin", userId, User.FindFirstValue(ClaimTypes.Name));
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "موظف";
+                await notifySvc.SendAsync(
+                    null,
+                    $"تعديل فاتورة / طلب #{order.OrderNumber}",
+                    $"Order / Invoice Edited #{order.OrderNumber}",
+                    $"قام {actor} بتعديل الطلب/الفاتورة #{order.OrderNumber}.",
+                    $"{actor} edited order/invoice #{order.OrderNumber}.",
+                    type: "Edit",
+                    orderId: order.Id
+                );
+            }
+        }
+        catch { /* non-critical */ }
 
         return Ok(order);
     }
@@ -930,6 +948,7 @@ public class OrdersController : ControllerBase
         await _db.SaveChangesAsync();
         
         await _audit.LogAsync("UpdateOrderDate", "Order", id.ToString(), $"Order {order.OrderNumber} date changed from {oldDate} to {dto.CreatedAt}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name));
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تاريخ فاتورة #{order.OrderNumber}", $"Order Date Edited #{order.OrderNumber}", $"تعديل تاريخ الفاتورة/الطلب #{order.OrderNumber}", $"edited date of order #{order.OrderNumber}", order.Id, $"/admin/orders?viewId={order.Id}");
 
         return Ok(new { createdAt = order.CreatedAt });
     }
@@ -1090,6 +1109,7 @@ public class OrdersController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdatePaymentStatus", "Order", id.ToString(), $"Updated payment status for order #{order.OrderNumber} to {dto.PaymentStatus}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل حالة الدفع #{order.OrderNumber}", $"Payment Status Edited #{order.OrderNumber}", $"تعديل حالة الدفع للطلب #{order.OrderNumber} إلى {dto.PaymentStatus}", $"updated payment status of order #{order.OrderNumber} to {dto.PaymentStatus}", order.Id, $"/admin/orders?viewId={order.Id}");
         return Ok(new { paymentStatus = order.PaymentStatus.ToString() });
     }
 
@@ -1462,6 +1482,7 @@ public class OrdersController : ControllerBase
     {
         var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value!;
         await _orderService.UpdateSalesReturnAsync(reference, dto, userId);
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مرتجع مبيعات #{reference}", $"Sales Return Edited #{reference}", $"تعديل مرتجع المبيعات #{reference}", $"edited sales return #{reference}", null, "/admin/returns");
         return Ok(new { message = "Sales return updated successfully." });
     }
 
@@ -1673,6 +1694,7 @@ public class OrdersController : ControllerBase
             $"Order {order.OrderNumber} payments redistributed by cashier", 
             User.FindFirstValue(ClaimTypes.NameIdentifier), 
             User.FindFirstValue(ClaimTypes.Name));
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل توزيع دفعات #{order.OrderNumber}", $"Order Payments Redistributed #{order.OrderNumber}", $"إعادة توزيع طرق الدفع للطلب #{order.OrderNumber}", $"redistributed payments for order #{order.OrderNumber}", order.Id, $"/admin/orders?viewId={order.Id}");
 
         return Ok(new { 
             message = _translator.Get("Orders.PaymentsRedistributed") ?? "تم إعادة توزيع المبالغ بنجاح",

@@ -198,6 +198,7 @@ public class StaffController : ControllerBase
         }
 
         await _audit.LogAsync("ChangeRole", "User", user.Id, $"Role changed to {dto.Role}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name));
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تغيير دور موظف ({user.FullName})", $"Staff Role Changed ({user.FullName})", $"تغيير دور الموظف ({user.FullName}) إلى {dto.Role}", $"changed role of {user.FullName} to {dto.Role}", null, "/admin/staff");
 
         return Ok(new {
             id,
@@ -295,6 +296,7 @@ public class StaffController : ControllerBase
         await _users.UpdateAsync(user);
         
         try { await _audit.LogAsync("ToggleUserActive", "User", id, $"Toggled user active status to {user.IsActive}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل حالة موظف ({user.FullName})", $"Staff Status Toggled ({user.FullName})", $"{(user.IsActive ? "تفعيل" : "تعطيل")} حساب الموظف ({user.FullName})", $"{(user.IsActive ? "activated" : "deactivated")} staff account ({user.FullName})", null, "/admin/staff");
 
         return Ok(new { isActive = user.IsActive });
     }
@@ -429,6 +431,7 @@ public class StaffController : ControllerBase
         var result = await _users.UpdateAsync(user);
         
         if (result.Succeeded) { try { await _audit.LogAsync("UpdateDiscountLimits", "User", id, $"Updated discount limits: {dto.MaxDiscountPercentage}%, {dto.MaxDiscountAmount}EGP", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } }
+        if (result.Succeeded) { await EditNotificationHelper.TryNotifyAsync(HttpContext, User, "تعديل حد الخصم لموظف", "Staff Discount Limits Edited", $"تعديل حد الخصم المسموح به ({dto.MaxDiscountPercentage}% / {dto.MaxDiscountAmount})", $"edited staff discount limits ({dto.MaxDiscountPercentage}% / {dto.MaxDiscountAmount})", null, "/admin/staff"); }
 
         return result.Succeeded
             ? Ok(new { message = _t.Get("Staff.UpdateSuccess") })

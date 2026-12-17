@@ -534,6 +534,23 @@ public class JournalEntriesController : ControllerBase
             var userId = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
             var userName = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
             try { await _audit.LogChangeAsync<object>("UpdateJournalEntry", "JournalEntry", entry.Id.ToString(), BuildAuditSnapshot(oldEntry), BuildAuditSnapshot(entry), userId, userName); } catch { /* non-critical */ }
+            try
+            {
+                var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                if (notifySvc != null)
+                {
+                    var actor = string.IsNullOrWhiteSpace(userName) ? "موظف" : userName;
+                    await notifySvc.SendAsync(
+                        null,
+                        $"تعديل قيد محاسبي #{entry.EntryNumber}",
+                        $"Journal Entry Edited #{entry.EntryNumber}",
+                        $"قام {actor} بتعديل القيد المحاسبي #{entry.EntryNumber}.",
+                        $"{actor} edited journal entry #{entry.EntryNumber}.",
+                        type: "Edit"
+                    );
+                }
+            }
+            catch { /* non-critical */ }
 
             return Ok(new { id = entry.Id, message = "تم تحديث القيد بنجاح." });
         } catch (InvalidOperationException ex) {

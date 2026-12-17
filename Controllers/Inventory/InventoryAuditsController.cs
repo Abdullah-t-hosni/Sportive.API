@@ -399,6 +399,7 @@ public class InventoryAuditsController : ControllerBase
                 await _db.SaveChangesAsync();
                 
                 try { await _auditLog.LogAsync("UpdateInventoryAudit", "InventoryAudit", id.ToString(), $"Updated inventory count details/items", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل جلسة جرد #{id}", $"Inventory Audit Edited #{id}", $"تعديل تفاصيل/أصناف جلسة الجرد #{id}", $"edited inventory audit #{id}", null, "/admin/inventory-count");
 
                 await transaction.CommitAsync();
                 result = Ok(new { message = _t.Get("InventoryAudits.ChangesSaved") });

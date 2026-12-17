@@ -494,6 +494,23 @@ public class ReceiptVouchersController : ControllerBase
         try { BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync()); } catch { /* non-critical */ }
         
         try { await _audit.LogChangeAsync<ReceiptVoucher>("UpdateReceiptVoucher", "ReceiptVoucher", id.ToString(), oldVoucher, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "موظف";
+                await notifySvc.SendAsync(
+                    null,
+                    $"تعديل سند قبض #{voucher.VoucherNumber}",
+                    $"Receipt Voucher Edited #{voucher.VoucherNumber}",
+                    $"قام {actor} بتعديل سند القبض #{voucher.VoucherNumber} بمبلغ {voucher.Amount:N2} ج.م.",
+                    $"{actor} edited receipt voucher #{voucher.VoucherNumber} ({voucher.Amount:N2}).",
+                    type: "Edit"
+                );
+            }
+        }
+        catch { /* non-critical */ }
 
         return Ok(new {
             id = voucher.Id,

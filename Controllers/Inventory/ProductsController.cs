@@ -6,6 +6,7 @@ using Sportive.API.DTOs;
 using Sportive.API.Interfaces;
 using Sportive.API.Models;
 using Sportive.API.Services;
+using Sportive.API.Utils;
 
 using Microsoft.EntityFrameworkCore;
 using Sportive.API.Data;
@@ -116,6 +117,7 @@ public class ProductsController : ControllerBase
             var result = await _products.UpdateProductAsync(id, dto);
             var newProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             try { await _audit.LogChangeAsync<Product>("UpdateProduct", "Product", id.ToString(), oldProduct, newProduct, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل منتج #{id}", $"Product Edited #{id}", $"تعديل بيانات المنتج #{id}", $"edited product #{id}", id, $"/admin/products/edit/{id}");
             return Ok(result); 
         }
         catch (KeyNotFoundException) { return NotFound(); }
@@ -143,6 +145,7 @@ public class ProductsController : ControllerBase
         if (success) { 
             var newProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             try { await _audit.LogChangeAsync<Product>("UpdateProductCost", "Product", id.ToString(), oldProduct, newProduct, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } 
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تكلفة منتج #{id}", $"Product Cost Edited #{id}", $"تعديل تكلفة المنتج #{id}", $"edited cost of product #{id}", id, $"/admin/products/edit/{id}");
             return Ok(); 
         }
         return NotFound();
@@ -194,6 +197,7 @@ public class ProductsController : ControllerBase
         if (success) { 
             var newVariant = await _db.ProductVariants.AsNoTracking().FirstOrDefaultAsync(v => v.Id == variantId);
             try { await _audit.LogChangeAsync<ProductVariant>("UpdateVariantStock", "ProductVariant", variantId.ToString(), oldVariant, newVariant, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } 
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مخزون متغير #{variantId}", $"Variant Stock Edited #{variantId}", $"تعديل مخزون المتغير #{variantId} يدوياً", $"edited stock of variant #{variantId}", null, "/admin/products");
             return Ok(); 
         }
         return NotFound();
@@ -208,6 +212,7 @@ public class ProductsController : ControllerBase
         if (success) { 
             var newProduct = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
             try { await _audit.LogChangeAsync<Product>("UpdateProductStock", "Product", id.ToString(), oldProduct, newProduct, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { } 
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مخزون منتج #{id}", $"Product Stock Edited #{id}", $"تعديل مخزون المنتج #{id} يدوياً", $"edited stock of product #{id}", id, $"/admin/products/edit/{id}");
             return Ok(); 
         }
         return NotFound();

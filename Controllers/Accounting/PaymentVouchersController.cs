@@ -424,6 +424,23 @@ public class PaymentVouchersController : ControllerBase
         }
         
         try { await _audit.LogChangeAsync<PaymentVoucher>("UpdatePaymentVoucher", "PaymentVoucher", id.ToString(), oldVoucher, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "موظف";
+                await notifySvc.SendAsync(
+                    null,
+                    $"تعديل سند صرف #{voucher.VoucherNumber}",
+                    $"Payment Voucher Edited #{voucher.VoucherNumber}",
+                    $"قام {actor} بتعديل سند الصرف #{voucher.VoucherNumber} بمبلغ {voucher.Amount:N2} ج.م.",
+                    $"{actor} edited payment voucher #{voucher.VoucherNumber} ({voucher.Amount:N2}).",
+                    type: "Edit"
+                );
+            }
+        }
+        catch { /* non-critical */ }
 
         return Ok(new {
             id = voucher.Id,

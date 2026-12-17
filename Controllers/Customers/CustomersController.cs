@@ -80,6 +80,7 @@ public class CustomersController : ControllerBase
         try { 
             var result = await _customers.UpdateCustomerAsync(id, dto);
             try { await _audit.LogAsync("UpdateCustomer", "Customer", id.ToString(), $"Updated customer info", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل بيانات عميل #{id}", $"Customer Edited #{id}", $"تعديل بيانات العميل #{id}", $"edited customer #{id}", null, "/admin/customers");
             return Ok(result); 
         }
         catch (KeyNotFoundException) { return NotFound(); }

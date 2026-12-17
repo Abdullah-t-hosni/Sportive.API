@@ -351,6 +351,7 @@ public class AccountsController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdateAccount", "Account", account.Id.ToString(), $"Updated account {account.NameAr}", User.FindFirstValue(System.Security.Claims.ClaimTypes.NameIdentifier), User.FindFirstValue(System.Security.Claims.ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل حساب مالي ({account.NameAr})", $"Account Edited ({account.NameEn})", $"تعديل الحساب المالي ({account.NameAr})", $"edited account ({account.NameEn})", null, "/admin/accounting");
         return Ok(account);
     }
 
@@ -593,6 +594,7 @@ public class AccountsController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdateAccountMappings", "AccountMapping", "", $"Updated accounting mappings", User.FindFirstValue(System.Security.Claims.ClaimTypes.NameIdentifier), User.FindFirstValue(System.Security.Claims.ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, "تعديل ربط الحسابات", "Account Mappings Edited", "تعديل إعدادات ربط الحسابات المحاسبية", "edited accounting system mappings", null, "/admin/accounting");
         return Ok(new { success = true });
     }
 

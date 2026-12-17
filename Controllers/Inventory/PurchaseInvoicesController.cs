@@ -960,6 +960,24 @@ public class PurchaseInvoicesController : ControllerBase
                 var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
                 var userName = User.FindFirstValue(ClaimTypes.Name);
                 try { await _auditLog.LogChangeAsync<PurchaseInvoice>("UpdatePurchaseInvoice", "PurchaseInvoice", inv.Id.ToString(), oldInvoice, inv, userId, userName); } catch { }
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actor = string.IsNullOrWhiteSpace(userName) ? "موظف" : userName;
+                        await notifySvc.SendAsync(
+                            null,
+                            $"تعديل فاتورة مشتريات #{inv.InvoiceNumber}",
+                            $"Purchase Invoice Edited #{inv.InvoiceNumber}",
+                            $"قام {actor} بتعديل فاتورة المشتريات #{inv.InvoiceNumber}.",
+                            $"{actor} edited purchase invoice #{inv.InvoiceNumber}.",
+                            type: "Edit",
+                            orderId: inv.Id
+                        );
+                    }
+                }
+                catch { /* non-critical */ }
 
                 return Ok(new { id = inv.Id, invoiceNumber = inv.InvoiceNumber, warnings });
             }

@@ -561,6 +561,7 @@ namespace Sportive.API.Controllers
 
                 await _db.SaveChangesAsync();
                 try { await _audit.LogAsync("UpdatePOSClosure", "POSShiftClosure", closure.Id.ToString(), $"Updated POS shift closure", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تقفيل وردية #{closure.Id}", $"Shift Closure Edited #{closure.Id}", $"تعديل تقفيل وردية الكاشير #{closure.Id}", $"edited POS shift closure #{closure.Id}", null, "/admin/pos-reports");
                 return Ok(closure);
             }
             catch (Exception ex)

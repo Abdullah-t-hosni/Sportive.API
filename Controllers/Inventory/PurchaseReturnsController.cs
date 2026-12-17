@@ -571,6 +571,7 @@ public class PurchaseReturnsController : ControllerBase
                 await _db.SaveChangesAsync();
                 await transaction.CommitAsync();
                 try { await _audit.LogChangeAsync<PurchaseReturn>("UpdateStandalonePurchaseReturn", "PurchaseReturn", pReturn.Id.ToString(), oldReturn, pReturn, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل مرتجع مشتريات #{pReturn.Id}", $"Purchase Return Edited #{pReturn.Id}", $"تعديل مرتجع المشتريات #{pReturn.Id}", $"edited purchase return #{pReturn.Id}", null, "/admin/purchases");
 
                 // Trigger Accounting Sync
                 var returnId = pReturn.Id;

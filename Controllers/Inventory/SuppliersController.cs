@@ -308,6 +308,7 @@ public class SuppliersController : ControllerBase
         await _db.SaveChangesAsync();
         
         try { await _audit.LogAsync("UpdateSupplier", "Supplier", id.ToString(), $"Updated supplier info", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل بيانات مورد #{id}", $"Supplier Edited #{id}", $"تعديل بيانات المورد #{id}", $"edited supplier #{id}", null, "/admin/suppliers");
 
         var invoicesTotal = await _db.PurchaseInvoices
             .Where(i => i.SupplierId == supplier.Id && i.Status != PurchaseInvoiceStatus.Draft && i.Status != PurchaseInvoiceStatus.Cancelled)

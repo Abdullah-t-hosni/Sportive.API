@@ -801,4 +801,8 @@ public class StoreInfo
     [NotMapped]
     [JsonPropertyName("subscriptionGraceDays")]
     public int SubscriptionGraceDays { get; set; }
+
+    // --- Web Push VAPID Keys (Auto-generated fallback if env vars absent) ---
+    public string? VapidPublicKey { get; set; }
+    public string? VapidPrivateKey { get; set; }
 }

@@ -400,6 +400,7 @@ public class SupplierPaymentsController : ControllerBase
         _ = PostSupplierPaymentWithRetryAsync(payment.Id, payment.PaymentNumber);
         
         try { await _audit.LogAsync("UpdateSupplierPayment", "SupplierPayment", id.ToString(), $"Updated supplier payment {payment.PaymentNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل دفعة مورد #{payment.PaymentNumber}", $"Supplier Payment Edited #{payment.PaymentNumber}", $"تعديل دفعة المورد #{payment.PaymentNumber}", $"edited supplier payment #{payment.PaymentNumber}", null, "/admin/purchases");
 
         return Ok(new SupplierPaymentSummaryDto(
             payment.Id, payment.PaymentNumber, newSupplier.Name,
