@@ -37,6 +37,9 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+
+
+
     [HttpGet("pending/{companyId}")]
     public async Task<IActionResult> GetPendingSettlements(int companyId, [FromQuery] string statusFilter = "pending")
     {
@@ -953,6 +956,288 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+    private async Task<Dictionary<int, decimal>> GetCourierNetDebitByOrderAsync(int companyAccountId, List<int> orderIds)
+    {
+        if (orderIds.Count == 0)
+            return new Dictionary<int, decimal>();
+
+        var lines = await _db.JournalLines
+            .AsNoTracking()
+            .Include(jl => jl.JournalEntry)
+            .Where(jl => jl.AccountId == companyAccountId &&
+                         jl.JournalEntry.Status == JournalEntryStatus.Posted &&
+                         ((jl.OrderId.HasValue && orderIds.Contains(jl.OrderId.Value)) ||
+                          (jl.JournalEntry.OrderId.HasValue && orderIds.Contains(jl.JournalEntry.OrderId.Value))))
+            .Select(jl => new
+            {
+                OrderId = jl.OrderId ?? jl.JournalEntry.OrderId!.Value,
+                jl.Debit,
+                jl.Credit
+            })
+            .ToListAsync();
+
+        return lines
+            .GroupBy(x => x.OrderId)
+            .ToDictionary(g => g.Key, g => Math.Round(Math.Max(0m, g.Sum(x => x.Debit - x.Credit)), 2));
+    }
+
+    [HttpPost("preview-customer-offset")]
+    public async Task<IActionResult> PreviewCustomerOffset([FromBody] CustomerOffsetRequest request)
+    {
+        if (request.OrderIds == null || !request.OrderIds.Any())
+            return BadRequest("يجب تحديد الطلبات المراد معاينتها.");
+
+        var company = await _db.ShippingCompanies.FindAsync(request.ShippingCompanyId);
+        if (company == null || company.AccountId == null)
+            return BadRequest("شركة الشحن غير موجودة أو غير مربوطة بحساب في الدليل المحاسبي.");
+
+        bool isAsCompany = company.NameAr.Contains("AS", StringComparison.OrdinalIgnoreCase) ||
+                           company.NameAr.Contains("A&S", StringComparison.OrdinalIgnoreCase) ||
+                           (company.NameEn != null && (company.NameEn.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameEn.Contains("A&S", StringComparison.OrdinalIgnoreCase)));
+        var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
+
+        var orders = await _db.Orders
+            .AsNoTracking()
+            .Include(o => o.Customer)
+            .Where(o => request.OrderIds.Contains(o.Id) &&
+                        o.FulfillmentType != FulfillmentType.Pickup &&
+                        o.ShippingType != "Pickup" &&
+                        (o.ShippingCompanyId == request.ShippingCompanyId || o.ShippingCompanyId == null || (isAsCompany && o.ShippingCompanyId == null)) &&
+                        (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
+            .ToListAsync();
+
+        if (!orders.Any())
+            return BadRequest("لا توجد طلبات متاحة للمقاصة أو تم تسويتها مسبقاً.");
+
+        var orderIds = orders.Select(o => o.Id).ToList();
+        var debitByOrder = await GetCourierNetDebitByOrderAsync(company.AccountId.Value, orderIds);
+
+        var customerAccountIds = orders
+            .Where(o => o.Customer?.MainAccountId != null)
+            .Select(o => o.Customer!.MainAccountId!.Value)
+            .Distinct()
+            .ToList();
+
+        var customerBalances = new Dictionary<int, decimal>();
+        if (customerAccountIds.Count > 0)
+        {
+            var custLines = await _db.JournalLines
+                .AsNoTracking()
+                .Include(jl => jl.JournalEntry)
+                .Where(jl => customerAccountIds.Contains(jl.AccountId) && jl.JournalEntry.Status == JournalEntryStatus.Posted)
+                .GroupBy(jl => jl.AccountId)
+                .Select(g => new { AccountId = g.Key, Balance = g.Sum(x => x.Debit - x.Credit) })
+                .ToListAsync();
+
+            foreach (var cl in custLines)
+                customerBalances[cl.AccountId] = Math.Round(cl.Balance, 2);
+        }
+
+        var items = orders.Select(o =>
+        {
+            decimal courierDebit = debitByOrder.TryGetValue(o.Id, out var d) ? d : 0m;
+            decimal custBal = o.Customer?.MainAccountId != null && customerBalances.TryGetValue(o.Customer.MainAccountId.Value, out var b) ? b : 0m;
+            return new
+            {
+                orderId = o.Id,
+                orderNumber = o.OrderNumber,
+                customerId = o.CustomerId,
+                customerName = o.Customer?.FullName ?? "عميل",
+                status = o.Status.ToString(),
+                orderTotal = o.TotalAmount,
+                courierDebit,
+                customerBalance = custBal
+            };
+        }).ToList();
+
+        return Ok(new
+        {
+            count = items.Count,
+            debitOrdersCount = items.Count(i => i.courierDebit > 0),
+            zeroDebtOrdersCount = items.Count(i => i.courierDebit <= 0),
+            totalOffsetAmount = Math.Round(items.Sum(i => i.courierDebit), 2),
+            items
+        });
+    }
+
+    [HttpPost("settle-customer-offset")]
+    public async Task<IActionResult> SettleCustomerOffset([FromBody] CustomerOffsetRequest request)
+    {
+        if (request.OrderIds == null || !request.OrderIds.Any())
+            return BadRequest("يجب تحديد الطلبات المراد تسويتها بالمقاصة.");
+
+        await CourierSettlementRepairHelper.RepairCorruptedFlagsOncePerTenantAsync(_db);
+
+        var company = await _db.ShippingCompanies.FindAsync(request.ShippingCompanyId);
+        if (company == null || company.AccountId == null)
+            return BadRequest("شركة الشحن غير موجودة أو غير مربوطة بحساب في الدليل المحاسبي.");
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync<IActionResult>(async () =>
+        {
+            using var transaction = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+            try
+            {
+                bool isAsCompany = company.NameAr.Contains("AS", StringComparison.OrdinalIgnoreCase) ||
+                                   company.NameAr.Contains("A&S", StringComparison.OrdinalIgnoreCase) ||
+                                   (company.NameEn != null && (company.NameEn.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameEn.Contains("A&S", StringComparison.OrdinalIgnoreCase)));
+                var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
+
+                var orders = await _db.Orders
+                    .Include(o => o.Customer)
+                    .Where(o => request.OrderIds.Contains(o.Id) &&
+                                o.FulfillmentType != FulfillmentType.Pickup &&
+                                o.ShippingType != "Pickup" &&
+                                (o.ShippingCompanyId == request.ShippingCompanyId || o.ShippingCompanyId == null || (isAsCompany && o.ShippingCompanyId == null)) &&
+                                (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
+                    .ToListAsync();
+
+                if (!orders.Any())
+                    return BadRequest("لا توجد طلبات متاحة للمقاصة أو تم تسويتها مسبقاً.");
+
+                var orderIds = orders.Select(o => o.Id).ToList();
+                var debitByOrder = await GetCourierNetDebitByOrderAsync(company.AccountId.Value, orderIds);
+                var overrideByOrder = request.Orders?.ToDictionary(x => x.OrderId, x => x.OffsetAmount) ?? new Dictionary<int, decimal?>();
+
+                var timestamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+                var offsetRef = $"SETTLE-OFFSET-{company.Id}-{timestamp}";
+                var zeroRef = $"OFFSET-ZERO-{company.Id}-{timestamp}";
+
+                var alreadyExists = await _db.JournalEntries
+                    .AnyAsync(j => j.Reference == offsetRef);
+                if (alreadyExists)
+                    return Ok(new { success = true, count = 0, totalOffset = 0m, alreadyProcessed = true });
+
+                var fullMapDict = await _accountingCore.GetSafeSystemMappingsAsync();
+                var defaultCustomerAcctId = await _accountingCore.GetRequiredMappedAccountAsync(Utils.MappingKeys.Customer, fullMapDict);
+                var currentSysTime = TimeHelper.GetEgyptTime();
+                var entryDate = TimeHelper.GetEgyptBusinessDayDate(request.SettlementDate ?? currentSysTime);
+                var noteSuffix = !string.IsNullOrWhiteSpace(request.Note) ? $" - {request.Note.Trim()}" : "";
+
+                var offsetLines = new List<(string code, decimal debit, decimal credit, string desc)>();
+                var lineOrderRefs = new List<Order>();
+                decimal totalOffset = 0m;
+                int debitOrdersCount = 0;
+                int zeroDebtOrdersCount = 0;
+
+                foreach (var order in orders)
+                {
+                    decimal amount = overrideByOrder.TryGetValue(order.Id, out var ov) && ov.HasValue
+                        ? Math.Round(Math.Max(0m, ov.Value), 2)
+                        : (debitByOrder.TryGetValue(order.Id, out var d) ? d : 0m);
+
+                    string effectiveRef = amount > 0 ? offsetRef : zeroRef;
+                    bool isReturnOrder = order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) ||
+                                         returnStatuses.Contains(order.Status) ||
+                                         (int)order.Status == 11;
+
+                    bool isSecondReturn = order.IsSettledWithCourier && !order.IsReturnSettledWithCourier && isReturnOrder;
+                    if (isSecondReturn)
+                    {
+                        order.IsReturnSettledWithCourier = true;
+                        order.ReturnCourierSettlementDate = currentSysTime;
+                        order.ReturnCourierSettlementReference = effectiveRef;
+                    }
+                    else
+                    {
+                        order.IsSettledWithCourier = true;
+                        order.CourierSettlementDate = currentSysTime;
+                        order.CourierSettlementReference = effectiveRef;
+                        if (isReturnOrder)
+                        {
+                            order.IsReturnSettledWithCourier = true;
+                            order.ReturnCourierSettlementDate = currentSysTime;
+                            order.ReturnCourierSettlementReference = effectiveRef;
+                        }
+                    }
+
+                    if (amount > 0)
+                    {
+                        string customerAcct = order.Customer?.MainAccountId != null
+                            ? $"ID:{order.Customer.MainAccountId}"
+                            : $"ID:{defaultCustomerAcctId}";
+                        string companyAcct = $"ID:{company.AccountId.Value}";
+
+                        offsetLines.Add((customerAcct, amount, 0m, $"مقاصة استبدال/بدون تحصيل طلب #{order.OrderNumber}{noteSuffix}"));
+                        lineOrderRefs.Add(order);
+                        offsetLines.Add((companyAcct, 0m, amount, $"إقفال مديونية شركة الشحن ({company.NameAr}) بالمقاصة طلب #{order.OrderNumber}{noteSuffix}"));
+                        lineOrderRefs.Add(order);
+
+                        totalOffset += amount;
+                        debitOrdersCount++;
+                    }
+                    else
+                    {
+                        zeroDebtOrdersCount++;
+                    }
+                }
+
+                // Sync child -RTN orders if any parent was closed
+                var settledParentChildRtnNumbers = orders
+                    .Where(o => !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.IsSettledWithCourier && o.IsReturnSettledWithCourier)
+                    .Select(o => o.OrderNumber + "-RTN")
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (settledParentChildRtnNumbers.Count > 0)
+                {
+                    var pendingChildRtns = await _db.Orders
+                        .Where(r => r.Status != OrderStatus.Cancelled && (!r.IsSettledWithCourier || !r.IsReturnSettledWithCourier) && settledParentChildRtnNumbers.Contains(r.OrderNumber))
+                        .ToListAsync();
+                    foreach (var childRtn in pendingChildRtns)
+                    {
+                        var matchingParent = orders.FirstOrDefault(p => childRtn.OrderNumber.Equals(p.OrderNumber + "-RTN", StringComparison.OrdinalIgnoreCase));
+                        if (matchingParent != null)
+                            CourierSettlementRepairHelper.SyncChildRtnFromSettledParent(childRtn, matchingParent, currentSysTime);
+                    }
+                }
+
+                if (offsetLines.Any() && totalOffset > 0)
+                {
+                    var entry = await _accountingCore.PostEntryAsync(
+                        type: JournalEntryType.Manual,
+                        reference: offsetRef,
+                        description: $"قيد مقاصة طلبات استبدال/بدون تحصيل: {company.NameAr} ({debitOrdersCount} طلب){noteSuffix}",
+                        date: entryDate,
+                        lines: offsetLines,
+                        source: OrderSource.Website,
+                        createdAt: currentSysTime,
+                        branchId: orders.FirstOrDefault()?.BranchId
+                    );
+
+                    if (entry != null)
+                    {
+                        for (int i = 0; i < entry.Lines.Count && i < lineOrderRefs.Count; i++)
+                        {
+                            var line = entry.Lines.ElementAt(i);
+                            var matchedOrder = lineOrderRefs[i];
+                            line.OrderId = matchedOrder.Id;
+                            if (line.AccountId != company.AccountId.Value)
+                                line.CustomerId = matchedOrder.CustomerId;
+                        }
+                    }
+                }
+
+                await _db.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                return Ok(new
+                {
+                    success = true,
+                    count = orders.Count,
+                    debitOrdersCount,
+                    zeroDebtOrdersCount,
+                    totalOffset = Math.Round(totalOffset, 2),
+                    reference = totalOffset > 0 ? offsetRef : zeroRef
+                });
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+        });
+    }
+
     [HttpPost("unsettle")]
     public async Task<IActionResult> UnsettleOrders([FromBody] UnsettleShippingRequest request)
     {
@@ -1037,6 +1322,7 @@ public class ShippingSettlementsController : ControllerBase
                 var settleUncollectedEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-UNCOLLECTED-"));
                 var settleExpEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-EXP-"));
                 var settleCollectionEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-COLLECTION-"));
+                var settleOffsetEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-OFFSET-"));
 
                 decimal totalUnsettledNet = 0;
 
@@ -1150,6 +1436,29 @@ public class ShippingSettlementsController : ControllerBase
                         {
                             debitLine.Debit = newTotalCustCollected;
                         }
+                    }
+                }
+
+                // 2b. Adjust SETTLE-OFFSET
+                if (settleOffsetEntry != null)
+                {
+                    foreach (var uo in unsettledOrdersInGroup)
+                    {
+                        var matchingLines = settleOffsetEntry.Lines
+                            .Where(l => (l.OrderId.HasValue && l.OrderId.Value == uo.Id) || (l.Description != null && l.Description.Contains(uo.OrderNumber)))
+                            .ToList();
+
+                        foreach (var ml in matchingLines)
+                        {
+                            settleOffsetEntry.Lines.Remove(ml);
+                            _db.JournalLines.Remove(ml);
+                        }
+                    }
+
+                    if (!settleOffsetEntry.Lines.Any() || settleOffsetEntry.Lines.Sum(l => l.Debit) <= 0)
+                    {
+                        _db.JournalLines.RemoveRange(settleOffsetEntry.Lines);
+                        _db.JournalEntries.Remove(settleOffsetEntry);
                     }
                 }
 
@@ -1531,6 +1840,9 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+
+
+
     [HttpGet("historical-summary")]
     [Authorize(Roles = "Admin,SuperAdmin")]
     public async Task<IActionResult> GetHistoricalSummary()
@@ -1591,6 +1903,9 @@ public class ShippingSettlementsController : ControllerBase
             asCompanyName = asCompany?.NameAr ?? "شركة شحن AS"
         });
     }
+
+
+
 
     [HttpPost("bulk-settle-before-first")]
     [Authorize(Roles = "Admin,SuperAdmin")]
@@ -1654,6 +1969,9 @@ public class ShippingSettlementsController : ControllerBase
             message = $"تم ربط وتسوية حالة {count} طلب أونلاين مسلم بشركة ({asCompany?.NameAr ?? "AS"}) قبل تاريخ ({cutoff:yyyy-MM-dd}) بدون قيود محاسبية مكررة."
         });
     }
+
+
+
 
     [HttpPost("import-as-excel")]
     [Authorize(Roles = "Admin,SuperAdmin")]
@@ -1863,6 +2181,9 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+
+
+
     [HttpPost("import-bosta-excel")]
     [Authorize(Roles = "Admin,SuperAdmin")]
     public async Task<IActionResult> ImportBostaExcel([FromBody] ImportBostaExcelDto dto)
@@ -2062,6 +2383,9 @@ public class ShippingSettlementsController : ControllerBase
             message = $"تم بنجاح مطابقة وتحديث حالة {matchedOrderIds.Count} طلب. يمكنك الآن تحديدها وتسويتها لإنشاء القيود."
         });
     }
+
+
+
 }
 
 public class ImportAsExcelDto
@@ -2141,4 +2465,19 @@ public class ExcelRowReconcileDto
     public string? SheetStatus { get; set; }
     public decimal? CodAmount { get; set; }
     public decimal? ShippingCost { get; set; }
+}
+
+public class CustomerOffsetRequest
+{
+    public int ShippingCompanyId { get; set; }
+    public List<int> OrderIds { get; set; } = new();
+    public List<CustomerOffsetOrderOverrideDto> Orders { get; set; } = new();
+    public DateTime? SettlementDate { get; set; }
+    public string? Note { get; set; }
+}
+
+public class CustomerOffsetOrderOverrideDto
+{
+    public int OrderId { get; set; }
+    public decimal? OffsetAmount { get; set; }
 }

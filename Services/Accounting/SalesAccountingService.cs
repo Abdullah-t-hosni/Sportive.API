@@ -956,6 +956,18 @@ public class SalesAccountingService
             return;
         }
 
+        // Guard against manual Delivered updates on Bosta orders whose waybill is still Created / unconfirmed by Bosta.
+        // If Bosta actually delivers later (via Webhook or Excel settlement), DELV-CUST or SETTLE-CUST will post at that time.
+        if (company.IntegrationType == ShippingIntegrationType.Bosta &&
+            (string.IsNullOrWhiteSpace(order.BostaShipmentStatus) ||
+             order.BostaShipmentStatus.Trim().Equals("Created", StringComparison.OrdinalIgnoreCase)))
+        {
+            _logger.LogInformation(
+                "[Accounting] Skipping automatic DELV-CUST transfer for Bosta Order #{OrderNumber} because BostaShipmentStatus is '{BostaStatus}'.",
+                order.OrderNumber, order.BostaShipmentStatus ?? "null");
+            return;
+        }
+
         // 2. Ensure customer is loaded
         if (order.Customer == null && order.CustomerId > 0)
         {
