@@ -497,7 +497,7 @@ public class JournalEntriesController : ControllerBase
             // Log Audit
             var userId = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
             var userName = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
-            try { await _audit.LogChangeAsync<JournalEntry>("CreateJournalEntry", "JournalEntry", entry.Id.ToString(), null, entry, userId, userName); } catch { /* non-critical */ }
+            try { await _audit.LogChangeAsync<object>("CreateJournalEntry", "JournalEntry", entry.Id.ToString(), null, BuildAuditSnapshot(entry), userId, userName); } catch { /* non-critical */ }
 
             return CreatedAtAction(nameof(GetById), new { id = entry.Id }, new { id = entry.Id, message = "تم إنشاء القيد بنجاح." });
         } catch (InvalidOperationException ex) {
@@ -533,7 +533,7 @@ public class JournalEntriesController : ControllerBase
             // Log Audit
             var userId = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
             var userName = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
-            try { await _audit.LogChangeAsync<JournalEntry>("UpdateJournalEntry", "JournalEntry", entry.Id.ToString(), oldEntry, entry, userId, userName); } catch { /* non-critical */ }
+            try { await _audit.LogChangeAsync<object>("UpdateJournalEntry", "JournalEntry", entry.Id.ToString(), BuildAuditSnapshot(oldEntry), BuildAuditSnapshot(entry), userId, userName); } catch { /* non-critical */ }
 
             return Ok(new { id = entry.Id, message = "تم تحديث القيد بنجاح." });
         } catch (InvalidOperationException ex) {
@@ -616,7 +616,7 @@ public class JournalEntriesController : ControllerBase
                 var reversedEntry = await _db.JournalEntries.AsNoTracking().Include(e => e.Lines).FirstOrDefaultAsync(e => e.Id == id);
 
                 // Log Audit Reversal
-                await _audit.LogChangeAsync<JournalEntry>("ReverseJournalEntry", "JournalEntry", id.ToString(), oldEntry, reversedEntry, userId, userName);
+                await _audit.LogChangeAsync<object>("ReverseJournalEntry", "JournalEntry", id.ToString(), BuildAuditSnapshot(oldEntry), BuildAuditSnapshot(reversedEntry), userId, userName);
 
                 return Ok(new { message = _t.Get("Accounting.ReverseSuccessMessage") });
             } catch (Exception ex) {
@@ -694,7 +694,7 @@ public class JournalEntriesController : ControllerBase
         }
 
         // Log Audit Deletion
-        await _audit.LogChangeAsync<JournalEntry>("DeleteJournalEntry", "JournalEntry", id.ToString(), entry, null, userId, userName);
+        await _audit.LogChangeAsync<object>("DeleteJournalEntry", "JournalEntry", id.ToString(), BuildAuditSnapshot(entry), null, userId, userName);
 
         _db.JournalLines.RemoveRange(entry.Lines);
         _db.JournalEntries.Remove(entry);
@@ -707,5 +707,30 @@ public class JournalEntriesController : ControllerBase
         }
 
         return NoContent();
+    }
+
+    private static object? BuildAuditSnapshot(JournalEntry? entry)
+    {
+        if (entry == null) return null;
+        return new
+        {
+            entry.Id,
+            entry.EntryNumber,
+            entry.EntryDate,
+            entry.Description,
+            entry.Reference,
+            entry.Status,
+            Lines = entry.Lines?.Select(l => new
+            {
+                l.Id,
+                l.AccountId,
+                l.Debit,
+                l.Credit,
+                l.Description,
+                l.CustomerId,
+                l.SupplierId,
+                l.EmployeeId
+            }).ToList()
+        };
     }
 }
