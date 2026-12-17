@@ -115,21 +115,43 @@ public static class VapidConfigHelper
         }
     }
 
+    private static async Task<string> ResolveStoreTableNameAsync(AppDbContext db)
+    {
+        if (!db.Database.IsRelational()) return "StoreInfo";
+        try
+        {
+            var conn = db.Database.GetDbConnection();
+            var shouldClose = conn.State != System.Data.ConnectionState.Open;
+            if (shouldClose) await conn.OpenAsync();
+            try
+            {
+                using var tblCmd = conn.CreateCommand();
+                tblCmd.CommandText = "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) IN ('storeinfo', 'storesettings') LIMIT 1;";
+                var foundName = await tblCmd.ExecuteScalarAsync() as string;
+                if (!string.IsNullOrWhiteSpace(foundName)) return foundName;
+            }
+            finally
+            {
+                if (shouldClose) await conn.CloseAsync();
+            }
+        }
+        catch { }
+        return "StoreInfo";
+    }
+
     private static async Task EnsureVapidColumnsExistAsync(AppDbContext db, string dbKey)
     {
         if (!db.Database.IsRelational()) return;
         if (_ensuredColumnDbs.ContainsKey(dbKey)) return;
 
-        // Use TEXT (only ~20 bytes inline in InnoDB DYNAMIC) so StoreSettings never hits MySQL Error 1118 Row size too large!
+        var tableName = await ResolveStoreTableNameAsync(db);
         await ExecuteSchemaStatementsSafelyAsync(db, new[]
         {
-            "ALTER TABLE `StoreSettings` ADD COLUMN `VapidPublicKey` TEXT NULL;",
-            "ALTER TABLE `storesettings` ADD COLUMN `VapidPublicKey` TEXT NULL;",
-            "ALTER TABLE `StoreSettings` ADD COLUMN `VapidPrivateKey` TEXT NULL;",
-            "ALTER TABLE `storesettings` ADD COLUMN `VapidPrivateKey` TEXT NULL;"
+            $"ALTER TABLE `{tableName}` ADD COLUMN `VapidPublicKey` TEXT NULL;",
+            $"ALTER TABLE `{tableName}` ADD COLUMN `VapidPrivateKey` TEXT NULL;"
         });
 
-        if (await VerifyColumnsExistAsync(db, "StoreSettings", "VapidPublicKey", "VapidPrivateKey"))
+        if (await VerifyColumnsExistAsync(db, tableName, "VapidPublicKey", "VapidPrivateKey"))
         {
             _ensuredColumnDbs[dbKey] = true;
         }
@@ -310,22 +332,72 @@ public static class VapidConfigHelper
         {
             await EnsureVapidColumnsExistAsync(db, dbKey);
 
-            // Project ONLY the 2 VAPID columns on relational DBs so any unrelated missing StoreSettings column
-            // can NEVER crash Web Push key resolution or push delivery!
-            var existingKeys = await db.StoreInfo
-                .AsNoTracking()
-                .Where(x => x.StoreConfigId == 1)
-                .Select(x => new { x.StoreConfigId, x.VapidPublicKey, x.VapidPrivateKey })
-                .FirstOrDefaultAsync();
+            string? dbPub = null;
+            string? dbPriv = null;
+            var hasRow = false;
+            var tableName = await ResolveStoreTableNameAsync(db);
 
-            if (existingKeys != null && AreValidVapidKeys(existingKeys.VapidPublicKey, existingKeys.VapidPrivateKey))
+            if (db.Database.IsRelational())
             {
-                return new ResolvedVapidConfig(subject, existingKeys.VapidPublicKey!.Trim(), existingKeys.VapidPrivateKey!.Trim(), "db");
+                var conn = db.Database.GetDbConnection();
+                var shouldClose = conn.State != System.Data.ConnectionState.Open;
+                if (shouldClose) await conn.OpenAsync();
+                try
+                {
+                    using var selCmd = conn.CreateCommand();
+                    selCmd.CommandText = $"SELECT `VapidPublicKey`, `VapidPrivateKey` FROM `{tableName}` WHERE `StoreConfigId` = 1 LIMIT 1;";
+                    using var reader = await selCmd.ExecuteReaderAsync();
+                    if (await reader.ReadAsync())
+                    {
+                        hasRow = true;
+                        dbPub = reader.IsDBNull(0) ? null : reader.GetString(0);
+                        dbPriv = reader.IsDBNull(1) ? null : reader.GetString(1);
+                    }
+                }
+                finally
+                {
+                    if (shouldClose) await conn.CloseAsync();
+                }
+            }
+
+            if (hasRow && AreValidVapidKeys(dbPub, dbPriv))
+            {
+                return new ResolvedVapidConfig(subject, dbPub!.Trim(), dbPriv!.Trim(), "db");
             }
 
             var generated = VapidHelper.GenerateVapidKeys();
-            if (existingKeys != null)
+            if (hasRow && db.Database.IsRelational())
             {
+                var conn = db.Database.GetDbConnection();
+                var shouldClose = conn.State != System.Data.ConnectionState.Open;
+                if (shouldClose) await conn.OpenAsync();
+                try
+                {
+                    using var updCmd = conn.CreateCommand();
+                    updCmd.CommandText = $"UPDATE `{tableName}` SET `VapidPublicKey` = @pub, `VapidPrivateKey` = @priv WHERE `StoreConfigId` = 1;";
+                    var pPub = updCmd.CreateParameter();
+                    pPub.ParameterName = "@pub";
+                    pPub.Value = generated.PublicKey;
+                    updCmd.Parameters.Add(pPub);
+
+                    var pPriv = updCmd.CreateParameter();
+                    pPriv.ParameterName = "@priv";
+                    pPriv.Value = generated.PrivateKey;
+                    updCmd.Parameters.Add(pPriv);
+
+                    await updCmd.ExecuteNonQueryAsync();
+                }
+                finally
+                {
+                    if (shouldClose) await conn.CloseAsync();
+                }
+            }
+            else if (!hasRow)
+            {
+                var info = new StoreInfo { StoreConfigId = 1 };
+                db.StoreInfo.Add(info);
+                await db.SaveChangesAsync();
+
                 if (db.Database.IsRelational())
                 {
                     var conn = db.Database.GetDbConnection();
@@ -333,16 +405,8 @@ public static class VapidConfigHelper
                     if (shouldClose) await conn.OpenAsync();
                     try
                     {
-                        var actualTableName = "StoreSettings";
-                        using (var tblCmd = conn.CreateCommand())
-                        {
-                            tblCmd.CommandText = "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'storesettings' LIMIT 1;";
-                            var foundName = await tblCmd.ExecuteScalarAsync() as string;
-                            if (!string.IsNullOrWhiteSpace(foundName)) actualTableName = foundName;
-                        }
-
                         using var updCmd = conn.CreateCommand();
-                        updCmd.CommandText = $"UPDATE `{actualTableName}` SET `VapidPublicKey` = @pub, `VapidPrivateKey` = @priv WHERE `StoreConfigId` = 1;";
+                        updCmd.CommandText = $"UPDATE `{tableName}` SET `VapidPublicKey` = @pub, `VapidPrivateKey` = @priv WHERE `StoreConfigId` = 1;";
                         var pPub = updCmd.CreateParameter();
                         pPub.ParameterName = "@pub";
                         pPub.Value = generated.PublicKey;
@@ -360,27 +424,6 @@ public static class VapidConfigHelper
                         if (shouldClose) await conn.CloseAsync();
                     }
                 }
-                else
-                {
-                    var tracked = await db.StoreInfo.FirstOrDefaultAsync(x => x.StoreConfigId == 1);
-                    if (tracked != null)
-                    {
-                        tracked.VapidPublicKey = generated.PublicKey;
-                        tracked.VapidPrivateKey = generated.PrivateKey;
-                        await db.SaveChangesAsync();
-                    }
-                }
-            }
-            else
-            {
-                var info = new StoreInfo
-                {
-                    StoreConfigId = 1,
-                    VapidPublicKey = generated.PublicKey,
-                    VapidPrivateKey = generated.PrivateKey
-                };
-                db.StoreInfo.Add(info);
-                await db.SaveChangesAsync();
             }
 
             return new ResolvedVapidConfig(subject, generated.PublicKey, generated.PrivateKey, "db-generated");
