@@ -888,8 +888,8 @@ public class OrdersController : ControllerBase
                     null,
                     $"تعديل فاتورة / طلب #{order.OrderNumber}",
                     $"Order / Invoice Edited #{order.OrderNumber}",
-                    $"قام {actor} بتعديل الطلب/الفاتورة #{order.OrderNumber}.",
-                    $"{actor} edited order/invoice #{order.OrderNumber}.",
+                    $"قام {actor} بتعديل الطلب/الفاتورة #{order.OrderNumber} (الإجمالي بعد التعديل: {order.TotalAmount:N2} ج.م).",
+                    $"{actor} edited order/invoice #{order.OrderNumber} (New total: {order.TotalAmount:N2}).",
                     type: "Edit",
                     orderId: order.Id
                 );

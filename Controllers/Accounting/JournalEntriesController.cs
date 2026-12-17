@@ -540,12 +540,22 @@ public class JournalEntriesController : ControllerBase
                 if (notifySvc != null)
                 {
                     var actor = string.IsNullOrWhiteSpace(userName) ? "موظف" : userName;
+                    var oldTotal = oldEntry?.Lines?.Sum(l => l.Debit) ?? 0m;
+                    var newTotal = entry.Lines?.Sum(l => l.Debit) ?? 0m;
+                    var oldCount = oldEntry?.Lines?.Count ?? 0;
+                    var newCount = entry.Lines?.Count ?? 0;
+                    var detailAr = oldTotal != newTotal
+                        ? $"الإجمالي: {oldTotal:N2} ← {newTotal:N2} ج.م | السطور: {oldCount} ← {newCount}"
+                        : $"الإجمالي: {newTotal:N2} ج.م | السطور: {oldCount} ← {newCount}";
+                    var detailEn = oldTotal != newTotal
+                        ? $"Total: {oldTotal:N2} -> {newTotal:N2} | Lines: {oldCount} -> {newCount}"
+                        : $"Total: {newTotal:N2} | Lines: {oldCount} -> {newCount}";
                     await notifySvc.SendAsync(
                         null,
                         $"تعديل قيد محاسبي #{entry.EntryNumber}",
                         $"Journal Entry Edited #{entry.EntryNumber}",
-                        $"قام {actor} بتعديل القيد المحاسبي #{entry.EntryNumber}.",
-                        $"{actor} edited journal entry #{entry.EntryNumber}.",
+                        $"قام {actor} بتعديل القيد #{entry.EntryNumber} ({detailAr}).",
+                        $"{actor} edited journal entry #{entry.EntryNumber} ({detailEn}).",
                         type: "Edit"
                     );
                 }

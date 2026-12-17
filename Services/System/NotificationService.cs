@@ -538,10 +538,18 @@ public class NotificationService : INotificationService
         if (string.Equals(type, "Edit", StringComparison.OrdinalIgnoreCase))
         {
             var combined = $"{titleAr} {titleEn}";
-            if (combined.Contains("مشتريات", StringComparison.OrdinalIgnoreCase) || combined.Contains("Purchase", StringComparison.OrdinalIgnoreCase))
-                return orderId.HasValue ? $"/admin/purchases?viewId={orderId.Value}" : "/admin/purchases/invoices";
-            if (combined.Contains("قيد", StringComparison.OrdinalIgnoreCase) || combined.Contains("سند", StringComparison.OrdinalIgnoreCase) || combined.Contains("Journal", StringComparison.OrdinalIgnoreCase) || combined.Contains("Voucher", StringComparison.OrdinalIgnoreCase))
-                return "/admin/accounting";
+            if (combined.Contains("سند صرف", StringComparison.OrdinalIgnoreCase) || combined.Contains("Payment Voucher", StringComparison.OrdinalIgnoreCase))
+                return "/admin/accounting?tab=payment";
+            if (combined.Contains("سند قبض", StringComparison.OrdinalIgnoreCase) || combined.Contains("Receipt Voucher", StringComparison.OrdinalIgnoreCase))
+                return "/admin/accounting?tab=receipt";
+            if (combined.Contains("قيد", StringComparison.OrdinalIgnoreCase) || combined.Contains("Journal Entry", StringComparison.OrdinalIgnoreCase))
+                return "/admin/accounting?tab=journal";
+            if (combined.Contains("حساب", StringComparison.OrdinalIgnoreCase) || combined.Contains("Account", StringComparison.OrdinalIgnoreCase))
+                return "/admin/accounting?tab=coa";
+            if (combined.Contains("مشتريات", StringComparison.OrdinalIgnoreCase) || combined.Contains("دفعة مورد", StringComparison.OrdinalIgnoreCase) || combined.Contains("Purchase", StringComparison.OrdinalIgnoreCase))
+                return "/admin/purchases";
+            if (combined.Contains("منتج", StringComparison.OrdinalIgnoreCase) || combined.Contains("متغير", StringComparison.OrdinalIgnoreCase) || combined.Contains("سعر", StringComparison.OrdinalIgnoreCase) || combined.Contains("تكلفة", StringComparison.OrdinalIgnoreCase) || combined.Contains("Product", StringComparison.OrdinalIgnoreCase) || combined.Contains("Variant", StringComparison.OrdinalIgnoreCase))
+                return orderId.HasValue ? $"/admin/products/edit/{orderId.Value}" : "/admin/products";
             if (orderId.HasValue)
                 return $"/admin/orders?viewId={orderId.Value}";
             return "/admin/audit-logs";

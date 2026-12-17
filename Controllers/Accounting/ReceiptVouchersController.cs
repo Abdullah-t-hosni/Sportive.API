@@ -500,12 +500,24 @@ public class ReceiptVouchersController : ControllerBase
             if (notifySvc != null)
             {
                 var actor = User.FindFirstValue(ClaimTypes.Name) ?? "موظف";
+                var amtPartAr = (oldVoucher != null && oldVoucher.Amount != voucher.Amount)
+                    ? $"المبلغ: {oldVoucher.Amount:N2} ← {voucher.Amount:N2} ج.م"
+                    : $"المبلغ: {voucher.Amount:N2} ج.م";
+                var feePartAr = (oldVoucher != null && oldVoucher.FeeAmount != voucher.FeeAmount)
+                    ? $" | العمولة: {oldVoucher.FeeAmount:N2} ← {voucher.FeeAmount:N2} ج.م"
+                    : (voucher.FeeAmount > 0 ? $" | العمولة: {voucher.FeeAmount:N2} ج.م" : "");
+                var amtPartEn = (oldVoucher != null && oldVoucher.Amount != voucher.Amount)
+                    ? $"Amount: {oldVoucher.Amount:N2} -> {voucher.Amount:N2}"
+                    : $"Amount: {voucher.Amount:N2}";
+                var feePartEn = (oldVoucher != null && oldVoucher.FeeAmount != voucher.FeeAmount)
+                    ? $" | Fee: {oldVoucher.FeeAmount:N2} -> {voucher.FeeAmount:N2}"
+                    : (voucher.FeeAmount > 0 ? $" | Fee: {voucher.FeeAmount:N2}" : "");
                 await notifySvc.SendAsync(
                     null,
                     $"تعديل سند قبض #{voucher.VoucherNumber}",
                     $"Receipt Voucher Edited #{voucher.VoucherNumber}",
-                    $"قام {actor} بتعديل سند القبض #{voucher.VoucherNumber} بمبلغ {voucher.Amount:N2} ج.م.",
-                    $"{actor} edited receipt voucher #{voucher.VoucherNumber} ({voucher.Amount:N2}).",
+                    $"قام {actor} بتعديل سند القبض #{voucher.VoucherNumber} ({amtPartAr}{feePartAr}).",
+                    $"{actor} edited receipt voucher #{voucher.VoucherNumber} ({amtPartEn}{feePartEn}).",
                     type: "Edit"
                 );
             }
