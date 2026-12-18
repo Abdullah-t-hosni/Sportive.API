@@ -558,6 +558,8 @@ public class WhatsAppChatController : ControllerBase
                     PhoneHash = c.PhoneHash,
                     EmailHash = c.EmailHash,
                     OrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned),
+                    OnlineOrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Source != OrderSource.POS),
+                    PosOrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Source == OrderSource.POS),
                     TotalSpent = c.Orders
                         .Where(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned)
                         .Sum(o => (decimal?)o.TotalAmount) ?? 0m,
@@ -588,6 +590,8 @@ public class WhatsAppChatController : ControllerBase
                     PhoneHash = c.PhoneHash,
                     EmailHash = c.EmailHash,
                     OrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned),
+                    OnlineOrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Source != OrderSource.POS),
+                    PosOrdersCount = c.Orders.Count(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Source == OrderSource.POS),
                     TotalSpent = c.Orders
                         .Where(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned)
                         .Sum(o => (decimal?)o.TotalAmount) ?? 0m,
@@ -745,6 +749,8 @@ public class WhatsAppChatController : ControllerBase
                 customerName = displayName,
                 customerId = cust?.Id,
                 ordersCount = cust?.OrdersCount ?? 0,
+                onlineOrdersCount = cust?.OnlineOrdersCount ?? 0,
+                posOrdersCount = cust?.PosOrdersCount ?? 0,
                 totalSpent = cust?.TotalSpent ?? 0m,
                 city = cust?.City,
                 unreadCount = b.UnreadCount,
@@ -805,6 +811,8 @@ public class WhatsAppChatController : ControllerBase
         public string? PhoneHash { get; set; }
         public string? EmailHash { get; set; }
         public int OrdersCount { get; set; }
+        public int OnlineOrdersCount { get; set; }
+        public int PosOrdersCount { get; set; }
         public decimal TotalSpent { get; set; }
         public string? City { get; set; }
     }
@@ -830,7 +838,10 @@ public class WhatsAppChatController : ControllerBase
                 assignedToUserId = meta?.AssignedToUserId,
                 assignedToName = meta?.AssignedToName,
                 ordersCount = 0,
+                onlineOrdersCount = 0,
+                posOrdersCount = 0,
                 totalSpent = 0m,
+                addresses = Array.Empty<object>(),
                 recentOrders = Array.Empty<object>()
             });
         }
@@ -847,6 +858,7 @@ public class WhatsAppChatController : ControllerBase
                 id = o.Id,
                 orderNumber = o.OrderNumber,
                 status = o.Status.ToString(),
+                source = o.Source.ToString(),
                 fulfillmentType = o.FulfillmentType.ToString(),
                 paymentMethod = o.PaymentMethod.ToString(),
                 totalAmount = o.TotalAmount,
@@ -875,12 +887,27 @@ public class WhatsAppChatController : ControllerBase
             phone = cust.Phone ?? localPhone,
             email = cust.Email,
             city = defaultAddress?.City,
+            district = defaultAddress?.District,
+            street = defaultAddress?.Street,
             address = fullAddress,
+            addresses = cust.Addresses
+                .OrderByDescending(a => a.IsDefault)
+                .Select(a => new
+                {
+                    id = a.Id,
+                    titleAr = a.TitleAr,
+                    city = a.City,
+                    district = a.District,
+                    street = a.Street,
+                    isDefault = a.IsDefault
+                }).ToList(),
             notes = !string.IsNullOrWhiteSpace(cust.Notes) ? cust.Notes : meta?.Notes,
             statusTag = meta?.StatusTag,
             assignedToUserId = meta?.AssignedToUserId,
             assignedToName = meta?.AssignedToName,
             ordersCount = validOrders.Count,
+            onlineOrdersCount = validOrders.Count(o => o.Source != OrderSource.POS),
+            posOrdersCount = validOrders.Count(o => o.Source == OrderSource.POS),
             totalSpent = validOrders.Sum(o => o.TotalAmount),
             recentOrders = orders
         });
