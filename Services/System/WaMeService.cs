@@ -55,10 +55,23 @@ public class WaMeService : IWaMeService
         var shippingVal = order.DeliveryFee;
         var totalVal = order.TotalAmount;
         var paidVal = Math.Min(totalVal, Math.Max(0m, order.PaidAmount));
+        if (order.PaymentStatus == PaymentStatus.Paid && paidVal <= 0.01m && totalVal > 0.01m)
+        {
+            paidVal = totalVal;
+        }
         var remainingVal = Math.Max(0m, Math.Round(totalVal - paidVal, 2));
-        var remainingPart = (paidVal > 0.01m && remainingVal > 0.01m)
-            ? $"💵 المدفوع مسبقاً: *{FormatMoney(paidVal)}*\n📌 المتبقي عند الاستلام: *{FormatMoney(remainingVal)}*\n"
-            : "";
+        bool isFullyPaid = totalVal > 0.01m && (order.PaymentStatus == PaymentStatus.Paid || (paidVal > 0.01m && remainingVal <= 0.01m));
+        bool isPartiallyPaid = totalVal > 0.01m && !isFullyPaid && paidVal > 0.01m && remainingVal > 0.01m;
+        var methodLabel = PaymentMethodLabel(order.PaymentMethod);
+        var paymentStatusLabel = isFullyPaid
+            ? $"مدفوع بالكامل ({methodLabel})"
+            : (isPartiallyPaid ? $"مدفوع جزئياً ({FormatMoney(paidVal)})" : methodLabel);
+        var paymentStatusPart = isFullyPaid
+            ? $"✅ *حالة الدفع:* مدفوع بالكامل ({methodLabel})\n📌 *المتبقي للدفع عند الاستلام:* *0 ج.م*\n"
+            : (isPartiallyPaid
+                ? $"💵 *المدفوع مسبقاً:* *{FormatMoney(paidVal)}* ({methodLabel})\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remainingVal)}*\n"
+                : "");
+        var remainingPart = paymentStatusPart;
 
         var discountPart = totalDiscountVal > 0
             ? $"🎁 {_t.Get("WhatsApp.Discount")}: *{FormatMoney(totalDiscountVal)}*\n"
@@ -109,6 +122,8 @@ public class WaMeService : IWaMeService
             .Replace("{paidAmount}", FormatMoney(paidVal))
             .Replace("{remainingAmount}", FormatMoney(remainingVal))
             .Replace("{remainingPart}", remainingPart)
+            .Replace("{paymentStatusPart}", paymentStatusPart)
+            .Replace("{paymentStatus}", paymentStatusLabel)
             .Replace("{paymentMethod}", PaymentMethodLabel(order.PaymentMethod))
             .Replace("{fulfillmentType}", FulfillmentLabel(order.FulfillmentType))
             .Replace("{storeUrl}", StoreUrl)
@@ -130,10 +145,27 @@ public class WaMeService : IWaMeService
             }
         }
 
-        if (paidVal > 0.01m && remainingVal > 0.01m &&
-            !template.Contains("{remainingAmount}") && !template.Contains("{remainingPart}"))
+        if (isFullyPaid || isPartiallyPaid)
         {
-            result = $"{result.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidVal)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remainingVal)}*";
+            result = result
+                .Replace("💰 *إجمالي المطلوب:", "💰 *إجمالي الفاتورة:")
+                .Replace("إجمالي المطلوب:", "إجمالي الفاتورة:");
+        }
+
+        if (!string.IsNullOrEmpty(paymentStatusPart) &&
+            !template.Contains("{remainingAmount}") && !template.Contains("{remainingPart}") &&
+            !template.Contains("{paymentStatusPart}") && !template.Contains("{paymentStatus}"))
+        {
+            var paymentBlock = paymentStatusPart.TrimEnd();
+            var match = System.Text.RegularExpressions.Regex.Match(result, @"(?im)^([^\n]*(?:إجمالي الفاتورة|الإجمالي)[^\n]*)$");
+            if (match.Success)
+            {
+                result = result.Insert(match.Index + match.Length, "\n" + paymentBlock);
+            }
+            else
+            {
+                result = $"{result.TrimEnd()}\n\n{paymentBlock}";
+            }
         }
 
         result = result.Replace("ج.م ج.م", "ج.م").Replace("EGP EGP", "EGP");
@@ -194,10 +226,15 @@ public class WaMeService : IWaMeService
             );
 
             var paidFallback = Math.Min(order.TotalAmount, Math.Max(0m, order.PaidAmount));
+            if (order.PaymentStatus == PaymentStatus.Paid && paidFallback <= 0.01m && order.TotalAmount > 0.01m) paidFallback = order.TotalAmount;
             var remFallback = Math.Max(0m, Math.Round(order.TotalAmount - paidFallback, 2));
-            if (paidFallback > 0.01m && remFallback > 0.01m)
+            if (order.TotalAmount > 0.01m && (order.PaymentStatus == PaymentStatus.Paid || (paidFallback > 0.01m && remFallback <= 0.01m)))
             {
-                message = $"{message.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
+                message = $"{message.TrimEnd()}\n\n✅ *حالة الدفع:* مدفوع بالكامل ({PaymentMethodLabel(order.PaymentMethod)})\n📌 *المتبقي للدفع عند الاستلام:* *0 ج.م*";
+            }
+            else if (paidFallback > 0.01m && remFallback > 0.01m)
+            {
+                message = $"{message.TrimEnd()}\n\n💵 *المدفوع مسبقاً:* *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
             }
         }
 
@@ -225,10 +262,15 @@ public class WaMeService : IWaMeService
             );
 
             var paidFallback = Math.Min(order.TotalAmount, Math.Max(0m, order.PaidAmount));
+            if (order.PaymentStatus == PaymentStatus.Paid && paidFallback <= 0.01m && order.TotalAmount > 0.01m) paidFallback = order.TotalAmount;
             var remFallback = Math.Max(0m, Math.Round(order.TotalAmount - paidFallback, 2));
-            if (paidFallback > 0.01m && remFallback > 0.01m)
+            if (order.TotalAmount > 0.01m && (order.PaymentStatus == PaymentStatus.Paid || (paidFallback > 0.01m && remFallback <= 0.01m)))
             {
-                message = $"{message.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
+                message = $"{message.TrimEnd()}\n\n✅ *حالة الدفع:* مدفوع بالكامل ({PaymentMethodLabel(order.PaymentMethod)})\n📌 *المتبقي للدفع عند الاستلام:* *0 ج.م*";
+            }
+            else if (paidFallback > 0.01m && remFallback > 0.01m)
+            {
+                message = $"{message.TrimEnd()}\n\n💵 *المدفوع مسبقاً:* *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
             }
         }
 
@@ -343,6 +385,7 @@ public class WaMeService : IWaMeService
         PaymentMethod.CreditCard      => _t.Get("WhatsApp.Payment.CreditCard"),
         PaymentMethod.Vodafone        => _t.Get("WhatsApp.Payment.Vodafone"),
         PaymentMethod.InstaPay        => _t.Get("WhatsApp.Payment.InstaPay"),
+        PaymentMethod.Bank            => "تحويل بنكي",
         PaymentMethod.CustomerBalance => _t.Get("WhatsApp.Payment.CustomerBalance"),
         _                             => method.ToString()
     };
