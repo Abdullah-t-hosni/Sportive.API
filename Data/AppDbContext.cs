@@ -841,6 +841,7 @@ public class AppDbContext : IdentityDbContext<AppUser>
         });
         builder.Entity<WhatsAppMessage>(e => {
             e.HasIndex(x => x.Timestamp);
+            e.HasIndex(x => new { x.Phone, x.Timestamp });
             e.HasIndex(x => new { x.FromMe, x.IsRead });
         });
         builder.Entity<InternalChatMember>(e => {

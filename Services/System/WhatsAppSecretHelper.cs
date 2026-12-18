@@ -1,0 +1,214 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Sportive.API.Data;
+using Sportive.API.Interfaces;
+using Sportive.API.Models;
+
+namespace Sportive.API.Services;
+
+/// <summary>
+/// Shared helper for WhatsApp gateway secret validation, phone normalization, and staff authorization.
+/// </summary>
+public static class WhatsAppSecretHelper
+{
+    public const string DefaultFallbackSecret = "sportive_wa_secret_2026";
+    public const string DefaultStoreGatewayUrl = "https://sportive-frontend-production.up.railway.app";
+    public const string DefaultPosGatewayUrl = "https://sportive-frontend-production-65ac.up.railway.app";
+
+    private static readonly Regex NonDigitsRegex = new(@"\D", RegexOptions.Compiled);
+
+    public static string GenerateOrderShareHash(string orderNumber)
+    {
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes("SportiveSecretInvoiceSaltKey2026"));
+        var hashBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes($"invoice-{orderNumber}"));
+        return Convert.ToHexString(hashBytes).ToLowerInvariant()[..10];
+    }
+
+    public static string ResolveApiSecret(IConfiguration? config)
+    {
+        var configured = config?["WhatsApp:ApiSecret"]
+            ?? config?["WhatsApp__ApiSecret"]
+            ?? Environment.GetEnvironmentVariable("WHATSAPP_API_SECRET")
+            ?? Environment.GetEnvironmentVariable("API_SECRET");
+
+        return string.IsNullOrWhiteSpace(configured) ? DefaultFallbackSecret : configured.Trim();
+    }
+
+    public static bool SecretsMatch(string? candidate, string expected)
+    {
+        if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(expected))
+            return false;
+
+        var candHash = SHA256.HashData(Encoding.UTF8.GetBytes(candidate.Trim()));
+        var expHash = SHA256.HashData(Encoding.UTF8.GetBytes(expected.Trim()));
+        return CryptographicOperations.FixedTimeEquals(candHash, expHash);
+    }
+
+    public static bool HasValidGatewaySecret(HttpRequest request, IConfiguration? config, JsonElement? jsonBody = null)
+    {
+        var expected = ResolveApiSecret(config);
+
+        if (request.Headers.TryGetValue("X-WhatsApp-Secret", out var headerVal) &&
+            SecretsMatch(headerVal.ToString(), expected))
+            return true;
+
+        if (request.Query.TryGetValue("secret", out var queryVal) &&
+            SecretsMatch(queryVal.ToString(), expected))
+            return true;
+
+        if (request.Query.TryGetValue("hub.verify_token", out var hubToken) &&
+            SecretsMatch(hubToken.ToString(), expected))
+            return true;
+
+        if (jsonBody.HasValue && jsonBody.Value.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in jsonBody.Value.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "secret", StringComparison.OrdinalIgnoreCase) &&
+                    prop.Value.ValueKind == JsonValueKind.String &&
+                    SecretsMatch(prop.Value.GetString(), expected))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public static async Task<bool> IsAuthorizedStaffAsync(HttpContext httpContext, params string[] modules)
+    {
+        var user = httpContext.User;
+        if (user?.Identity?.IsAuthenticated != true)
+            return false;
+
+        if (user.IsInRole(AppRoles.SuperAdmin) || user.IsInRole(AppRoles.Admin) || user.IsInRole(AppRoles.Manager))
+            return true;
+
+        var userId = user.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrEmpty(userId))
+            return false;
+
+        var permissions = httpContext.RequestServices.GetService<IPermissionService>();
+        if (permissions == null)
+            return false;
+
+        if (modules.Length > 0 && await permissions.CanViewAsync(userId, modules))
+            return true;
+
+        return false;
+    }
+
+    public static string NormalizeDigits(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone))
+            return string.Empty;
+
+        // Remove @s.whatsapp.net / @lid / device suffix :0 etc.
+        var atIdx = phone.IndexOf('@');
+        var raw = atIdx >= 0 ? phone[..atIdx] : phone;
+        var colonIdx = raw.IndexOf(':');
+        if (colonIdx >= 0) raw = raw[..colonIdx];
+
+        // Convert Arabic-Indic / Persian digits to ASCII
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (ch >= '٠' && ch <= '٩') sb.Append((char)('0' + (ch - '٠')));
+            else if (ch >= '۰' && ch <= '۹') sb.Append((char)('0' + (ch - '۰')));
+            else sb.Append(ch);
+        }
+
+        return NonDigitsRegex.Replace(sb.ToString(), string.Empty).Trim();
+    }
+
+    public static (string localPhone, string intlPhone, string rawDigits) NormalizeEgyptianPhoneVariants(string? phone)
+    {
+        var digits = NormalizeDigits(phone);
+        if (string.IsNullOrEmpty(digits))
+            return (string.Empty, string.Empty, string.Empty);
+
+        // Preserve WhatsApp LID keys (> 13 digits not starting with 20 or 0020)
+        if (digits.Length > 13 && !digits.StartsWith("20") && !digits.StartsWith("0020"))
+            return (digits, digits, digits);
+
+        string local = digits;
+        if (digits.StartsWith("0020") && digits.Length == 14)
+            local = "0" + digits[4..];
+        else if (digits.StartsWith("20") && digits.Length == 12)
+            local = "0" + digits[2..];
+        else if (digits.StartsWith("1") && digits.Length == 10)
+            local = "0" + digits;
+
+        string intl = local.StartsWith("01") && local.Length == 11
+            ? "2" + local
+            : (local.StartsWith("20") ? local : (local.StartsWith("1") && local.Length == 10 ? "20" + local : digits));
+
+        return (local, intl, digits);
+    }
+
+    public static async Task<string> ResolveGatewayUrlAsync(AppDbContext db, IConfiguration? config, string sessionType, string? requestedOverride = null)
+    {
+        var isPos = string.Equals(sessionType, "pos", StringComparison.OrdinalIgnoreCase);
+        var defaultUrl = isPos ? DefaultPosGatewayUrl : DefaultStoreGatewayUrl;
+
+        var settings = await db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
+        var configuredUrl = isPos ? settings?.WhatsAppPosGatewayUrl : settings?.WhatsAppStoreGatewayUrl;
+
+        if (!string.IsNullOrWhiteSpace(requestedOverride) && IsAllowedGatewayUrl(requestedOverride, configuredUrl))
+            return requestedOverride.Trim().TrimEnd('/');
+
+        if (!string.IsNullOrWhiteSpace(configuredUrl) && Uri.TryCreate(configuredUrl.Trim(), UriKind.Absolute, out _))
+            return configuredUrl.Trim().TrimEnd('/');
+
+        var appSettingUrl = isPos ? config?["WhatsApp:PosServiceUrl"] : config?["WhatsApp:ServiceUrl"];
+        if (!string.IsNullOrWhiteSpace(appSettingUrl))
+            return appSettingUrl.Trim().TrimEnd('/');
+
+        return defaultUrl;
+    }
+
+    public static string ResolveAbsoluteMediaUrl(string? mediaUrl, string gatewayBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(mediaUrl))
+            return string.Empty;
+
+        var trimmed = mediaUrl.Trim();
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        var pathPart = trimmed.StartsWith('/') ? trimmed : "/" + trimmed;
+        return $"{gatewayBaseUrl.TrimEnd('/')}{pathPart}";
+    }
+
+    private static bool IsAllowedGatewayUrl(string candidate, string? configuredUrl)
+    {
+        if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Allow Railway gateway subdomains or exact host matching stored settings
+        if (uri.Host.EndsWith(".up.railway.app", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(configuredUrl) &&
+            Uri.TryCreate(configuredUrl.Trim(), UriKind.Absolute, out var cfgUri) &&
+            string.Equals(uri.Host, cfgUri.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+}

@@ -75,6 +75,13 @@ public class WaMeService : IWaMeService
         var trackingPart = string.IsNullOrEmpty(tracking) ? "" : $"📍 {_t.Get("WhatsApp.TrackingCode")}: *{tracking}*\n";
         var storeBrandName = _db.StoreInfo.AsNoTracking().FirstOrDefault(s => s.StoreConfigId == 1)?.StoreBrandName ?? "Sportive";
 
+        var shareHash = !string.IsNullOrWhiteSpace(order.OrderNumber)
+            ? WhatsAppSecretHelper.GenerateOrderShareHash(order.OrderNumber)
+            : string.Empty;
+        var invoiceLink = !string.IsNullOrWhiteSpace(shareHash)
+            ? $"{StoreUrl.TrimEnd('/')}/invoice/{order.OrderNumber}?hash={shareHash}"
+            : $"{StoreUrl.TrimEnd('/')}/invoice/{order.OrderNumber}";
+
         var result = template
             .Replace("{customerName}", customerName)
             .Replace("{customerFirstName}", customerFirstName)
@@ -99,7 +106,7 @@ public class WaMeService : IWaMeService
             .Replace("{storeUrl}", StoreUrl)
             .Replace("{storePhone}", StorePhone)
             .Replace("{storeAddress}", address)
-            .Replace("{invoiceUrl}", $"{StoreUrl}/invoice/{order.OrderNumber}")
+            .Replace("{invoiceUrl}", invoiceLink)
             .Replace("{trackingPart}", trackingPart)
             .Replace("{trackingCode}", tracking ?? "");
 

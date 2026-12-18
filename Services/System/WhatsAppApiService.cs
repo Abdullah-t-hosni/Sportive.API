@@ -62,23 +62,10 @@ public class WhatsAppApiService : IWhatsAppApiService
             var db = scope.ServiceProvider.GetRequiredService<Sportive.API.Data.AppDbContext>();
             var storeSettings = await db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
 
-            // 🎯 DIRECT & STRICT: Read whatever URL is saved in Store Settings UI
-            var serviceUrl = isPos 
-                ? storeSettings?.WhatsAppPosGatewayUrl 
-                : storeSettings?.WhatsAppStoreGatewayUrl;
-
-            if (string.IsNullOrWhiteSpace(serviceUrl))
-            {
-                serviceUrl = _config["WhatsApp:ServiceUrl"];
-            }
-
-            if (string.IsNullOrWhiteSpace(serviceUrl))
-            {
-                serviceUrl = "https://sportive-frontend-production-65ac.up.railway.app";
-            }
+            var serviceUrl = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(db, _config, isPos ? "pos" : "store");
 
             var targetUri = $"{serviceUrl.TrimEnd('/')}/send";
-            var apiSecret = _config["WhatsApp:ApiSecret"];
+            var apiSecret = WhatsAppSecretHelper.ResolveApiSecret(_config);
 
             // 🔄 Retry loop: 2 attempts with 2s delay and bounded 20s timeout per attempt
             for (int attempt = 1; attempt <= 2; attempt++)
@@ -91,7 +78,7 @@ public class WhatsAppApiService : IWhatsAppApiService
                         phone = formattedPhone,
                         message = messageText,
                         session = targetSession,
-                        secret = string.IsNullOrWhiteSpace(apiSecret) ? null : apiSecret
+                        secret = apiSecret
                     };
 
                     _logger.LogInformation("[WhatsApp Attempt {Attempt}/2] Sending message via Gateway {Url} ({Session}) to {Phone}", attempt, targetUri, targetSession, formattedPhone);
@@ -99,6 +86,7 @@ public class WhatsAppApiService : IWhatsAppApiService
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
                     using var request = new HttpRequestMessage(HttpMethod.Post, targetUri);
                     request.Headers.Add("x-session-id", targetSession);
+                    request.Headers.Add("x-whatsapp-secret", apiSecret);
                     request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
                     var response = await _httpClient.SendAsync(request, cts.Token);

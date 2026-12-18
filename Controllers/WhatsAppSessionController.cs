@@ -1,28 +1,53 @@
 using System;
 using System.Data;
 using System.Data.Common;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Sportive.API.Data;
+using Sportive.API.Models;
+using Sportive.API.Services;
 
 namespace Sportive.API.Controllers;
 
 [ApiController]
 [Route("api/whatsapp/session")]
-[AllowAnonymous]
 public class WhatsAppSessionController : ControllerBase
 {
     private readonly AppDbContext _db;
+    private readonly IConfiguration _config;
     private readonly ILogger<WhatsAppSessionController> _logger;
+    private static readonly Regex ValidKeyRegex = new(@"^[a-z0-9_-]{1,50}$", RegexOptions.Compiled);
     private static volatile bool _schemaEnsured = false;
 
-    public WhatsAppSessionController(AppDbContext db, ILogger<WhatsAppSessionController> logger)
+    public WhatsAppSessionController(AppDbContext db, IConfiguration config, ILogger<WhatsAppSessionController> logger)
     {
         _db = db;
+        _config = config;
         _logger = logger;
+    }
+
+    private async Task<bool> IsAuthorizedRequestAsync()
+    {
+        if (WhatsAppSecretHelper.HasValidGatewaySecret(Request, _config))
+            return true;
+
+        return await WhatsAppSecretHelper.IsAuthorizedStaffAsync(
+            HttpContext,
+            ModuleKeys.Settings,
+            ModuleKeys.OnlineWhatsapp,
+            ModuleKeys.OnlineStore,
+            ModuleKeys.Pos);
+    }
+
+    private static bool TryNormalizeKey(string? rawKey, out string cleanKey)
+    {
+        cleanKey = (rawKey ?? "pos").Trim().ToLowerInvariant();
+        return ValidKeyRegex.IsMatch(cleanKey);
     }
 
     private async Task EnsureSessionTableAsync(DbConnection conn)
@@ -69,9 +94,13 @@ public class WhatsAppSessionController : ControllerBase
     [HttpGet("{key}")]
     public async Task<IActionResult> GetSession(string key)
     {
+        if (!await IsAuthorizedRequestAsync())
+            return Unauthorized(new { error = "Unauthorized session access" });
+        if (!TryNormalizeKey(key, out var cleanKey))
+            return BadRequest(new { error = "Invalid session key" });
+
         try
         {
-            var cleanKey = (key ?? "pos").Trim().ToLower();
             var conn = _db.Database.GetDbConnection();
             if (conn.State != ConnectionState.Open)
             {
@@ -125,9 +154,13 @@ public class WhatsAppSessionController : ControllerBase
     [HttpPost("{key}")]
     public async Task<IActionResult> SaveSession(string key, [FromBody] SaveSessionRequest request)
     {
+        if (!await IsAuthorizedRequestAsync())
+            return Unauthorized(new { error = "Unauthorized session update" });
+        if (!TryNormalizeKey(key, out var cleanKey))
+            return BadRequest(new { error = "Invalid session key" });
+
         try
         {
-            var cleanKey = (key ?? "pos").Trim().ToLower();
             if (string.IsNullOrWhiteSpace(request?.Data) && string.IsNullOrWhiteSpace(request?.LidMap))
             {
                 return BadRequest(new { error = "Payload cannot be empty" });
@@ -183,9 +216,13 @@ public class WhatsAppSessionController : ControllerBase
     [HttpDelete("{key}")]
     public async Task<IActionResult> DeleteSession(string key)
     {
+        if (!await IsAuthorizedRequestAsync())
+            return Unauthorized(new { error = "Unauthorized session delete" });
+        if (!TryNormalizeKey(key, out var cleanKey))
+            return BadRequest(new { error = "Invalid session key" });
+
         try
         {
-            var cleanKey = (key ?? "pos").Trim().ToLower();
             var conn = _db.Database.GetDbConnection();
             if (conn.State != ConnectionState.Open)
             {

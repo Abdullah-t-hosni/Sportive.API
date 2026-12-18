@@ -7,13 +7,16 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Sportive.API.Attributes;
 using Sportive.API.Data;
 using Sportive.API.Hubs;
+using Sportive.API.Interfaces;
 using Sportive.API.Models;
+using Sportive.API.Models.System;
 using Sportive.API.Services;
 using Sportive.API.Utils;
-using Sportive.API.Models.System;
 namespace Sportive.API.Controllers.Webhooks;
 
 [ApiController]
@@ -21,33 +24,47 @@ namespace Sportive.API.Controllers.Webhooks;
 [Route("api/whatsapp/webhook")]
 [Route("webhooks/whatsapp")]
 [Route("whatsapp/webhook")]
-[AllowAnonymous]
 public class WhatsAppWebhookController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly INotificationService _notificationService;
     private readonly IHubContext<NotificationHub> _hubContext;
+    private readonly ITenantContext _tenantContext;
+    private readonly IConfiguration _config;
     private readonly ILogger<WhatsAppWebhookController> _logger;
 
     public WhatsAppWebhookController(
         AppDbContext db,
         INotificationService notificationService,
         IHubContext<NotificationHub> hubContext,
+        ITenantContext tenantContext,
+        IConfiguration config,
         ILogger<WhatsAppWebhookController> logger)
     {
         _db = db;
         _notificationService = notificationService;
         _hubContext = hubContext;
+        _tenantContext = tenantContext;
+        _config = config;
         _logger = logger;
     }
+
+    private string GetPrefix() => _tenantContext.CurrentTenant?.Slug?.ToLowerInvariant() ?? "global";
 
     /// <summary>
     /// Verification endpoint for Webhook Setup
     /// GET /api/webhooks/whatsapp
     /// </summary>
     [HttpGet]
-    public IActionResult VerifyWebhook([FromQuery(Name = "hub.challenge")] string? challenge)
+    [AllowAnonymous]
+    public async Task<IActionResult> VerifyWebhook([FromQuery(Name = "hub.challenge")] string? challenge)
     {
+        if (!WhatsAppSecretHelper.HasValidGatewaySecret(Request, _config) &&
+            !await WhatsAppSecretHelper.IsAuthorizedStaffAsync(HttpContext, ModuleKeys.OnlineWhatsapp, ModuleKeys.Settings))
+        {
+            return Unauthorized(new { status = "error", message = "Unauthorized webhook verification" });
+        }
+
         if (!string.IsNullOrEmpty(challenge))
         {
             return Ok(challenge);
@@ -60,10 +77,23 @@ public class WhatsAppWebhookController : ControllerBase
     /// POST /api/webhooks/whatsapp
     /// </summary>
     [HttpPost]
+    [AllowAnonymous]
     public async Task<IActionResult> HandleIncomingMessage([FromBody] JsonElement payload)
     {
         try
         {
+            if (!WhatsAppSecretHelper.HasValidGatewaySecret(Request, _config, payload) &&
+                !await WhatsAppSecretHelper.IsAuthorizedStaffAsync(
+                    HttpContext,
+                    ModuleKeys.OnlineWhatsapp,
+                    ModuleKeys.OnlineOrders,
+                    ModuleKeys.Orders,
+                    ModuleKeys.Pos,
+                    ModuleKeys.Settings))
+            {
+                return Unauthorized(new { status = "error", message = "Unauthorized webhook payload" });
+            }
+
             _logger.LogDebug("Received WhatsApp Webhook payload");
 
             string? phone = ExtractPhone(payload);
@@ -76,20 +106,7 @@ public class WhatsAppWebhookController : ControllerBase
                 return BadRequest(new { status = "error", message = "Missing phone number and message content" });
             }
 
-            // Clean up phone number (remove @s.whatsapp.net, +, spaces)
-            var rawDigits = Regex.Replace(phone ?? string.Empty, @"[@a-zA-Z\.\+_\s-]", "").Trim();
-
-            // Normalize to local Egyptian format (01XXXXXXXXX = 11 digits)
-            string cleanPhone = rawDigits;
-            if (rawDigits.StartsWith("0020") && rawDigits.Length == 14)
-                cleanPhone = "0" + rawDigits.Substring(4);
-            else if (rawDigits.StartsWith("20") && rawDigits.Length == 12)
-                cleanPhone = "0" + rawDigits.Substring(2);
-            else if (!rawDigits.StartsWith("0") && rawDigits.Length == 10)
-                cleanPhone = "0" + rawDigits;
-
-            // Also keep international format for customer lookup
-            string intlPhone = cleanPhone.StartsWith("0") ? "2" + cleanPhone : "20" + cleanPhone;
+            var (cleanPhone, intlPhone, rawDigits) = WhatsAppSecretHelper.NormalizeEgyptianPhoneVariants(phone);
 
             // Look up customer in database by phone or hash (try both local and intl)
             Customer? customer = null;
@@ -135,10 +152,27 @@ public class WhatsAppWebhookController : ControllerBase
                 );
             }
 
-            // Extract optional fields from payload (mediaUrl, mediaType, fileName, timestamp)
-            string? mediaUrl = GetPropCaseInsensitive(payload, "mediaUrl", "media_url");
+            // Extract optional fields from payload (mediaUrl, mediaType, fileName, timestamp, gatewayType)
+            string? rawMediaUrl = GetPropCaseInsensitive(payload, "mediaUrl", "media_url");
             string? mediaType = GetPropCaseInsensitive(payload, "mediaType", "media_type");
             string? fileName = GetPropCaseInsensitive(payload, "fileName", "file_name");
+            string gatewayType = GetPropCaseInsensitive(payload, "gatewayType", "session") ?? "store";
+
+            string? mediaUrl = null;
+            if (!string.IsNullOrWhiteSpace(rawMediaUrl))
+            {
+                if (rawMediaUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    rawMediaUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                    rawMediaUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    mediaUrl = rawMediaUrl.Trim();
+                }
+                else
+                {
+                    var gwBase = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, gatewayType);
+                    mediaUrl = WhatsAppSecretHelper.ResolveAbsoluteMediaUrl(rawMediaUrl, gwBase);
+                }
+            }
 
             // Handle timestamp: if it's Unix seconds (~10 digits), convert to ms
             long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -149,18 +183,19 @@ public class WhatsAppWebhookController : ControllerBase
                 timestamp = tsRaw < 20_000_000_000L ? tsRaw * 1000L : tsRaw;
             }
 
-            // Save message to persistent storage (Database) — skip duplicates
-            // Check both local and international phone formats to prevent cross-format duplicates
-            var isDuplicate = await _db.WhatsAppMessages
-                .AnyAsync(m => (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
+            // Save message to persistent storage (Database) — skip duplicates (backfill media if missing)
+            var existingMsg = await _db.WhatsAppMessages
+                .OrderByDescending(m => m.Timestamp)
+                .FirstOrDefaultAsync(m => (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
                             && m.Text == displayMsg && m.FromMe == fromMe
-                            && Math.Abs(m.Timestamp - timestamp) < 10000); // within 10 seconds
+                            && Math.Abs(m.Timestamp - timestamp) < 15000);
 
-            if (!isDuplicate)
+            Guid messageId;
+            if (existingMsg == null)
             {
                 var waMessage = new WhatsAppMessage
                 {
-                    Phone = cleanPhone ?? string.Empty, // Always store as local format
+                    Phone = cleanPhone ?? string.Empty, // Always store as normalized phone or LID
                     CustomerName = displayName,
                     Text = displayMsg,
                     FromMe = fromMe,
@@ -173,17 +208,34 @@ public class WhatsAppWebhookController : ControllerBase
                 };
                 _db.WhatsAppMessages.Add(waMessage);
                 await _db.SaveChangesAsync();
+                messageId = waMessage.Id;
+            }
+            else
+            {
+                messageId = existingMsg.Id;
+                if (string.IsNullOrWhiteSpace(existingMsg.MediaUrl) && !string.IsNullOrWhiteSpace(mediaUrl))
+                {
+                    existingMsg.MediaUrl = mediaUrl;
+                    existingMsg.MediaType = mediaType ?? existingMsg.MediaType;
+                    existingMsg.FileName = fileName ?? existingMsg.FileName;
+                    await _db.SaveChangesAsync();
+                }
             }
 
-
-            // Broadcast real-time WhatsApp message event to connected SignalR clients (both incoming & outgoing)
-            await _hubContext.Clients.All.SendAsync("ReceiveWhatsAppMessage", new
+            // Broadcast real-time WhatsApp message event ONLY to authorized staff/admin SignalR group
+            var prefix = GetPrefix();
+            await _hubContext.Clients.Group($"{prefix}_Admin").SendAsync("ReceiveWhatsAppMessage", new
             {
+                id = messageId.ToString(),
                 phone = cleanPhone,
                 customerName = displayName,
                 text = displayMsg,
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                timestamp = timestamp,
                 fromMe = fromMe,
+                mediaUrl = mediaUrl,
+                mediaType = mediaType,
+                fileName = fileName,
+                gatewayType = gatewayType,
                 link = chatLink
             });
 
@@ -299,10 +351,11 @@ public class WhatsAppWebhookController : ControllerBase
     }
 
     /// <summary>
-    /// Test endpoint to trigger a WhatsApp incoming message notification
+    /// Test endpoint to trigger a WhatsApp incoming message notification (Staff/Admin only)
     /// POST /api/webhooks/whatsapp/test
     /// </summary>
     [HttpPost("test")]
+    [RequirePermission(ModuleKeys.OnlineWhatsapp + "," + ModuleKeys.Settings)]
     public async Task<IActionResult> TestWhatsAppNotification([FromBody] TestNotificationRequest request)
     {
         var cleanPhone = Regex.Replace(request.Phone ?? "01000000000", @"[@a-zA-Z\.\+_\s-]", "");
@@ -324,7 +377,7 @@ public class WhatsAppWebhookController : ControllerBase
             link: chatLink
         );
 
-        await _hubContext.Clients.All.SendAsync("ReceiveWhatsAppMessage", new
+        await _hubContext.Clients.Group($"{GetPrefix()}_Admin").SendAsync("ReceiveWhatsAppMessage", new
         {
             phone = cleanPhone,
             customerName = customerName,

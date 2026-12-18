@@ -38,11 +38,8 @@ public class NotificationHub : Hub
             await Groups.AddToGroupAsync(connectionId, $"global_{userId}");
         }
 
-        // Admin / Staff print group
-        bool isAdminOrStaff = Context.User?.IsInRole("Admin") == true 
-            || Context.User?.IsInRole("SuperAdmin") == true 
-            || Context.User?.IsInRole("Manager") == true 
-            || Context.User?.IsInRole("Cashier") == true;
+        // Admin / Staff group (never include regular storefront customers)
+        bool isAdminOrStaff = AppRoles.StaffRoles.Any(r => Context.User?.IsInRole(r) == true);
 
         if (isAdminOrStaff)
         {
