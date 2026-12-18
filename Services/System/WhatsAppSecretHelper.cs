@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Sportive.API.Data;
 using Sportive.API.Interfaces;
 using Sportive.API.Models;
+using Sportive.API.Utils;
 
 namespace Sportive.API.Services;
 
@@ -222,5 +223,109 @@ public static class WhatsAppSecretHelper
             || t.Contains("شكرا لاختيارك", StringComparison.OrdinalIgnoreCase)
             || t.Contains("أهلاً بيك في Sportive 💙", StringComparison.OrdinalIgnoreCase)
             || t.Contains("Thank you for contacting", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void EnqueueOrderPaymentWhatsAppAsync(
+        IServiceScopeFactory scopeFactory,
+        ILogger? logger,
+        int orderId,
+        decimal newlyPaidAmount,
+        string? paymentMethodLabel = null)
+    {
+        if (newlyPaidAmount <= 0.01m || orderId <= 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var waApi = scope.ServiceProvider.GetRequiredService<IWhatsAppApiService>();
+
+                var order = await db.Orders
+                    .AsNoTracking()
+                    .Include(o => o.Customer)
+                    .FirstOrDefaultAsync(o => o.Id == orderId);
+
+                if (order == null || order.Customer == null)
+                    return;
+
+                var storeSettings = await db.StoreInfo
+                    .AsNoTracking()
+                    .OrderBy(s => s.StoreConfigId)
+                    .FirstOrDefaultAsync();
+
+                var storeCountry = CountryPricingHelper.ResolveTenantCountry(storeSettings);
+                var customerPhone = PhoneNumberHelper.ResolveCustomerWhatsAppPhone(
+                    order.Customer.Phone,
+                    order.Customer.SecondaryPhone,
+                    storeCountry);
+
+                if (string.IsNullOrWhiteSpace(customerPhone))
+                    return;
+
+                var storeBrandName = !string.IsNullOrWhiteSpace(storeSettings?.StoreBrandName)
+                    ? storeSettings.StoreBrandName.Trim()
+                    : "Sportive";
+
+                var firstName = order.Customer.FullName?
+                    .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault() ?? "عميلنا العزيز";
+
+                static string FormatAmt(decimal amt)
+                {
+                    var formatted = (amt % 1 == 0) ? amt.ToString("0") : amt.ToString("0.##");
+                    return $"\u200E{formatted} ج.م";
+                }
+
+                string methodText = (paymentMethodLabel ?? order.PaymentMethod.ToString()).Trim() switch
+                {
+                    "InstaPay" or "إنستاباي" => " عبر إنستاباي",
+                    "Vodafone" or "فودافون كاش" => " عبر فودافون كاش",
+                    "Bank" or "BankTransfer" or "تحويل بنكي" => " عبر التحويل البنكي",
+                    "CreditCard" or "فيزا / بطاقة" => " بالبطاقة",
+                    "Cash" or "كاش" or "نقدي" => " نقداً",
+                    "CustomerBalance" => " من رصيد العميل",
+                    _ => ""
+                };
+
+                var totalAmount = Math.Max(0m, order.TotalAmount);
+                var totalPaid = Math.Min(totalAmount, Math.Max(0m, order.PaidAmount));
+                var remaining = Math.Max(0m, Math.Round(totalAmount - totalPaid, 2));
+
+                string message;
+                if (remaining > 0.01m)
+                {
+                    var remainingLabel = order.FulfillmentType == FulfillmentType.Pickup
+                        ? "📌 *المتبقي للدفع عند الاستلام من الفرع:*"
+                        : "📌 *المتبقي للدفع عند الاستلام:*";
+
+                    message =
+                        $"أهلاً {firstName} 👋\n" +
+                        $"✅ تم استلام دفعة بقيمة *{FormatAmt(newlyPaidAmount)}*{methodText} على طلبك رقم *#{order.OrderNumber}* في {storeBrandName}.\n\n" +
+                        $"🧾 إجمالي الطلب: {FormatAmt(totalAmount)}\n" +
+                        $"💵 إجمالي المدفوع حتى الآن: *{FormatAmt(totalPaid)}*\n" +
+                        $"{remainingLabel} *{FormatAmt(remaining)}*\n\n" +
+                        $"شكراً لتعاملك مع {storeBrandName} 🙏";
+                }
+                else
+                {
+                    message =
+                        $"أهلاً {firstName} 👋\n" +
+                        $"✅ تم استلام دفعة بقيمة *{FormatAmt(newlyPaidAmount)}*{methodText} وسداد كامل قيمة طلبك رقم *#{order.OrderNumber}* في {storeBrandName} 🎉\n\n" +
+                        $"🧾 إجمالي الطلب: {FormatAmt(totalAmount)}\n" +
+                        $"💵 إجمالي المدفوع: *{FormatAmt(totalPaid)}*\n" +
+                        $"✨ *المتبقي:* \u200E0 ج.م (مسدد بالكامل)\n\n" +
+                        $"شكراً لتعاملك مع {storeBrandName} 🙏";
+                }
+
+                await waApi.SendWhatsAppMessageAsync(customerPhone, message, isPos: order.Source == OrderSource.POS);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Failed to auto-send WhatsApp payment notification for order {OrderId}", orderId);
+            }
+        });
     }
 }

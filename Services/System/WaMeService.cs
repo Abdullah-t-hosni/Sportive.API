@@ -54,6 +54,11 @@ public class WaMeService : IWaMeService
         var subTotalAfterDiscountVal = Math.Max(0, subTotalVal - totalDiscountVal);
         var shippingVal = order.DeliveryFee;
         var totalVal = order.TotalAmount;
+        var paidVal = Math.Min(totalVal, Math.Max(0m, order.PaidAmount));
+        var remainingVal = Math.Max(0m, Math.Round(totalVal - paidVal, 2));
+        var remainingPart = (paidVal > 0.01m && remainingVal > 0.01m)
+            ? $"💵 المدفوع مسبقاً: *{FormatMoney(paidVal)}*\n📌 المتبقي عند الاستلام: *{FormatMoney(remainingVal)}*\n"
+            : "";
 
         var discountPart = totalDiscountVal > 0
             ? $"🎁 {_t.Get("WhatsApp.Discount")}: *{FormatMoney(totalDiscountVal)}*\n"
@@ -101,6 +106,9 @@ public class WaMeService : IWaMeService
             .Replace("{shippingCost}", shippingText)
             .Replace("{shippingFee}", shippingText)
             .Replace("{totalAmount}", FormatMoney(totalVal))
+            .Replace("{paidAmount}", FormatMoney(paidVal))
+            .Replace("{remainingAmount}", FormatMoney(remainingVal))
+            .Replace("{remainingPart}", remainingPart)
             .Replace("{paymentMethod}", PaymentMethodLabel(order.PaymentMethod))
             .Replace("{fulfillmentType}", FulfillmentLabel(order.FulfillmentType))
             .Replace("{storeUrl}", StoreUrl)
@@ -120,6 +128,12 @@ public class WaMeService : IWaMeService
             {
                 result = result.Replace("إجمالي المطلوب:", $"⚡ خصم الدفع الإلكتروني المسبق: {FormatMoney(prepaidDiscountVal)}\nإجمالي المطلوب:");
             }
+        }
+
+        if (paidVal > 0.01m && remainingVal > 0.01m &&
+            !template.Contains("{remainingAmount}") && !template.Contains("{remainingPart}"))
+        {
+            result = $"{result.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidVal)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remainingVal)}*";
         }
 
         result = result.Replace("ج.م ج.م", "ج.م").Replace("EGP EGP", "EGP");
@@ -178,6 +192,13 @@ public class WaMeService : IWaMeService
                 FulfillmentLabel(order.FulfillmentType),
                 StoreUrl
             );
+
+            var paidFallback = Math.Min(order.TotalAmount, Math.Max(0m, order.PaidAmount));
+            var remFallback = Math.Max(0m, Math.Round(order.TotalAmount - paidFallback, 2));
+            if (paidFallback > 0.01m && remFallback > 0.01m)
+            {
+                message = $"{message.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
+            }
         }
 
         return CreateLink(order.Customer?.Phone ?? "", message);
@@ -202,6 +223,13 @@ public class WaMeService : IWaMeService
                 trackingPart,
                 StorePhone
             );
+
+            var paidFallback = Math.Min(order.TotalAmount, Math.Max(0m, order.PaidAmount));
+            var remFallback = Math.Max(0m, Math.Round(order.TotalAmount - paidFallback, 2));
+            if (paidFallback > 0.01m && remFallback > 0.01m)
+            {
+                message = $"{message.TrimEnd()}\n\n💵 المدفوع مسبقاً: *{FormatMoney(paidFallback)}*\n📌 *المتبقي للدفع عند الاستلام:* *{FormatMoney(remFallback)}*";
+            }
         }
 
         return CreateLink(order.Customer?.Phone ?? "", message);

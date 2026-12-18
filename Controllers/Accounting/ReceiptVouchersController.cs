@@ -272,7 +272,9 @@ public class ReceiptVouchersController : ControllerBase
                 if (dto.Amount > remaining + 0.01m) return BadRequest(_t.Get("Accounting.ReceiptVoucher.AmountExceedsRemaining", dto.Amount, remaining));
                 
                 order.PaidAmount += dto.Amount;
-                order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m ? PaymentStatus.Paid : PaymentStatus.Pending;
+                order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m
+                    ? PaymentStatus.Paid
+                    : (order.PaidAmount > 0.01m ? PaymentStatus.PartiallyPaid : PaymentStatus.Pending);
                 order.UpdatedAt = TimeHelper.GetEgyptTime();
 
                 var changedUserId = dto.EmployeeId?.ToString() ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
@@ -362,6 +364,17 @@ public class ReceiptVouchersController : ControllerBase
         await _db.SaveChangesAsync();
         try { await _accounting.PostReceiptVoucherAsync(voucher, dto.OrderId); } catch { /* non-critical: voucher is saved */ }
         try { BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync()); } catch { /* non-critical */ }
+
+        if (dto.OrderId.HasValue && dto.Amount > 0.01m)
+        {
+            var scopeFactory = HttpContext?.RequestServices.GetService<IServiceScopeFactory>();
+            var logger = HttpContext?.RequestServices.GetService<ILogger<ReceiptVouchersController>>();
+            if (scopeFactory != null)
+            {
+                WhatsAppSecretHelper.EnqueueOrderPaymentWhatsAppAsync(
+                    scopeFactory, logger, dto.OrderId.Value, dto.Amount, dto.PaymentMethod.ToString());
+            }
+        }
         
         try { await _audit.LogChangeAsync<ReceiptVoucher>("CreateReceiptVoucher", "ReceiptVoucher", voucher.Id.ToString(), null, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
@@ -454,14 +467,19 @@ public class ReceiptVouchersController : ControllerBase
         voucher.FeeAccountId = dto.FeeAmount > 0 ? dto.FeeAccountId : null;
         voucher.UpdatedAt = TimeHelper.GetEgyptTime();
 
+        decimal voucherDelta = 0m;
         if (voucher.OrderId.HasValue)
         {
             var order = await _db.Orders.FindAsync(voucher.OrderId.Value);
             if (order != null)
             {
-                order.PaidAmount = (order.PaidAmount - oldAmount) + voucher.Amount;
-                order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m ? PaymentStatus.Paid : PaymentStatus.Pending;
+                var oldOrderPaid = order.PaidAmount;
+                order.PaidAmount = Math.Max(0m, (order.PaidAmount - oldAmount) + voucher.Amount);
+                order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m
+                    ? PaymentStatus.Paid
+                    : (order.PaidAmount > 0.01m ? PaymentStatus.PartiallyPaid : PaymentStatus.Pending);
                 order.UpdatedAt = TimeHelper.GetEgyptTime();
+                voucherDelta = order.PaidAmount - oldOrderPaid;
             }
         }
 
@@ -518,6 +536,17 @@ public class ReceiptVouchersController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync()); } catch { /* non-critical */ }
+
+        if (voucher.OrderId.HasValue && voucherDelta > 0.01m)
+        {
+            var scopeFactory = HttpContext?.RequestServices.GetService<IServiceScopeFactory>();
+            var logger = HttpContext?.RequestServices.GetService<ILogger<ReceiptVouchersController>>();
+            if (scopeFactory != null)
+            {
+                WhatsAppSecretHelper.EnqueueOrderPaymentWhatsAppAsync(
+                    scopeFactory, logger, voucher.OrderId.Value, voucherDelta, voucher.PaymentMethod.ToString());
+            }
+        }
         
         try { await _audit.LogChangeAsync<ReceiptVoucher>("UpdateReceiptVoucher", "ReceiptVoucher", id.ToString(), oldVoucher, voucher, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
         try
@@ -578,6 +607,19 @@ public class ReceiptVouchersController : ControllerBase
         if (entry != null && entry.Status == JournalEntryStatus.Posted && (!User.IsInRole("SuperAdmin") && !User.IsInRole("Admin"))) {
             await _accounting.ReverseEntryAsync(entry.Id, _t.Get("Accounting.ReceiptVoucher.ReverseLog"));
             return Ok(new { message = _t.Get("Accounting.ReceiptVoucher.ReverseSuccess") });
+        }
+
+        if (voucher.OrderId.HasValue)
+        {
+            var linkedOrder = await _db.Orders.FindAsync(voucher.OrderId.Value);
+            if (linkedOrder != null)
+            {
+                linkedOrder.PaidAmount = Math.Max(0m, linkedOrder.PaidAmount - voucher.Amount);
+                linkedOrder.PaymentStatus = linkedOrder.PaidAmount >= linkedOrder.TotalAmount - 0.01m
+                    ? PaymentStatus.Paid
+                    : (linkedOrder.PaidAmount > 0.01m ? PaymentStatus.PartiallyPaid : PaymentStatus.Pending);
+                linkedOrder.UpdatedAt = TimeHelper.GetEgyptTime();
+            }
         }
 
         _db.ReceiptVouchers.Remove(voucher);

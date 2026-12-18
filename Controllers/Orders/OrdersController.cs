@@ -1520,6 +1520,8 @@ public class OrdersController : ControllerBase
         var accounting = HttpContext.RequestServices.GetRequiredService<IAccountingService>();
         var accountingCore = HttpContext.RequestServices.GetRequiredService<AccountingCoreService>();
 
+        var oldPaidAmount = order.PaidAmount;
+
         // ── تحديث OrderPayments ──
         _db.OrderPayments.RemoveRange(order.Payments);
         foreach (var p in dto.Payments)
@@ -1690,6 +1692,16 @@ public class OrdersController : ControllerBase
 
         await _db.SaveChangesAsync();
 
+        if (order.Source != OrderSource.POS && order.PaidAmount > oldPaidAmount + 0.01m)
+        {
+            WhatsAppSecretHelper.EnqueueOrderPaymentWhatsAppAsync(
+                _scopeFactory,
+                _logger,
+                order.Id,
+                order.PaidAmount - oldPaidAmount,
+                order.PaymentMethod.ToString());
+        }
+
         try
         {
             Hangfire.BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync());
@@ -1708,6 +1720,143 @@ public class OrdersController : ControllerBase
         return Ok(new { 
             message = _translator.Get("Orders.PaymentsRedistributed") ?? "تم إعادة توزيع المبالغ بنجاح",
             journalUpdated = journalEntry != null
+        });
+    }
+
+    [HttpPost("{id}/record-payment")]
+    [RequirePermission(ModuleKeys.OrdersEdit + "," + ModuleKeys.Orders + "," + ModuleKeys.OrdersMain + "," + ModuleKeys.OnlineOrders + "," + ModuleKeys.OnlineStore + "," + ModuleKeys.OnlineWhatsapp)]
+    [AllowPosAccess]
+    public async Task<IActionResult> RecordOrderPayment(int id, [FromBody] RecordOrderPaymentDto dto)
+    {
+        if (dto == null || dto.Amount <= 0)
+            return BadRequest(new { message = "يرجى إدخال مبلغ صحيح أكبر من صفر." });
+
+        if (dto.PaymentMethod == PaymentMethod.Credit || dto.PaymentMethod == PaymentMethod.CustomerBalance || dto.PaymentMethod == PaymentMethod.CostPrice)
+            return BadRequest(new { message = "يرجى اختيار وسيلة دفع فعلية (إنستاباي / فودافون كاش / نقدي / بنكي)." });
+
+        var order = await _db.Orders
+            .Include(o => o.Customer)
+            .Include(o => o.Payments)
+            .FirstOrDefaultAsync(o => o.Id == id);
+        if (order == null) return NotFound();
+
+        if (order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.Returned)
+            return BadRequest(new { message = "لا يمكن تسجيل دفعة على طلب ملغي أو مرتجع." });
+
+        var remaining = Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2));
+        if (dto.Amount > remaining + 0.01m)
+            return BadRequest(new { message = $"المبلغ المدفوع ({dto.Amount:N2}) يتجاوز المتبقي على الطلب ({remaining:N2})." });
+
+        var accounting = HttpContext.RequestServices.GetRequiredService<IAccountingService>();
+        var accountingCore = HttpContext.RequestServices.GetRequiredService<AccountingCoreService>();
+        var seq = HttpContext.RequestServices.GetRequiredService<SequenceService>();
+
+        var mapDict = await accountingCore.GetSafeSystemMappingsAsync();
+        string mappedCode = await accountingCore.GetMappedCashAccountAsync(dto.PaymentMethod, order.Source, mapDict);
+        int? cashAccountId = null;
+        if (mappedCode.StartsWith("ID:", StringComparison.OrdinalIgnoreCase) && int.TryParse(mappedCode.Substring(3), out var parsedCashId))
+        {
+            cashAccountId = parsedCashId;
+        }
+        else
+        {
+            cashAccountId = await _db.Accounts.AsNoTracking().Where(a => a.Code == mappedCode).Select(a => (int?)a.Id).FirstOrDefaultAsync();
+        }
+        if (!cashAccountId.HasValue || cashAccountId.Value <= 0)
+            return BadRequest(new { message = $"الحساب المرتبط بطريقة الدفع {dto.PaymentMethod} غير مهيأ في إعدادات الحسابات." });
+
+        int fromAccountId = order.Customer?.MainAccountId ?? await accountingCore.GetRequiredMappedAccountAsync(MappingKeys.Customer, mapDict);
+        var fromAccount = await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == fromAccountId);
+
+        var now = TimeHelper.GetEgyptTime();
+        var vNo = await seq.NextAsync("RV");
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var userName = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("FullName") ?? "Staff";
+
+        var newRemaining = Math.Max(0m, Math.Round(order.TotalAmount - (order.PaidAmount + dto.Amount), 2));
+        var desc = string.IsNullOrWhiteSpace(dto.Note)
+            ? $"تحصيل دفعة ({dto.PaymentMethod}) على الطلب #{order.OrderNumber} | المتبقي: {newRemaining:N2} ج.م"
+            : $"{dto.Note.Trim()} - طلب #{order.OrderNumber}";
+
+        var voucherMethod = dto.PaymentMethod switch
+        {
+            PaymentMethod.InstaPay => VoucherPaymentMethod.InstaPay,
+            PaymentMethod.Vodafone => VoucherPaymentMethod.Vodafone,
+            PaymentMethod.Bank or PaymentMethod.CreditCard => VoucherPaymentMethod.BankTransfer,
+            _ => VoucherPaymentMethod.Cash
+        };
+
+        var voucher = new ReceiptVoucher
+        {
+            VoucherNumber = vNo,
+            VoucherDate = now,
+            Amount = dto.Amount,
+            CashAccountId = cashAccountId.Value,
+            FromAccountId = fromAccountId,
+            CustomerId = order.CustomerId,
+            PaymentMethod = voucherMethod,
+            Description = desc,
+            AttachmentUrl = dto.AttachmentUrl,
+            CostCenter = order.Source,
+            BranchId = order.BranchId,
+            CreatedByUserId = userId,
+            CreatedAt = now,
+            OrderId = order.Id
+        };
+        if (fromAccount != null) voucher.FromAccount = fromAccount;
+        _db.ReceiptVouchers.Add(voucher);
+
+        order.PaidAmount = Math.Round(order.PaidAmount + dto.Amount, 2);
+        order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m
+            ? PaymentStatus.Paid
+            : PaymentStatus.PartiallyPaid;
+        if (!string.IsNullOrWhiteSpace(dto.AttachmentUrl) && string.IsNullOrWhiteSpace(order.AttachmentUrl))
+        {
+            order.AttachmentUrl = dto.AttachmentUrl;
+        }
+        order.UpdatedAt = now;
+
+        _db.OrderStatusHistories.Add(new OrderStatusHistory
+        {
+            OrderId = order.Id,
+            Status = order.Status,
+            Note = $"استلام دفعة بقيمة {dto.Amount:N2} ج.م ({dto.PaymentMethod}) — المدفوع: {order.PaidAmount:N2} | المتبقي: {newRemaining:N2} ج.م",
+            ChangedByUserId = userId,
+            ChangedByName = userName,
+            CreatedAt = now
+        });
+
+        await _db.SaveChangesAsync();
+
+        try { await accounting.PostReceiptVoucherAsync(voucher, order.Id); } catch { /* voucher persisted */ }
+        try { BackgroundJob.Enqueue<IAccountingService>(a => a.SyncEntityBalancesAsync()); } catch { }
+        try
+        {
+            await _audit.LogAsync("RecordOrderPayment", "Order", id.ToString(),
+                $"Recorded payment of {dto.Amount:N2} ({dto.PaymentMethod}) for order #{order.OrderNumber}. Paid: {order.PaidAmount:N2}, Remaining: {newRemaining:N2}",
+                userId, userName);
+        }
+        catch { }
+
+        await EditNotificationHelper.TryNotifyAsync(
+            HttpContext, User,
+            $"تحصيل دفعة #{order.OrderNumber}",
+            $"Payment Collected #{order.OrderNumber}",
+            $"تم تحصيل {dto.Amount:N2} ج.م على الطلب #{order.OrderNumber} (المتبقي: {newRemaining:N2} ج.م)",
+            $"collected {dto.Amount:N2} on order #{order.OrderNumber} (remaining {newRemaining:N2})",
+            order.Id, $"/admin/orders?viewId={order.Id}");
+
+        WhatsAppSecretHelper.EnqueueOrderPaymentWhatsAppAsync(
+            _scopeFactory, _logger, order.Id, dto.Amount, dto.PaymentMethod.ToString());
+
+        return Ok(new
+        {
+            voucherNumber = voucher.VoucherNumber,
+            amount = voucher.Amount,
+            paidAmount = order.PaidAmount,
+            remainingAmount = newRemaining,
+            paymentStatus = order.PaymentStatus.ToString(),
+            message = "تم تسجيل الدفعة وإرسال إشعار الواتساب للعميل بنجاح."
         });
     }
 
@@ -2509,7 +2658,11 @@ public class PaymentItemDto
 public class ConvertToCostDto
 {
     public string RefundMethod { get; set; } = "credit"; // "cash" | "credit"
-
-    
-
 }
+
+public record RecordOrderPaymentDto(
+    decimal Amount,
+    PaymentMethod PaymentMethod,
+    string? Note = null,
+    string? AttachmentUrl = null
+);

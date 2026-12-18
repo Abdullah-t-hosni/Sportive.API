@@ -184,7 +184,7 @@ public class OrderService : IOrderService
             o.Status.ToString(),
             o.FulfillmentType.ToString(),
             o.TotalAmount,
-            (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned) ? 0 : o.PaidAmount,
+            (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.PaymentStatus == PaymentStatus.Pending && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned) ? 0 : o.PaidAmount,
             o.CreatedAt,
             o.Items.Count,
             o.Source.ToString(),
@@ -279,7 +279,7 @@ public class OrderService : IOrderService
             .SumAsync(l => l.Credit);
 
         decimal effectivePaidAmount;
-        if (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned)
+        if (o.Source == OrderSource.Website && o.PaymentMethod == PaymentMethod.Cash && o.PaymentStatus == PaymentStatus.Pending && o.Status != OrderStatus.Delivered && o.Status != OrderStatus.PartiallyReturned)
         {
             effectivePaidAmount = paidAmount;
         }
@@ -1747,6 +1747,7 @@ public class OrderService : IOrderService
                 decimal snapshotOldPrepaidDiscount = order.PrepaidDiscount;
                 decimal snapshotOldDeliveryFee = order.DeliveryFee;
                 PaymentMethod snapshotOldPaymentMethod = order.PaymentMethod;
+                decimal snapshotOldPaid = order.PaidAmount;
                 string? snapshotOldCity = order.DeliveryAddress?.City;
                 int snapshotOldCustomerId = order.CustomerId;
 
@@ -2148,7 +2149,7 @@ public class OrderService : IOrderService
                     order.Payments.Clear();
                     
                     var method = dto.PaymentMethod ?? order.PaymentMethod;
-                    if (order.Source != OrderSource.POS && method == PaymentMethod.Cash && order.Status != OrderStatus.Delivered)
+                    if (order.Source != OrderSource.POS && method == PaymentMethod.Cash && order.Status != OrderStatus.Delivered && dto.PaidAmount.Value <= 0.01m)
                     {
                         order.PaidAmount = 0;
                     }
@@ -2168,7 +2169,7 @@ public class OrderService : IOrderService
                 }
 
                 // Update Payment Status
-                if (order.Source != OrderSource.POS && order.PaymentMethod == PaymentMethod.Cash && order.Status != OrderStatus.Delivered)
+                if (order.Source != OrderSource.POS && order.PaymentMethod == PaymentMethod.Cash && order.Status != OrderStatus.Delivered && order.PaidAmount <= 0.01m)
                 {
                     order.PaymentStatus = PaymentStatus.Pending;
                 }
@@ -2425,7 +2426,17 @@ public class OrderService : IOrderService
                 }
 
                 await tx.CommitAsync();
-                return (await GetOrderByIdAsync(order.Id))!;
+                var updatedDto = (await GetOrderByIdAsync(order.Id))!;
+                if (order.Source != OrderSource.POS && updatedDto.PaidAmount > snapshotOldPaid + 0.01m)
+                {
+                    WhatsAppSecretHelper.EnqueueOrderPaymentWhatsAppAsync(
+                        _scopeFactory,
+                        _logger,
+                        order.Id,
+                        updatedDto.PaidAmount - snapshotOldPaid,
+                        updatedDto.PaymentMethod);
+                }
+                return updatedDto;
             }
             catch (Exception ex)
             {
@@ -2779,7 +2790,9 @@ public class OrderService : IOrderService
         }
 
         // 💡 AUTO-FLOW: For Non-POS orders, Digital Payments (Vodafone, InstaPay, Visa, Bank) are paid upon Confirmation. Cash is paid ONLY upon Delivery.
-        if (order.Source != OrderSource.POS && dto.Status == OrderStatus.Confirmed)
+        // Preserve PartiallyPaid deposits without overwriting PaidAmount to full TotalAmount.
+        if (order.Source != OrderSource.POS && dto.Status == OrderStatus.Confirmed &&
+            order.PaymentStatus != PaymentStatus.PartiallyPaid && order.PaidAmount <= 0.01m)
         {
             if (order.PaymentMethod == PaymentMethod.Vodafone || 
                 order.PaymentMethod == PaymentMethod.InstaPay || 

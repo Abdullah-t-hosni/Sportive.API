@@ -861,7 +861,9 @@ public class WhatsAppChatController : ControllerBase
                 source = o.Source.ToString(),
                 fulfillmentType = o.FulfillmentType.ToString(),
                 paymentMethod = o.PaymentMethod.ToString(),
+                paymentStatus = o.PaymentStatus.ToString(),
                 totalAmount = o.TotalAmount,
+                paidAmount = o.PaidAmount,
                 createdAt = o.CreatedAt,
                 itemCount = o.Items.Sum(i => i.Quantity),
                 items = o.Items.Select(i => new
