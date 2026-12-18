@@ -375,7 +375,8 @@ public static class DependencyInjection
         services.AddScoped<ICouponService, CouponService>();
         services.AddScoped<IImageService, CloudinaryImageService>();
         services.AddScoped<IPaymobService, PaymobService>();
-        services.AddScoped<INotificationService, NotificationService>();
+        services.AddScoped<INotificationService, NotificationService>();
+
         services.AddScoped<IPdfService, PdfService>();
         services.AddScoped<AccountingCoreService>();
         services.AddScoped<SalesAccountingService>();
