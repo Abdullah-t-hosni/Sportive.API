@@ -11,9 +11,9 @@ namespace Sportive.API.Extensions;
 
 public static class ClaimsPrincipalExtensions
 {
-    public static int? GetBranchId(this ClaimsPrincipal user)
+    public static int? GetBranchId(this ClaimsPrincipal? user)
     {
-        var branchIdStr = user.FindFirst("BranchId")?.Value;
+        var branchIdStr = user?.FindFirst("BranchId")?.Value;
         if (int.TryParse(branchIdStr, out var branchId))
         {
             return branchId;
@@ -21,9 +21,9 @@ public static class ClaimsPrincipalExtensions
         return null;
     }
 
-    public static int? GetWarehouseId(this ClaimsPrincipal user)
+    public static int? GetWarehouseId(this ClaimsPrincipal? user)
     {
-        var warehouseIdStr = user.FindFirst("WarehouseId")?.Value;
+        var warehouseIdStr = user?.FindFirst("WarehouseId")?.Value;
         if (int.TryParse(warehouseIdStr, out var warehouseId))
         {
             return warehouseId;
@@ -31,15 +31,19 @@ public static class ClaimsPrincipalExtensions
         return null;
     }
 
-    public static async Task<bool> HasViewAllBranchesAsync(this ClaimsPrincipal user, HttpContext context)
+    public static async Task<bool> HasViewAllBranchesAsync(this ClaimsPrincipal? user, HttpContext? context)
     {
+        if (user == null || context == null)
+            return true;
+
         if (user.IsInRole(AppRoles.SuperAdmin) || user.IsInRole(AppRoles.Admin))
             return true;
 
         var userId = user.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         if (string.IsNullOrEmpty(userId)) return false;
 
-        var db = context.RequestServices.GetRequiredService<AppDbContext>();
+        var db = context.RequestServices?.GetService<AppDbContext>();
+        if (db == null) return true;
         
         // Check database for explicit permission
         var perm = await db.UserModulePermissions

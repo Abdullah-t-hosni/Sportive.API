@@ -135,7 +135,9 @@ public class CustomerService : ICustomerService
             HasWebsiteOrders = c.Orders.Any(o => o.Source == OrderSource.Website),
             // Calculate Net Balance in SQL - ONLY on Customer receivable accounts (matches 1107 Detailed Statement)
             JournalNet = _db.JournalLines
-                .Where(l => l.CustomerId == c.Id && l.JournalEntry.Status != JournalEntryStatus.Draft)
+                .Where(l => l.CustomerId == c.Id
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null)
                 .Where(l => custAccIds.Contains(l.AccountId) || (c.MainAccountId.HasValue && !cashAccIds.Contains(c.MainAccountId.Value) && l.AccountId == c.MainAccountId.Value))
                 .Sum(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0
         }).Select(x => new {
@@ -343,12 +345,12 @@ public class CustomerService : ICustomerService
 
         if (branchId.HasValue)
         {
-            custQuery = custQuery.Where(c => c.Orders.Any(o => o.Status != OrderStatus.Cancelled && o.BranchId == branchId.Value));
+            custQuery = custQuery.Where(c => c.Orders.Any(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.BranchId == branchId.Value));
         }
 
         if (source.HasValue)
         {
-            custQuery = custQuery.Where(c => c.Orders.Any(o => o.Status != OrderStatus.Cancelled && o.Source == source.Value));
+            custQuery = custQuery.Where(c => c.Orders.Any(o => o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Source == source.Value));
         }
 
         var accountSets = await PartnerLedgerHelper.ResolvePartnerAccountSetsAsync(_db);
@@ -376,7 +378,9 @@ public class CustomerService : ICustomerService
         // 2. Single lightweight flat Order projection sorted DESC to derive count, total, last date, last amount
         var ordersQ = _db.Orders
             .AsNoTracking()
-            .Where(o => o.CustomerId > 0 && o.Status != OrderStatus.Cancelled);
+            .Where(o => o.CustomerId > 0
+                     && o.Status != OrderStatus.Cancelled
+                     && o.Status != OrderStatus.Returned);
 
         if (branchId.HasValue) ordersQ = ordersQ.Where(o => o.BranchId == branchId.Value);
         if (source.HasValue) ordersQ = ordersQ.Where(o => o.Source == source.Value);
@@ -385,7 +389,14 @@ public class CustomerService : ICustomerService
 
         var ordersList = await ordersQ
             .OrderByDescending(o => o.CreatedAt)
-            .Select(o => new { o.CustomerId, o.CreatedAt, o.TotalAmount })
+            .Select(o => new
+            {
+                o.CustomerId,
+                o.CreatedAt,
+                NetAmount = o.Status == OrderStatus.PartiallyReturned
+                    ? Math.Max(0m, o.TotalAmount - o.Items.Sum(i => i.Quantity > 0 ? i.TotalPrice * ((decimal)i.ReturnedQuantity / i.Quantity) : 0m))
+                    : o.TotalAmount
+            })
             .ToListAsync();
 
         var orderStats = new Dictionary<int, (int Count, decimal TotalSpent, DateTime? LastDate, decimal LastAmount)>(customers.Count);
@@ -393,18 +404,20 @@ public class CustomerService : ICustomerService
         {
             if (orderStats.TryGetValue(o.CustomerId, out var st))
             {
-                orderStats[o.CustomerId] = (st.Count + 1, st.TotalSpent + o.TotalAmount, st.LastDate, st.LastAmount);
+                orderStats[o.CustomerId] = (st.Count + 1, st.TotalSpent + o.NetAmount, st.LastDate, st.LastAmount);
             }
             else
             {
-                orderStats[o.CustomerId] = (1, o.TotalAmount, o.CreatedAt, o.TotalAmount);
+                orderStats[o.CustomerId] = (1, o.NetAmount, o.CreatedAt, o.NetAmount);
             }
         }
 
         // 3. Single SQL GroupBy on JournalLines by (CustomerId, AccountId)
         var jlAggs = await _db.JournalLines
             .AsNoTracking()
-            .Where(l => l.CustomerId.HasValue && l.JournalEntry.Status != JournalEntryStatus.Draft)
+            .Where(l => l.CustomerId.HasValue
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null)
             .GroupBy(l => new { CustomerId = l.CustomerId!.Value, l.AccountId })
             .Select(g => new { g.Key.CustomerId, g.Key.AccountId, Net = g.Sum(l => l.Debit - l.Credit) })
             .ToListAsync();
@@ -503,7 +516,7 @@ public class CustomerService : ICustomerService
         var custAccIds = PartnerLedgerHelper.GetCustomerAccountIdList(accountSets, rawResult.MainAccountId);
 
         var balance = rawResult.OpeningBalance + await _db.JournalLines
-            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status != JournalEntryStatus.Draft)
+            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status == JournalEntryStatus.Posted && l.JournalEntry.ReversalOfId == null)
             .Where(l => custAccIds.Contains(l.AccountId))
             .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0;
 
@@ -575,7 +588,7 @@ public class CustomerService : ICustomerService
         var custAccIds = PartnerLedgerHelper.GetCustomerAccountIdList(accountSets, rawResult.MainAccountId);
 
         var balance = rawResult.OpeningBalance + await _db.JournalLines
-            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status != JournalEntryStatus.Draft)
+            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status == JournalEntryStatus.Posted && l.JournalEntry.ReversalOfId == null)
             .Where(l => custAccIds.Contains(l.AccountId))
             .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0;
 
@@ -644,7 +657,7 @@ public class CustomerService : ICustomerService
         var custAccIds = PartnerLedgerHelper.GetCustomerAccountIdList(accountSets, rawResult.MainAccountId);
 
         var balance = rawResult.OpeningBalance + await _db.JournalLines
-            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status != JournalEntryStatus.Draft)
+            .Where(l => (l.CustomerId == rawResult.Id || (l.OrderId != null && _db.Orders.Any(o => o.Id == l.OrderId && o.CustomerId == rawResult.Id))) && l.JournalEntry.Status == JournalEntryStatus.Posted && l.JournalEntry.ReversalOfId == null)
             .Where(l => custAccIds.Contains(l.AccountId))
             .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0;
 

@@ -18,6 +18,36 @@ public class ProfitabilityController : ControllerBase
     private readonly AppDbContext _db;
     public ProfitabilityController(AppDbContext db) => _db = db;
 
+    private async Task<HashSet<int>> ResolveWebsiteBranchIdsAsync()
+    {
+        var ids = await _db.Branches
+            .AsNoTracking()
+            .Where(b => b.Name.Contains("متجر")
+                     || b.Name.Contains("الموقع")
+                     || b.Name.Contains("أونلاين")
+                     || b.Name.Contains("اونلاين")
+                     || b.Name.Contains("الويب")
+                     || b.Name.ToLower().Contains("online")
+                     || b.Name.ToLower().Contains("website"))
+            .Select(b => b.Id)
+            .ToListAsync();
+
+        if (ids.Count == 0) ids.Add(5);
+        return ids.ToHashSet();
+    }
+
+    private (DateTime From, DateTime To) ResolveBusinessDateRange(DateTime? fromDate, DateTime? toDate, bool defaultToMonthStart = false)
+    {
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var defaultFrom = defaultToMonthStart
+            ? new DateTime(bizToday.Year, bizToday.Month, 1)
+            : new DateTime(bizToday.Year, 1, 1);
+        var from = (fromDate ?? defaultFrom).Date.AddHours(endHour);
+        var to = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
+        return (from, to);
+    }
+
     // ======================================================================
     // GET /api/profitability/products
     // ======================================================================
@@ -36,10 +66,9 @@ public class ProfitabilityController : ControllerBase
         [FromQuery] bool      excel      = false,
         [FromQuery] int?      branchId   = null)
     {
-        // Ensure dates are parsed correctly and align with Egypt business day cutoff
-        var now = TimeHelper.GetEgyptTime();
-        var from = (fromDate ?? new DateTime(now.Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to = (toDate ?? now).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        // Ensure dates are parsed correctly and align with business day cutoff
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
@@ -49,15 +78,16 @@ public class ProfitabilityController : ControllerBase
         // 0. Fetch Period GL Figures directly from General Ledger for 100% reconciliation with Income Statement
         var glTargetAccCodes = new[] { "4101", "410101", "4102", "51101" };
         var glQuery = _db.JournalLines.AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
                      && glTargetAccCodes.Contains(l.Account.Code));
 
         if (isolatedBranchId.HasValue)
         {
-            if (isolatedBranchId.Value == 5)
-                glQuery = glQuery.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                glQuery = glQuery.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
                 glQuery = glQuery.Where(l => l.BranchId == isolatedBranchId.Value);
         }
@@ -81,7 +111,8 @@ public class ProfitabilityController : ControllerBase
 
         // --- جلب مبيعات الأصناف للفترة للطلبات المرحلة accounting-posted ------------------
         var postedOrderIdsQ = _db.JournalEntries.AsNoTracking()
-            .Where(j => j.Status != JournalEntryStatus.Draft
+            .Where(j => j.Status == JournalEntryStatus.Posted
+                     && j.ReversalOfId == null
                      && j.Type == JournalEntryType.SalesInvoice
                      && j.EntryDate >= from && j.EntryDate <= to
                      && j.OrderId.HasValue)
@@ -90,13 +121,17 @@ public class ProfitabilityController : ControllerBase
         var itemsQ = _db.OrderItems
             .AsNoTracking()
             .Where(i => i.Order.Status != OrderStatus.Cancelled
+                     && i.Order.Status != OrderStatus.Returned
                      && postedOrderIdsQ.Contains(i.OrderId)
                      && i.ProductId.HasValue
                      && i.Product != null);
 
         if (isolatedBranchId.HasValue)
         {
-            itemsQ = itemsQ.Where(i => i.Order.BranchId == isolatedBranchId.Value);
+            if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                itemsQ = itemsQ.Where(i => i.Order.Source == OrderSource.Website || (i.Order.BranchId.HasValue && websiteBranchIds.Contains(i.Order.BranchId.Value)));
+            else
+                itemsQ = itemsQ.Where(i => i.Order.BranchId == isolatedBranchId.Value);
         }
 
         // Recursive Category Filter
@@ -211,6 +246,7 @@ public class ProfitabilityController : ControllerBase
             var glLines = await _db.JournalLines.AsNoTracking()
                 .Where(l => targetAccIds.Contains(l.AccountId)
                          && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.Type == JournalEntryType.SalesInvoice
                          && ((l.OrderId.HasValue && orderIds.Contains(l.OrderId.Value)) 
                              || (l.JournalEntry.OrderId.HasValue && orderIds.Contains(l.JournalEntry.OrderId.Value)) 
@@ -326,11 +362,13 @@ public class ProfitabilityController : ControllerBase
                     totalCost += itemCogs * qtyFactor;
                 }
 
-                // Profit
-                var grossProfit = totalNetRevenue - totalCost;
-                var marginPct   = totalNetRevenue > 0
-                    ? Math.Round((grossProfit / totalNetRevenue) * 100, 1)
-                    : 0m;
+                // Profit (keep cost/profit/margin null when product cost is missing so uncosted items don't inflate 100% margins)
+                bool hasKnownCost = (firstItem.CostPrice.HasValue && firstItem.CostPrice.Value > 0) || totalCost > 0;
+                decimal? finalTotalCost = hasKnownCost ? totalCost : null;
+                decimal? grossProfit = hasKnownCost ? totalNetRevenue - totalCost : null;
+                decimal? marginPct = hasKnownCost && totalNetRevenue > 0
+                    ? Math.Round((grossProfit!.Value / totalNetRevenue) * 100, 1)
+                    : (hasKnownCost ? 0m : null);
 
                 return new ProductProfitRow(
                     ProductId:        g.Key,
@@ -350,7 +388,7 @@ public class ProfitabilityController : ControllerBase
                     TotalReturns:     totalReturnsValue,
                     TotalDiscounts:   totalDiscounts,
                     NetRevenue:       totalNetRevenue,
-                    TotalCost:        totalCost,
+                    TotalCost:        finalTotalCost,
                     GrossProfit:      grossProfit,
                     MarginPct:        marginPct,
                     OrderCount:       g.Select(i => i.OrderId).Distinct().Count()
@@ -369,7 +407,9 @@ public class ProfitabilityController : ControllerBase
 
         // --- Summary --------------------------------------------------------
         bool isFiltered = categoryId.HasValue || brandId.HasValue || !string.IsNullOrEmpty(color) || !string.IsNullOrEmpty(size) || productId.HasValue || hasCost || missingCost;
-        var withCost = grouped.Where(r => (r.TotalCost ?? 0) > 0 || r.CostPrice.HasValue).ToList();
+        var withCost = grouped.Where(r => r.TotalCost.HasValue && r.MarginPct.HasValue).ToList();
+        var filteredCostedRevenue = withCost.Sum(r => r.NetRevenue);
+        var filteredCostedProfit = withCost.Sum(r => r.GrossProfit ?? 0);
         var summary = new
         {
             totalProducts    = grouped.Count,
@@ -380,18 +420,18 @@ public class ProfitabilityController : ControllerBase
             totalDiscounts   = isFiltered ? grouped.Sum(r => r.TotalDiscounts) : glDiscounts,
             totalNetRevenue  = isFiltered ? grouped.Sum(r => r.NetRevenue) : glNetRevenue,
             totalCost        = isFiltered ? grouped.Sum(r => r.TotalCost ?? 0) : glCogs,
-            totalGrossProfit = isFiltered ? grouped.Sum(r => r.GrossProfit ?? 0) : glGrossProfit,
-            overallMargin    = isFiltered 
-                ? (grouped.Sum(r => r.NetRevenue) > 0 ? Math.Round(grouped.Sum(r => r.GrossProfit ?? 0) / grouped.Sum(r => r.NetRevenue) * 100, 1) : 0m)
+            totalGrossProfit = isFiltered ? filteredCostedProfit : glGrossProfit,
+            overallMargin    = isFiltered
+                ? (filteredCostedRevenue > 0 ? Math.Round(filteredCostedProfit / filteredCostedRevenue * 100, 1) : 0m)
                 : glMargin,
             totalUnitsSold   = grouped.Sum(r => r.UnitsSold),
             totalReturned    = grouped.Sum(r => r.ReturnedUnits),
-            // أعلى هامش ربح
-            topMarginProduct = grouped.OrderByDescending(r => r.MarginPct).FirstOrDefault()?.ProductNameAr,
-            topMarginPct     = grouped.OrderByDescending(r => r.MarginPct).FirstOrDefault()?.MarginPct,
-            // أقل هامش ربح (أو خسارة)
-            lowestMarginProduct = grouped.OrderBy(r => r.MarginPct).FirstOrDefault()?.ProductNameAr,
-            lowestMarginPct     = grouped.OrderBy(r => r.MarginPct).FirstOrDefault()?.MarginPct,
+            // أعلى هامش ربح (فقط للأصناف ذات التكلفة المعلومة)
+            topMarginProduct = withCost.OrderByDescending(r => r.MarginPct).FirstOrDefault()?.ProductNameAr,
+            topMarginPct     = withCost.OrderByDescending(r => r.MarginPct).FirstOrDefault()?.MarginPct,
+            // أقل هامش ربح (أو خسارة) (فقط للأصناف ذات التكلفة المعلومة)
+            lowestMarginProduct = withCost.OrderBy(r => r.MarginPct).FirstOrDefault()?.ProductNameAr,
+            lowestMarginPct     = withCost.OrderBy(r => r.MarginPct).FirstOrDefault()?.MarginPct,
         };
 
         if (excel) return ExcelProfitability(grouped, summary, from, to);
@@ -411,23 +451,23 @@ public class ProfitabilityController : ControllerBase
     [HttpGet("summary")]
     public async Task<IActionResult> GetSummary([FromQuery] DateTime? fromDate = null, [FromQuery] DateTime? toDate = null, [FromQuery] int? branchId = null)
     {
-        var now = TimeHelper.GetEgyptTime();
-        var from = (fromDate ?? new DateTime(now.Year, now.Month, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to = (toDate ?? now).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate, defaultToMonthStart: true);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
         var glTargetAccCodes = new[] { "4101", "410101", "4102", "51101" };
         var glQuery = _db.JournalLines.AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
                      && glTargetAccCodes.Contains(l.Account.Code));
 
         if (isolatedBranchId.HasValue)
         {
-            if (isolatedBranchId.Value == 5)
-                glQuery = glQuery.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                glQuery = glQuery.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
                 glQuery = glQuery.Where(l => l.BranchId == isolatedBranchId.Value);
         }
@@ -612,11 +652,11 @@ public class ProfitabilityController : ControllerBase
         [FromQuery] string?   sortBy     = "profit",
         [FromQuery] bool      excel      = false)
     {
-        var from = fromDate?.Date ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1);
-        var to   = toDate?.Date ?? TimeHelper.GetEgyptTime().Date;
-        
-        var startRange = from.Date;
-        var endRange   = to.Date.AddDays(1).AddTicks(-1);
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
+        int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
+        var startRange = from;
+        var endRange   = to;
 
         await _db.Database.OpenConnectionAsync();
         try
@@ -661,17 +701,21 @@ public class ProfitabilityController : ControllerBase
         var itemsQ = _db.OrderItems
             .AsNoTracking()
             .Where(i => i.Order.Status != OrderStatus.Cancelled
-                     && i.Order.CreatedAt >= from
-                     && i.Order.CreatedAt <= to
+                     && i.Order.Status != OrderStatus.Returned
+                     && i.Order.CreatedAt >= startRange
+                     && i.Order.CreatedAt <= endRange
                      && i.ProductId.HasValue
                      && relevantProductIds.Contains(i.ProductId.Value)
                      && i.UnitPrice > 0
                      && i.TotalPrice > 0
                      && i.Quantity > 0);
 
-        if (branchId.HasValue)
+        if (isolatedBranchId.HasValue)
         {
-            itemsQ = itemsQ.Where(i => i.Order.BranchId == branchId.Value);
+            if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                itemsQ = itemsQ.Where(i => i.Order.Source == OrderSource.Website || (i.Order.BranchId.HasValue && websiteBranchIds.Contains(i.Order.BranchId.Value)));
+            else
+                itemsQ = itemsQ.Where(i => i.Order.BranchId == isolatedBranchId.Value);
         }
 
         var items = relevantProductIds.Count == 0
@@ -712,10 +756,14 @@ public class ProfitabilityController : ControllerBase
                 .Select(g => new { OrderId = g.Key, Total = g.Sum(x => x.TotalPrice) })
                 .ToDictionaryAsync(x => x.OrderId, x => x.Total);
 
-        // Fetch purchases amount and discounts in period per supplier
-        var purchasesInPeriodData = await _db.PurchaseInvoices
+        // Fetch purchases amount and discounts in period per supplier (subtracting purchase returns)
+        var purchasesQ = _db.PurchaseInvoices
             .AsNoTracking()
-            .Where(pi => pi.InvoiceDate >= startRange && pi.InvoiceDate <= endRange && pi.Status != PurchaseInvoiceStatus.Cancelled)
+            .Where(pi => pi.InvoiceDate >= startRange && pi.InvoiceDate <= endRange && pi.Status != PurchaseInvoiceStatus.Cancelled);
+        if (isolatedBranchId.HasValue)
+            purchasesQ = purchasesQ.Where(pi => pi.BranchId == isolatedBranchId.Value);
+
+        var purchasesInPeriodData = await purchasesQ
             .GroupBy(pi => pi.SupplierId)
             .Select(g => new { 
                 SupplierId = g.Key, 
@@ -724,7 +772,20 @@ public class ProfitabilityController : ControllerBase
             })
             .ToListAsync();
 
-        var purchasesInPeriod = purchasesInPeriodData.ToDictionary(x => x.SupplierId, x => x.TotalPurchases);
+        var returnsQ = _db.PurchaseReturns
+            .AsNoTracking()
+            .Where(r => r.ReturnDate >= startRange && r.ReturnDate <= endRange);
+        if (isolatedBranchId.HasValue)
+            returnsQ = returnsQ.Where(r => r.BranchId == isolatedBranchId.Value || (r.Invoice != null && r.Invoice.BranchId == isolatedBranchId.Value));
+
+        var purchaseReturnsBySupplier = await returnsQ
+            .GroupBy(r => r.SupplierId)
+            .Select(g => new { SupplierId = g.Key, ReturnedTotal = g.Sum(r => r.TotalAmount) })
+            .ToDictionaryAsync(x => x.SupplierId, x => x.ReturnedTotal);
+
+        var purchasesInPeriod = purchasesInPeriodData.ToDictionary(
+            x => x.SupplierId,
+            x => x.TotalPurchases - purchaseReturnsBySupplier.GetValueOrDefault(x.SupplierId, 0m));
         var piDiscounts = purchasesInPeriodData.ToDictionary(x => x.SupplierId, x => x.TotalDiscount);
 
         // Fetch manual/settlement journal entry discounts for suppliers (Account 420102 / PurchaseDiscount)
@@ -740,16 +801,21 @@ public class ProfitabilityController : ControllerBase
             .Select(a => a.Id)
             .ToListAsync();
 
+        var journalDiscountsQ = _db.JournalLines
+            .AsNoTracking()
+            .Where(jl => discountAccountIds.Contains(jl.AccountId)
+                      && jl.JournalEntry.EntryDate >= startRange
+                      && jl.JournalEntry.EntryDate <= endRange
+                      && jl.JournalEntry.Status == JournalEntryStatus.Posted
+                      && jl.JournalEntry.ReversalOfId == null
+                      && jl.JournalEntry.Type != JournalEntryType.PurchaseInvoice
+                      && jl.JournalEntry.Type != JournalEntryType.PurchaseReturn);
+        if (isolatedBranchId.HasValue)
+            journalDiscountsQ = journalDiscountsQ.Where(jl => jl.BranchId == isolatedBranchId.Value);
+
         var journalDiscountsRaw = discountAccountIds.Count == 0
             ? new()
-            : await _db.JournalLines
-                .AsNoTracking()
-                .Where(jl => discountAccountIds.Contains(jl.AccountId)
-                          && jl.JournalEntry.EntryDate >= startRange
-                          && jl.JournalEntry.EntryDate <= endRange
-                          && jl.JournalEntry.Status == JournalEntryStatus.Posted
-                          && jl.JournalEntry.Type != JournalEntryType.PurchaseInvoice
-                          && jl.JournalEntry.Type != JournalEntryType.PurchaseReturn)
+            : await journalDiscountsQ
                 .Select(jl => new {
                     jl.JournalEntryId,
                     DirectSupplierId = jl.SupplierId,
@@ -1113,7 +1179,11 @@ public class ProfitabilityController : ControllerBase
         ws.Cell(r, 11).Value = rows.Sum(x => x.NetRevenue);
         ws.Cell(r, 12).Value = rows.Sum(x => x.TotalCost);
         ws.Cell(r, 13).Value = rows.Sum(x => x.EarnedDiscount);
-        ws.Cell(r, 14).Value = rows.Sum(x => x.GrossProfit);
+        var totalExcelNetRev = rows.Sum(x => x.NetRevenue);
+        var totalExcelProfit = rows.Sum(x => x.GrossProfit);
+        ws.Cell(r, 14).Value = totalExcelProfit;
+        ws.Cell(r, 15).Value = totalExcelNetRev > 0 ? Math.Round((totalExcelProfit / totalExcelNetRev) * 100, 1) : 0m;
+        ws.Cell(r, 15).Style.NumberFormat.Format = "0.0\"%\"";
         ws.Cell(r, 16).Value = rows.Sum(x => x.PurchasesInPeriod);
         for (int col = 5; col <= 16; col++)
         {

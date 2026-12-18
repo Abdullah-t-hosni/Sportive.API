@@ -31,6 +31,34 @@ public class FinancialReportsController : ControllerBase
         _t = t;
     }
 
+    private async Task<HashSet<int>> ResolveWebsiteBranchIdsAsync()
+    {
+        var ids = await _db.Branches
+            .AsNoTracking()
+            .Where(b => b.Name.Contains("متجر")
+                     || b.Name.Contains("الموقع")
+                     || b.Name.Contains("أونلاين")
+                     || b.Name.Contains("اونلاين")
+                     || b.Name.Contains("الويب")
+                     || b.Name.ToLower().Contains("online")
+                     || b.Name.ToLower().Contains("website"))
+            .Select(b => b.Id)
+            .ToListAsync();
+
+        if (ids.Count == 0) ids.Add(5);
+        return ids.ToHashSet();
+    }
+
+    private (DateTime From, DateTime To) ResolveBusinessDateRange(DateTime? fromDate, DateTime? toDate, bool defaultToYearStart = true)
+    {
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var defaultFrom = defaultToYearStart ? new DateTime(bizToday.Year, 1, 1) : bizToday;
+        var from = (fromDate ?? defaultFrom).Date.AddHours(endHour);
+        var to = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
+        return (from, to);
+    }
+
     // 
     // SHARED: حساب أرصدة كل الحسابات في فترة زمنية
     private async Task<List<AccountBalance>> GetBalances(DateTime from, DateTime to, OrderSource? source = null, int? isolatedBranchId = null)
@@ -40,17 +68,20 @@ public class FinancialReportsController : ControllerBase
             .OrderBy(a => a.Code)
             .ToListAsync();
 
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
+
         // 1. Consolidate period + opening movements into 1 Server-side GroupBy query
         var query = _db.JournalLines
             .AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate <= to);
 
         if (source.HasValue)
         {
             if (source.Value == OrderSource.Website)
             {
-                query = query.Where(l => l.CostCenter == OrderSource.Website || l.BranchId == 5);
+                query = query.Where(l => l.CostCenter == OrderSource.Website || (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)));
             }
             else
             {
@@ -60,9 +91,11 @@ public class FinancialReportsController : ControllerBase
 
         if (isolatedBranchId.HasValue)
         {
-            if (isolatedBranchId.Value == 5)
+            if (websiteBranchIds.Contains(isolatedBranchId.Value))
             {
-                query = query.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+                query = query.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value))
+                                      || l.CostCenter == OrderSource.Website
+                                      || l.JournalEntry.CostCenter == OrderSource.Website);
             }
             else
             {
@@ -177,9 +210,8 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] bool      excel    = false,
         [FromQuery] int?      branchId = null)
     {
-        // 🕒 BUSINESS DAY OFFSET: The day ends at 2 AM.
-        var from = fromDate?.AddHours(TimeHelper.GetBusinessDayEndHour()) ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1, TimeHelper.GetBusinessDayEndHour(), 0, 0);
-        var to   = toDate?.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1) ?? TimeHelper.GetEgyptTime();
+        // 🕒 BUSINESS DAY OFFSET: Uses tenant's configured cutoff hour & business date.
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
@@ -247,9 +279,8 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] bool      excel    = false,
         [FromQuery] int?      branchId = null)
     {
-        // 🕒 BUSINESS DAY OFFSET: The day ends at 2 AM.
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        // 🕒 BUSINESS DAY OFFSET: Uses tenant's configured cutoff hour & business date.
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
@@ -307,9 +338,9 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] bool      excel  = false,
         [FromQuery] int?      branchId = null)
     {
-        // 🕒 BUSINESS DAY OFFSET: The day ends at 2 AM.
-        var from = new DateTime(2000, 1, 1, 2, 0, 0);
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        // 🕒 BUSINESS DAY OFFSET: Uses tenant's configured cutoff hour & business date.
+        var from = new DateTime(2000, 1, 1, TimeHelper.GetBusinessDayEndHour(), 0, 0);
+        var (_, to) = ResolveBusinessDateRange(null, toDate);
 
         int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
@@ -379,33 +410,24 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] bool      excel      = false,
         [FromQuery] int?      branchId   = null)
     {
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
  
         var q = _db.JournalLines
             .AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to);
 
         bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
-        int? isolatedBranchId = !canViewAll ? User.GetBranchId() : null;
-        if (!canViewAll)
+        int? effectiveBranchId = canViewAll ? branchId : User.GetBranchId();
+        if (effectiveBranchId.HasValue)
         {
-            if (isolatedBranchId.HasValue)
-            {
-                if (isolatedBranchId.Value == 5)
-                    q = q.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
-                else
-                    q = q.Where(l => l.BranchId == isolatedBranchId.Value);
-            }
-        }
-        else if (branchId.HasValue)
-        {
-            if (branchId.Value == 5)
-                q = q.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            if (websiteBranchIds.Contains(effectiveBranchId.Value))
+                q = q.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
-                q = q.Where(l => l.BranchId == branchId.Value);
+                q = q.Where(l => l.BranchId == effectiveBranchId.Value);
         }
  
         if (source.HasValue)
@@ -473,12 +495,16 @@ public class FinancialReportsController : ControllerBase
         {
             var openQ = _db.JournalLines.AsNoTracking()
                 .Where(l => accountIds.Contains(l.AccountId)
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate < from);
 
-            if (!canViewAll && isolatedBranchId.HasValue)
+            if (effectiveBranchId.HasValue)
             {
-                openQ = openQ.Where(l => l.BranchId == isolatedBranchId.Value);
+                if (websiteBranchIds.Contains(effectiveBranchId.Value))
+                    openQ = openQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+                else
+                    openQ = openQ.Where(l => l.BranchId == effectiveBranchId.Value);
             }
 
             var openSums = await openQ
@@ -641,9 +667,9 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] string?   sortBy     = null,
         [FromQuery] string?   sortDir    = null)
     {
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
- 
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
+
         int targetId = accountId ?? 0;
         
         // If accountId is missing but we have an entity ID, resolve the control account
@@ -693,7 +719,9 @@ public class FinancialReportsController : ControllerBase
 
  
         var openQ = _db.JournalLines.AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft && l.JournalEntry.EntryDate < from);
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && l.JournalEntry.EntryDate < from);
   
         if (source.HasValue) openQ = openQ.Where(l => l.CostCenter == source.Value);
 
@@ -703,16 +731,16 @@ public class FinancialReportsController : ControllerBase
         {
             if (isolatedBranchId.HasValue)
             {
-                if (isolatedBranchId.Value == 5)
-                    openQ = openQ.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+                if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                    openQ = openQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
                 else
                     openQ = openQ.Where(l => l.BranchId == isolatedBranchId.Value);
             }
         }
         else if (branchId.HasValue) 
         {
-            if (branchId.Value == 5)
-                openQ = openQ.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            if (websiteBranchIds.Contains(branchId.Value))
+                openQ = openQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
                 openQ = openQ.Where(l => l.BranchId == branchId.Value);
         }
@@ -755,22 +783,25 @@ public class FinancialReportsController : ControllerBase
         }
 
         var q = _db.JournalLines.AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft && l.JournalEntry.EntryDate >= from && l.JournalEntry.EntryDate <= to);
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && l.JournalEntry.EntryDate >= from
+                     && l.JournalEntry.EntryDate <= to);
 
         if (!canViewAll)
         {
             if (isolatedBranchId.HasValue)
             {
-                if (isolatedBranchId.Value == 5)
-                    q = q.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+                if (websiteBranchIds.Contains(isolatedBranchId.Value))
+                    q = q.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
                 else
                     q = q.Where(l => l.BranchId == isolatedBranchId.Value);
             }
         }
         else if (branchId.HasValue) 
         {
-            if (branchId.Value == 5)
-                q = q.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            if (websiteBranchIds.Contains(branchId.Value))
+                q = q.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
                 q = q.Where(l => l.BranchId == branchId.Value);
         }
@@ -866,8 +897,8 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] int?      branchId = null,
         [FromQuery] bool      separateFinancing = false)
     {
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
 
         bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
         if (!canViewAll)
@@ -875,6 +906,7 @@ public class FinancialReportsController : ControllerBase
             int? isolatedBranchId = User.GetBranchId();
             if (isolatedBranchId.HasValue) branchId = isolatedBranchId.Value;
         }
+        var isWebsiteBranchFilter = branchId.HasValue && websiteBranchIds.Contains(branchId.Value);
 
         // حسابات النقدية وما في حكمها الحقيقية:
         // 1101 (الخزائن والصناديق)، 1102 (البنوك والشبكات)، 1103 (المحافظ الإلكترونية: فودافون كاش، إنستاباي)
@@ -900,12 +932,18 @@ public class FinancialReportsController : ControllerBase
         // استعلام قيود الفترة المرتبطة بالنقدية
         var cashLinesQuery = _db.JournalLines.AsNoTracking()
             .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
                      && cashIds.Contains(l.AccountId));
 
         if (branchId.HasValue)
-            cashLinesQuery = cashLinesQuery.Where(l => l.BranchId == branchId.Value);
+        {
+            if (isWebsiteBranchFilter)
+                cashLinesQuery = cashLinesQuery.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            else
+                cashLinesQuery = cashLinesQuery.Where(l => l.BranchId == branchId.Value);
+        }
 
         if (source.HasValue)
             cashLinesQuery = cashLinesQuery.Where(l => l.CostCenter == source.Value);
@@ -970,7 +1008,12 @@ public class FinancialReportsController : ControllerBase
         foreach (var entry in entriesInPeriod)
         {
             var cashLinesInEntry = entry.Lines.Where(l => cashIds.Contains(l.AccountId)).ToList();
-            if (branchId.HasValue) cashLinesInEntry = cashLinesInEntry.Where(l => l.BranchId == branchId.Value).ToList();
+            if (branchId.HasValue)
+            {
+                cashLinesInEntry = isWebsiteBranchFilter
+                    ? cashLinesInEntry.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website).ToList()
+                    : cashLinesInEntry.Where(l => l.BranchId == branchId.Value).ToList();
+            }
             if (source.HasValue) cashLinesInEntry = cashLinesInEntry.Where(l => l.CostCenter == source.Value).ToList();
 
             var netCash = cashLinesInEntry.Sum(l => l.Debit - l.Credit);
@@ -1031,17 +1074,20 @@ public class FinancialReportsController : ControllerBase
                 continue;
             }
 
-            var totalRawFlow = validCounterparts.Sum(l => l.Credit - l.Debit);
+            var netSign = Math.Sign(netCash);
+            var sameSignCounterparts = validCounterparts.Where(l => Math.Sign(l.Credit - l.Debit) == netSign).ToList();
+            var allocationList = sameSignCounterparts.Any() ? sameSignCounterparts : validCounterparts;
+            var totalRawFlow = allocationList.Sum(l => l.Credit - l.Debit);
 
-            foreach (var nc in validCounterparts)
+            foreach (var nc in allocationList)
             {
                 var rawFlow = nc.Credit - nc.Debit;
                 if (Math.Abs(rawFlow) < 0.001m) continue;
 
-                // توزيع netCash بنسبة الطرف المقابل لضمان مطابقة 100% مع صافي حركة النقدية
-                var flowAmount = Math.Abs(totalRawFlow) > 0.001m 
-                    ? netCash * (rawFlow / totalRawFlow) 
-                    : rawFlow;
+                // توزيع netCash بنسبة الأطراف الموافقة لاتجاه التدفق لضمان عدم انقلاب الإشارة عند تعدد الأطراف
+                var flowAmount = Math.Abs(totalRawFlow) > 0.001m
+                    ? netCash * (rawFlow / totalRawFlow)
+                    : 0m;
 
                 var item = new CashFlowItem(
                     entry.EntryDate,
@@ -1075,8 +1121,15 @@ public class FinancialReportsController : ControllerBase
         var cashBalancesQuery = _db.JournalLines.AsNoTracking()
             .Where(l => cashIds.Contains(l.AccountId)
                      && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate <= to);
-        if (branchId.HasValue) cashBalancesQuery = cashBalancesQuery.Where(l => l.BranchId == branchId.Value);
+        if (branchId.HasValue)
+        {
+            if (isWebsiteBranchFilter)
+                cashBalancesQuery = cashBalancesQuery.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            else
+                cashBalancesQuery = cashBalancesQuery.Where(l => l.BranchId == branchId.Value);
+        }
 
         var cashBalancesByAccount = await cashBalancesQuery
             .GroupBy(l => l.AccountId)
@@ -1492,32 +1545,44 @@ public class FinancialReportsController : ControllerBase
         [FromQuery] int       employeeId,
         [FromQuery] DateTime? fromDate  = null,
         [FromQuery] DateTime? toDate    = null,
-        [FromQuery] bool      excel     = false)
+        [FromQuery] bool      excel     = false,
+        [FromQuery] int?      branchId  = null)
     {
-        var from = fromDate?.Date ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1);
-        var to   = toDate?.Date.AddDays(1).AddTicks(-1) ?? TimeHelper.GetEgyptTime();
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? effectiveBranchId = canViewAll ? branchId : User.GetBranchId();
 
         var emp = await _db.Employees.AsNoTracking().Include(e => e.Account).FirstOrDefaultAsync(e => e.Id == employeeId);
         if (emp == null) return NotFound(new { message = "Employee not found" });
-        var jeLines = await _db.JournalLines
+        var jeLinesQuery = _db.JournalLines
             .AsNoTracking()
             .Include(l => l.JournalEntry)
             .Include(l => l.Account)
             .Where(l => l.EmployeeId == employeeId
-                     && l.JournalEntry.Status != JournalEntryStatus.Draft
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
-                     && l.JournalEntry.EntryDate <= to)
+                     && l.JournalEntry.EntryDate <= to);
+        if (effectiveBranchId.HasValue)
+            jeLinesQuery = jeLinesQuery.Where(l => l.BranchId == effectiveBranchId.Value);
+
+        var jeLines = await jeLinesQuery
             .OrderBy(l => l.JournalEntry.EntryDate)
             .ThenBy(l => l.JournalEntry.CreatedAt)
             .ThenBy(l => l.JournalEntryId)
             .ThenBy(l => l.Id)
             .ToListAsync();
 
-        var openBal = await _db.JournalLines
+        var openBalQuery = _db.JournalLines
             .AsNoTracking()
             .Where(l => l.EmployeeId == employeeId
-                     && l.JournalEntry.Status != JournalEntryStatus.Draft
-                     && l.JournalEntry.EntryDate < from)
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && l.JournalEntry.EntryDate < from);
+        if (effectiveBranchId.HasValue)
+            openBalQuery = openBalQuery.Where(l => l.BranchId == effectiveBranchId.Value);
+
+        var openBal = await openBalQuery
             .SumAsync(l => (decimal?)(l.Debit - l.Credit)) ?? 0m;
 
         var advancesList = await _db.EmployeeAdvances
@@ -1645,11 +1710,13 @@ public class FinancialReportsController : ControllerBase
           .ThenBy(r => r.JournalEntryId ?? 0)
           .ToList();
 
-        // Calculate running balance
+        // Calculate running balance across combined journal + payroll rows
         decimal currentBal = openBal;
-        foreach(var row in statementRows) {
+        for (int idx = 0; idx < statementRows.Count; idx++)
+        {
+            var row = statementRows[idx];
             currentBal += (row.Debit - row.Credit);
-            // We can't mutate row.Balance if it's a record without { get; set; }, but let's assume it's just a summary.
+            statementRows[idx] = row with { Balance = currentBal };
         }
 
         return Ok(new EmployeeStatementDto(
@@ -1668,10 +1735,21 @@ public class FinancialReportsController : ControllerBase
     [HttpGet("vat-report")]
     public async Task<IActionResult> VatReport(
         [FromQuery] DateTime? fromDate = null,
-        [FromQuery] DateTime? toDate   = null)
+        [FromQuery] DateTime? toDate   = null,
+        [FromQuery] int?      branchId = null)
     {
-        var from = fromDate?.Date ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1);
-        var to   = toDate?.Date.AddDays(1).AddTicks(-1) ?? TimeHelper.GetEgyptTime();
+        var (from, to) = ResolveBusinessDateRange(fromDate, toDate);
+        bool canViewAll = await User.HasViewAllBranchesAsync(HttpContext);
+        int? isolatedBranchId = canViewAll ? branchId : User.GetBranchId();
+        var websiteBranchIds = await ResolveWebsiteBranchIdsAsync();
+        bool isWebsiteBranch = isolatedBranchId.HasValue && websiteBranchIds.Contains(isolatedBranchId.Value);
+
+        var configuredVatRate = await _db.StoreInfo
+            .AsNoTracking()
+            .Select(s => (decimal?)s.VatRatePercent)
+            .FirstOrDefaultAsync() ?? 14m;
+        if (configuredVatRate <= 0) configuredVatRate = 14m;
+        var vatRateDecimal = configuredVatRate / 100m;
 
         // 1. Fetch system mappings to resolve VAT and Sales Return accounts
         var mappings = await _db.AccountSystemMappings
@@ -1687,10 +1765,19 @@ public class FinancialReportsController : ControllerBase
         // ==========================================
 
         // Query aggregated OrderItems totals directly in SQL instead of loading all 12k+ rows
-        var salesAgg = await _db.OrderItems
+        var salesItemsQ = _db.OrderItems
             .AsNoTracking()
             .Where(oi => oi.Order.CreatedAt >= from && oi.Order.CreatedAt <= to
-                      && oi.Order.Status != OrderStatus.Cancelled)
+                      && oi.Order.Status != OrderStatus.Cancelled);
+
+        if (isolatedBranchId.HasValue)
+        {
+            salesItemsQ = isWebsiteBranch
+                ? salesItemsQ.Where(oi => oi.Order.Source == OrderSource.Website || (oi.Order.BranchId.HasValue && websiteBranchIds.Contains(oi.Order.BranchId.Value)))
+                : salesItemsQ.Where(oi => oi.Order.BranchId == isolatedBranchId.Value);
+        }
+
+        var salesAgg = await salesItemsQ
             .GroupBy(_ => 1)
             .Select(g => new
             {
@@ -1713,12 +1800,21 @@ public class FinancialReportsController : ControllerBase
 
         if (salesReturnAccountId.HasValue)
         {
-            var salesReturnLines = await _db.JournalLines
+            var salesReturnLinesQ = _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.AccountId == salesReturnAccountId.Value
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate >= from
-                         && l.JournalEntry.EntryDate <= to)
+                         && l.JournalEntry.EntryDate <= to);
+            if (isolatedBranchId.HasValue)
+            {
+                salesReturnLinesQ = isWebsiteBranch
+                    ? salesReturnLinesQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website)
+                    : salesReturnLinesQ.Where(l => l.BranchId == isolatedBranchId.Value);
+            }
+
+            var salesReturnLines = await salesReturnLinesQ
                 .Select(l => new
                 {
                     l.Debit,
@@ -1784,13 +1880,21 @@ public class FinancialReportsController : ControllerBase
         decimal returnedSalesVat14Tax = 0;
         if (vatOutputId.HasValue)
         {
-            returnedSalesVat14Tax = await _db.JournalLines
+            var vatOutQ = _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.AccountId == vatOutputId.Value
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate >= from
                          && l.JournalEntry.EntryDate <= to
-                         && l.JournalEntry.Type == JournalEntryType.SalesReturn)
+                         && l.JournalEntry.Type == JournalEntryType.SalesReturn);
+            if (isolatedBranchId.HasValue)
+            {
+                vatOutQ = isWebsiteBranch
+                    ? vatOutQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website)
+                    : vatOutQ.Where(l => l.BranchId == isolatedBranchId.Value);
+            }
+            returnedSalesVat14Tax = await vatOutQ
                 .SumAsync(l => (decimal?)(l.Debit - l.Credit)) ?? 0m;
         }
 
@@ -1817,10 +1921,16 @@ public class FinancialReportsController : ControllerBase
         // ==========================================
 
         // Query aggregated PurchaseInvoiceItems totals directly in SQL
-        var purchaseAgg = await _db.PurchaseInvoiceItems
+        var purchaseItemsQ = _db.PurchaseInvoiceItems
             .AsNoTracking()
             .Where(pi => pi.Invoice.InvoiceDate >= from && pi.Invoice.InvoiceDate <= to
-                      && pi.Invoice.Status != PurchaseInvoiceStatus.Cancelled)
+                      && pi.Invoice.Status != PurchaseInvoiceStatus.Cancelled);
+        if (isolatedBranchId.HasValue)
+        {
+            purchaseItemsQ = purchaseItemsQ.Where(pi => pi.Invoice.BranchId == isolatedBranchId.Value);
+        }
+
+        var purchaseAgg = await purchaseItemsQ
             .GroupBy(_ => 1)
             .Select(g => new
             {
@@ -1840,9 +1950,15 @@ public class FinancialReportsController : ControllerBase
         decimal purchaseExemptNet = 0;
 
         // Fetch Purchase Returns from PurchaseReturns table with projected item details
-        var purchaseReturns = await _db.PurchaseReturns
+        var purchaseReturnsQ = _db.PurchaseReturns
             .AsNoTracking()
-            .Where(r => r.ReturnDate >= from && r.ReturnDate <= to)
+            .Where(r => r.ReturnDate >= from && r.ReturnDate <= to);
+        if (isolatedBranchId.HasValue)
+        {
+            purchaseReturnsQ = purchaseReturnsQ.Where(r => r.BranchId == isolatedBranchId.Value || (r.Invoice != null && r.Invoice.BranchId == isolatedBranchId.Value));
+        }
+
+        var purchaseReturns = await purchaseReturnsQ
             .Select(r => new
             {
                 r.TaxAmount,
@@ -1866,7 +1982,7 @@ public class FinancialReportsController : ControllerBase
         {
             foreach (var item in r.Items)
             {
-                decimal rate = item.HasInvoiceItem ? item.InvoiceTaxRate : (r.TaxAmount > 0 ? 14m : 0m);
+                decimal rate = item.HasInvoiceItem ? item.InvoiceTaxRate : (r.TaxAmount > 0 ? configuredVatRate : 0m);
                 bool hasTax = item.HasInvoiceItem ? (item.InvoiceTaxRate > 0) : (r.TaxAmount > 0);
                 
                 decimal itemNet = item.TotalCost;
@@ -1915,14 +2031,23 @@ public class FinancialReportsController : ControllerBase
 
         if (vatInputId.HasValue)
         {
-            var manualVatAmounts = await _db.JournalLines
+            var manualVatQ = _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.AccountId == vatInputId.Value
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate >= from
                          && l.JournalEntry.EntryDate <= to
                          && l.OrderId == null && l.JournalEntry.OrderId == null
-                         && l.PurchaseInvoiceId == null && l.JournalEntry.PurchaseInvoiceId == null)
+                         && l.PurchaseInvoiceId == null && l.JournalEntry.PurchaseInvoiceId == null);
+            if (isolatedBranchId.HasValue)
+            {
+                manualVatQ = isWebsiteBranch
+                    ? manualVatQ.Where(l => (l.BranchId.HasValue && websiteBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website)
+                    : manualVatQ.Where(l => l.BranchId == isolatedBranchId.Value);
+            }
+
+            var manualVatAmounts = await manualVatQ
                 .Select(l => l.Debit - l.Credit)
                 .ToListAsync();
 
@@ -1930,7 +2055,7 @@ public class FinancialReportsController : ControllerBase
             {
                 if (vatAmount == 0) continue;
 
-                decimal netAmount = Math.Round(vatAmount / 0.14m, 2);
+                decimal netAmount = Math.Round(vatAmount / vatRateDecimal, 2);
                 manualPurchaseNet += netAmount;
                 manualPurchaseTax += vatAmount;
             }
@@ -1957,6 +2082,7 @@ public class FinancialReportsController : ControllerBase
 
         return Ok(new {
             from, to,
+            vatRatePercent = configuredVatRate,
             salesGrid,
             purchasesGrid,
             summary = new {

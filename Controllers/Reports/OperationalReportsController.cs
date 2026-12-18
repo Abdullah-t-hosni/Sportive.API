@@ -136,8 +136,10 @@ public class OperationalReportsController : ControllerBase
         if (!excel && _cache.TryGetValue(cacheKey, out var cachedData))
             return Ok(cachedData);
         // 🕒 BUSINESS DAY OFFSET: The day ends at 2 AM.
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var from = (fromDate ?? new DateTime(bizToday.Year, 1, 1)).Date.AddHours(endHour);
+        var to   = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
 
         if (customerId == null && !string.IsNullOrEmpty(search))
         {
@@ -179,7 +181,11 @@ public class OperationalReportsController : ControllerBase
         // ✅ REFACTORED TO LEDGER-BASED (Customer Receivable Accounts Only)
         // 1. Calculate Prior Balance
         var priorQuery = _db.JournalLines
-            .Where(l => l.CustomerId == customerId && l.JournalEntry.EntryDate < from && l.JournalEntry.Status != JournalEntryStatus.Draft && custAccIds.Contains(l.AccountId));
+            .Where(l => l.CustomerId == customerId
+                     && l.JournalEntry.EntryDate < from
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && custAccIds.Contains(l.AccountId));
         
         if (branchId.HasValue)
         {
@@ -191,7 +197,12 @@ public class OperationalReportsController : ControllerBase
         // 2. ديون العملاء (عمر الدين)
         var entriesQuery = _db.JournalLines
             .Include(l => l.JournalEntry)
-            .Where(l => l.CustomerId == customerId && l.JournalEntry.EntryDate >= from && l.JournalEntry.EntryDate <= to && l.JournalEntry.Status != JournalEntryStatus.Draft && custAccIds.Contains(l.AccountId));
+            .Where(l => l.CustomerId == customerId
+                     && l.JournalEntry.EntryDate >= from
+                     && l.JournalEntry.EntryDate <= to
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && custAccIds.Contains(l.AccountId));
 
         if (branchId.HasValue)
         {
@@ -281,8 +292,10 @@ public class OperationalReportsController : ControllerBase
         if (!excel && _cache.TryGetValue(cacheKey, out var cachedData))
             return Ok(cachedData);
         // 🕒 BUSINESS DAY OFFSET: The day ends at 2 AM.
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var from = (fromDate ?? new DateTime(bizToday.Year, 1, 1)).Date.AddHours(endHour);
+        var to   = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
 
         if (supplierId == null && !string.IsNullOrEmpty(search))
         {
@@ -313,7 +326,11 @@ public class OperationalReportsController : ControllerBase
 
         // ✅ REFACTORED TO LEDGER-BASED (Supplier Payable Accounts Only)
         var priorQuery = _db.JournalLines
-            .Where(l => l.SupplierId == supplierId && l.JournalEntry.EntryDate < from && l.JournalEntry.Status != JournalEntryStatus.Draft && suppAccIds.Contains(l.AccountId));
+            .Where(l => l.SupplierId == supplierId
+                     && l.JournalEntry.EntryDate < from
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && suppAccIds.Contains(l.AccountId));
 
         if (branchId.HasValue)
         {
@@ -324,7 +341,12 @@ public class OperationalReportsController : ControllerBase
 
         var entriesQuery = _db.JournalLines
             .Include(l => l.JournalEntry)
-            .Where(l => l.SupplierId == supplierId && l.JournalEntry.EntryDate >= from && l.JournalEntry.EntryDate <= to && l.JournalEntry.Status != JournalEntryStatus.Draft && suppAccIds.Contains(l.AccountId));
+            .Where(l => l.SupplierId == supplierId
+                     && l.JournalEntry.EntryDate >= from
+                     && l.JournalEntry.EntryDate <= to
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
+                     && suppAccIds.Contains(l.AccountId));
 
         if (branchId.HasValue)
         {
@@ -427,7 +449,9 @@ public class OperationalReportsController : ControllerBase
         var ledgerQuery = _db.JournalLines
             .AsNoTracking()
             .Where(l => l.CustomerId != null && l.Account.Code.StartsWith("1107"))
-            .Where(l => l.JournalEntry.EntryDate <= asOf && (l.JournalEntry.Status != JournalEntryStatus.Draft));
+            .Where(l => l.JournalEntry.EntryDate <= asOf
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null);
 
         if (branchId.HasValue)
         {
@@ -559,7 +583,9 @@ public class OperationalReportsController : ControllerBase
             var ledgerQuery = _db.JournalLines
                 .AsNoTracking()
                 .Where(l => l.SupplierId != null && l.Account.Code.StartsWith("2101"))
-                .Where(l => l.JournalEntry.EntryDate <= asOf && l.JournalEntry.Status != JournalEntryStatus.Draft);
+                .Where(l => l.JournalEntry.EntryDate <= asOf
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null);
 
             if (branchId.HasValue)
             {
@@ -1074,8 +1100,10 @@ public class OperationalReportsController : ControllerBase
         if (!excel && _cache.TryGetValue(cacheKey, out var cachedData))
             return Ok(cachedData);
 
-        var from = (fromDate ?? new DateTime(TimeHelper.GetEgyptTime().Year, 1, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? TimeHelper.GetEgyptTime()).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var from = (fromDate ?? new DateTime(bizToday.Year, 1, 1)).Date.AddHours(endHour);
+        var to   = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
 
         // ✅ LEDGER-BASED RECONCILIATION
         await _db.Database.OpenConnectionAsync();
@@ -3278,21 +3306,23 @@ public class OperationalReportsController : ControllerBase
             .ToList();
 
         // 4. Filter by Aging Cutoff
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
         var agingRows = productsData
             .Where(p => (p.LastSaleDate ?? p.CreatedAt) <= cutoff)
             .Select(p => {
-                var effectiveDate = p.LastSaleDate ?? p.CreatedAt;
                 return new {
                     p.Id, 
                     p.NameAr, 
                     p.SKU, 
                     p.TotalStock, 
                     p.Price,
-                    DaysSinceLastSale = p.LastSaleDate == null ? 999 : (int)(TimeHelper.GetEgyptTime() - effectiveDate).TotalDays,
+                    DaysSinceLastSale = p.LastSaleDate == null
+                        ? (int?)null
+                        : Math.Max(0, (int)(bizToday - TimeHelper.GetBusinessDate(p.LastSaleDate.Value)).TotalDays),
                     Value = p.TotalStock * p.Price
                 };
             })
-            .OrderByDescending(p => p.DaysSinceLastSale)
+            .OrderByDescending(p => p.DaysSinceLastSale ?? int.MaxValue)
             .ToList();
 
         if (excel)
@@ -3315,7 +3345,7 @@ public class OperationalReportsController : ControllerBase
                 ws.Cell(r, 1).Value = item.SKU;
                 ws.Cell(r, 2).Value = item.NameAr;
                 ws.Cell(r, 3).Value = item.TotalStock;
-                ws.Cell(r, 4).Value = item.DaysSinceLastSale == 999 ? "لم يُباع أبداً" : item.DaysSinceLastSale.ToString();
+                ws.Cell(r, 4).Value = item.DaysSinceLastSale == null ? "لم يُباع أبداً" : item.DaysSinceLastSale.Value.ToString();
                 ws.Cell(r, 5).Value = item.Value;
                 r++;
             }
@@ -3351,9 +3381,10 @@ public class OperationalReportsController : ControllerBase
         [FromQuery] int?         branchId   = null,
         [FromQuery] bool         excel      = false)
     {
-        var now = TimeHelper.GetEgyptTime();
-        var from = (fromDate ?? now).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to   = (toDate ?? now).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var from = (fromDate ?? bizToday).Date.AddHours(endHour);
+        var to   = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
 
         await _db.Database.OpenConnectionAsync();
         try
@@ -4177,9 +4208,11 @@ public class OperationalReportsController : ControllerBase
         [FromQuery] bool excel = false,
         [FromQuery] int? branchId = null)
     {
-        var now = TimeHelper.GetEgyptTime();
-        var from = (fromDate ?? new DateTime(now.Year, now.Month, 1)).Date.AddHours(TimeHelper.GetBusinessDayEndHour());
-        var to = (toDate ?? now).Date.AddDays(1).AddHours(TimeHelper.GetBusinessDayEndHour()).AddTicks(-1);
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var endHour = TimeHelper.GetBusinessDayEndHour();
+        var from = (fromDate ?? new DateTime(bizToday.Year, bizToday.Month, 1)).Date.AddHours(endHour);
+        var to = (toDate ?? bizToday).Date.AddDays(1).AddHours(endHour).AddTicks(-1);
+        int? isolatedBranchId = await User.HasViewAllBranchesAsync(HttpContext) ? branchId : User.GetBranchId();
 
         // 1. Resolve Account Mappings with Chart of Accounts fallback
         var maps = await _db.AccountSystemMappings.ToDictionaryAsync(m => m.Key.ToLower(), m => m.AccountId);
@@ -4231,16 +4264,23 @@ public class OperationalReportsController : ControllerBase
         // 2. Query General Ledger lines aggregated per JournalEntryId in SQL
         var glQuery = _db.JournalLines.AsNoTracking()
             .Where(l => targetAccIds.Contains(l.AccountId)
-                     && l.JournalEntry.Status != JournalEntryStatus.Draft
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to);
 
-        if (branchId.HasValue)
+        if (isolatedBranchId.HasValue)
         {
-            if (branchId.Value == 5)
-                glQuery = glQuery.Where(l => l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
+            var webBranchIds = await _db.Branches.AsNoTracking()
+                .Where(b => b.Name.Contains("متجر") || b.Name.Contains("الموقع") || b.Name.Contains("أونلاين") || b.Name.Contains("اونلاين") || b.Name.Contains("الويب") || b.Name.ToLower().Contains("online") || b.Name.ToLower().Contains("website"))
+                .Select(b => b.Id)
+                .ToListAsync();
+            if (webBranchIds.Count == 0) webBranchIds.Add(5);
+
+            if (webBranchIds.Contains(isolatedBranchId.Value))
+                glQuery = glQuery.Where(l => (l.BranchId.HasValue && webBranchIds.Contains(l.BranchId.Value)) || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website);
             else
-                glQuery = glQuery.Where(l => l.BranchId == branchId.Value);
+                glQuery = glQuery.Where(l => l.BranchId == isolatedBranchId.Value);
         }
 
         int srAcc = salesRevAccId ?? -1;
@@ -4339,13 +4379,16 @@ public class OperationalReportsController : ControllerBase
 
         invoiceCandidateRows = invoiceCandidateRows.OrderByDescending(x => x.EntryDate).ToList();
 
-        decimal totalGrossSales = entryAggs.Sum(e => e.Sales);
-        decimal totalDiscounts = entryAggs.Sum(e => e.Disc);
-        decimal totalReturns = entryAggs.Sum(e => e.Ret);
+        var includedJeIds = invoiceCandidateRows.Select(r => r.JournalEntryId).ToHashSet();
+        var includedAggs = entryAggs.Where(e => includedJeIds.Contains(e.JournalEntryId)).ToList();
+
+        decimal totalGrossSales = includedAggs.Sum(e => e.Sales);
+        decimal totalDiscounts = includedAggs.Sum(e => e.Disc);
+        decimal totalReturns = includedAggs.Sum(e => e.Ret);
 
         var totalInvoices = invoiceCandidateRows.Count;
         var totalRevenue = totalGrossSales - totalDiscounts - totalReturns;
-        var totalCost = entryAggs.Sum(e => e.Cogs);
+        var totalCost = includedAggs.Sum(e => e.Cogs);
         var totalProfit = totalRevenue - totalCost;
         var averageMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
 
@@ -4944,7 +4987,8 @@ public class OperationalReportsController : ControllerBase
 
             // Consolidated 12-month Revenue & Expenses (1 GroupBy query instead of 2)
             var monthlyTrendQuery = _db.JournalLines.AsNoTracking()
-                .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+                .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate >= startPeriod
                          && l.JournalEntry.EntryDate <= endPeriod
                          && (l.Account.Type == AccountType.Revenue || l.Account.Code.StartsWith("4")
@@ -4996,7 +5040,8 @@ public class OperationalReportsController : ControllerBase
 
             // --- 4 & 9. Consolidated Cash Outflows & Split Expenses ---
             var expenseLinesQuery = _db.JournalLines.AsNoTracking()
-                .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+                .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && l.JournalEntry.EntryDate >= minExpStart
                          && l.JournalEntry.EntryDate <= dayEnd
                          && (l.Account.Type == AccountType.Expense
@@ -5139,7 +5184,8 @@ public class OperationalReportsController : ControllerBase
             var detailedExpenseQuery = _db.JournalLines.AsNoTracking()
                 .Where(l =>
                     l.JournalEntry.EntryDate >= dayStart && l.JournalEntry.EntryDate <= dayEnd
-                    && l.JournalEntry.Status != JournalEntryStatus.Draft
+                    && l.JournalEntry.Status == JournalEntryStatus.Posted
+                    && l.JournalEntry.ReversalOfId == null
                     && l.Debit > 0
                     && (l.Account.Type == AccountType.Expense
                         || l.Account.Code.StartsWith("5")
@@ -5194,7 +5240,8 @@ public class OperationalReportsController : ControllerBase
             var detailedAccountMovQuery = _db.JournalLines.AsNoTracking()
                 .Where(l =>
                     l.JournalEntry.EntryDate >= dayStart && l.JournalEntry.EntryDate <= dayEnd
-                    && l.JournalEntry.Status != JournalEntryStatus.Draft
+                    && l.JournalEntry.Status == JournalEntryStatus.Posted
+                    && l.JournalEntry.ReversalOfId == null
                     && (allowedAccountIds.Contains(l.AccountId) || l.Account.NameAr.Contains("أرباح") || l.Account.NameAr.Contains("ارباح") || l.Account.NameAr.Contains("مبقاة"))
                     && (string.IsNullOrEmpty(l.JournalEntry.Reference) || !l.JournalEntry.Reference.StartsWith("SHIFT-CLOSE")));
 
@@ -5848,10 +5895,11 @@ public class OperationalReportsController : ControllerBase
         // ════════════════════════════════════════════════════════════════════════
         var glAccountAggs = await _db.JournalLines
             .AsNoTracking()
-            .Where(l => l.JournalEntry.Status != JournalEntryStatus.Draft
+            .Where(l => l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
-                     && (l.BranchId == 5 || l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website || (eComBranchId.HasValue && l.BranchId == eComBranchId.Value))
+                     && (l.CostCenter == OrderSource.Website || l.JournalEntry.CostCenter == OrderSource.Website || (eComBranchId.HasValue && l.BranchId == eComBranchId.Value))
                      && (l.Account.Code.StartsWith("4") || l.Account.Code.StartsWith("5")))
             .GroupBy(l => new { l.Account.Id, l.Account.Code, l.Account.NameAr, l.Account.Type })
             .Select(g => new {
@@ -6145,7 +6193,8 @@ public class OperationalReportsController : ControllerBase
             var custPriorQuery = _db.JournalLines
                 .Where(l => l.CustomerId == customer.Id
                          && l.JournalEntry.EntryDate < from
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && custAccIds.Contains(l.AccountId));
             if (branchId.HasValue) custPriorQuery = custPriorQuery.Where(l => l.BranchId == branchId.Value);
 
@@ -6159,7 +6208,8 @@ public class OperationalReportsController : ControllerBase
             var suppPriorQuery = _db.JournalLines
                 .Where(l => l.SupplierId == supplier.Id
                          && l.JournalEntry.EntryDate < from
-                         && l.JournalEntry.Status != JournalEntryStatus.Draft
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.JournalEntry.ReversalOfId == null
                          && suppAccIds.Contains(l.AccountId));
             if (branchId.HasValue) suppPriorQuery = suppPriorQuery.Where(l => l.BranchId == branchId.Value);
 
@@ -6176,7 +6226,8 @@ public class OperationalReportsController : ControllerBase
                      && l.CustomerId == customer.Id
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
-                     && l.JournalEntry.Status != JournalEntryStatus.Draft
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && custAccIds.Contains(l.AccountId));
 
         var suppLinesQuery = _db.JournalLines
@@ -6186,7 +6237,8 @@ public class OperationalReportsController : ControllerBase
                      && l.SupplierId == supplier.Id
                      && l.JournalEntry.EntryDate >= from
                      && l.JournalEntry.EntryDate <= to
-                     && l.JournalEntry.Status != JournalEntryStatus.Draft
+                     && l.JournalEntry.Status == JournalEntryStatus.Posted
+                     && l.JournalEntry.ReversalOfId == null
                      && suppAccIds.Contains(l.AccountId));
 
         if (branchId.HasValue)

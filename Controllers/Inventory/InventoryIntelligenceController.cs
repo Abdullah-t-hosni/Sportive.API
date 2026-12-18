@@ -5,13 +5,14 @@ using Microsoft.EntityFrameworkCore;
 using Sportive.API.Data;
 using Sportive.API.Models;
 using Sportive.API.Services;
+using Sportive.API.Extensions;
 using Sportive.API.Utils;
 using System.Security.Claims;
 
 namespace Sportive.API.Controllers;
 
 /// <summary>
-/// Inventory Intelligence Controller â€” Phase 2 Enhancements
+/// Inventory Intelligence Controller — Phase 2 Enhancements
 /// </summary>
 [ApiController]
 [Route("api/operationalreports")]
@@ -26,21 +27,38 @@ public class InventoryIntelligenceController : ControllerBase
         _accounting = accounting;
     }
 
+    private async Task<int?> ResolveEffectiveBranchIdAsync(int? requestedBranchId)
+    {
+        if (await User.HasViewAllBranchesAsync(HttpContext))
+            return requestedBranchId;
+        return User.GetBranchId();
+    }
+
  
     // 13. (Payables Weekly Schedule)
     // GET /api/operationalreports/payables-schedule?weeks=4
  
     [HttpGet("payables-schedule")]
-    public async Task<IActionResult> PayablesSchedule([FromQuery] int weeks = 4)
+    public async Task<IActionResult> PayablesSchedule([FromQuery] int weeks = 4, [FromQuery] int? branchId = null)
     {
-        var today = TimeHelper.GetEgyptTime().Date;
+        weeks = Math.Clamp(weeks, 1, 52);
+        var today = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var effectiveBranchId = await ResolveEffectiveBranchIdAsync(branchId);
 
-        var invoices = await _db.PurchaseInvoices
+        var invoicesQuery = _db.PurchaseInvoices
+            .AsNoTracking()
             .Include(i => i.Supplier)
             .Where(i => i.Status != PurchaseInvoiceStatus.Cancelled
                      && i.Status != PurchaseInvoiceStatus.Returned
-                     && (i.TotalAmount - i.PaidAmount - i.ReturnedAmount) > 0)
-            .ToListAsync();
+                     && i.Status != PurchaseInvoiceStatus.Paid
+                     && (i.TotalAmount - i.PaidAmount - i.ReturnedAmount) > 0);
+
+        if (effectiveBranchId.HasValue)
+        {
+            invoicesQuery = invoicesQuery.Where(i => i.BranchId == effectiveBranchId.Value);
+        }
+
+        var invoices = await invoicesQuery.ToListAsync();
 
         var buckets = new List<object>();
         decimal grandTotal = 0;
@@ -109,18 +127,56 @@ public class InventoryIntelligenceController : ControllerBase
             });
         }
 
-        var undated       = invoices.Where(i => !i.DueDate.HasValue && i.PaymentTerms == PaymentTerms.Credit).ToList();
+        var horizonEnd = today.AddDays(weeks * 7 - 1);
+        var beyondHorizon = invoices
+            .Where(i => i.DueDate.HasValue && i.DueDate.Value.Date > horizonEnd)
+            .ToList();
+        var beyondHorizonAmount = beyondHorizon.Sum(i => i.RemainingAmount);
+        var beyondHorizonInvoices = beyondHorizon
+            .Select(i => new
+            {
+                i.Id,
+                i.InvoiceNumber,
+                SupplierName  = i.Supplier.Name,
+                SupplierPhone = i.Supplier.Phone,
+                DueDate       = i.DueDate!.Value.ToString("yyyy-MM-dd"),
+                i.RemainingAmount,
+                i.TotalAmount,
+                DaysUntilDue  = (int)(i.DueDate!.Value.Date - today).TotalDays
+            })
+            .OrderBy(x => x.DaysUntilDue)
+            .ToList<object>();
+
+        var undated       = invoices.Where(i => !i.DueDate.HasValue).ToList();
         var undatedAmount = undated.Sum(i => i.RemainingAmount);
+        var undatedInvoices = undated
+            .Select(i => new
+            {
+                i.Id,
+                i.InvoiceNumber,
+                SupplierName  = i.Supplier.Name,
+                SupplierPhone = i.Supplier.Phone,
+                InvoiceDate   = i.InvoiceDate.ToString("yyyy-MM-dd"),
+                i.RemainingAmount,
+                i.TotalAmount
+            })
+            .OrderBy(x => x.InvoiceDate)
+            .ToList<object>();
 
         return Ok(new
         {
             today         = today.ToString("yyyy-MM-dd"),
             weeks,
             grandTotal,
+            grandTotalAllDue = grandTotal + undatedAmount + beyondHorizonAmount,
             totalOverdue  = overdueTot,
             buckets,
             undatedCount  = undated.Count,
-            undatedAmount
+            undatedAmount,
+            undatedInvoices,
+            beyondHorizonCount = beyondHorizon.Count,
+            beyondHorizonAmount,
+            beyondHorizonInvoices
         });
     }
 
@@ -134,8 +190,12 @@ public class InventoryIntelligenceController : ControllerBase
         [FromQuery] bool  zeroOnly   = false,
         [FromQuery] int   page       = 1,
         [FromQuery] int   pageSize   = 50,
-        [FromQuery] bool  excel      = false)
+        [FromQuery] bool  excel      = false,
+        [FromQuery] int?  branchId   = null,
+        [FromQuery] int?  warehouseId = null)
     {
+        var effectiveBranchId = await ResolveEffectiveBranchIdAsync(branchId);
+
         await _db.Database.OpenConnectionAsync();
         try
         {
@@ -144,11 +204,6 @@ public class InventoryIntelligenceController : ControllerBase
             .Where(v => v.Product != null
                      && (v.Product.Status == ProductStatus.Active
                       || v.Product.Status == ProductStatus.OutOfStock));
-
-        if (zeroOnly)
-            q = q.Where(v => v.StockQuantity <= 0);
-        else
-            q = q.Where(v => v.StockQuantity <= (v.ReorderLevel > 0 ? v.ReorderLevel : threshold));
 
         if (categoryId.HasValue && categoryId > 0)
         {
@@ -162,48 +217,90 @@ public class InventoryIntelligenceController : ControllerBase
             q = q.Where(v => v.Product!.BrandId.HasValue && bIds.Contains(v.Product.BrandId.Value));
         }
 
-        var counts = await q
-            .GroupBy(_ => 1)
-            .Select(g => new
-            {
-                TotalAlerts    = g.Count(),
-                ZeroStockCount = g.Count(v => v.StockQuantity <= 0),
-                CriticalCount  = g.Count(v => v.StockQuantity == 1)
-            })
-            .FirstOrDefaultAsync();
-        var totalAlerts = counts?.TotalAlerts ?? 0;
-        pageSize = Math.Clamp(pageSize, 1, 200);
+        Dictionary<int, int>? warehouseStockMap = null;
+        if (warehouseId.HasValue || effectiveBranchId.HasValue)
+        {
+            var whQuery = _db.Warehouses
+                .AsNoTracking()
+                .Where(w => w.IsActive
+                         && !w.Name.Contains("هالك")
+                         && !w.Name.Contains("تالف")
+                         && !w.Name.ToLower().Contains("damaged"));
 
-        var variantsQuery = q
-            .OrderBy(v => v.StockQuantity)
-            .ThenBy(v => v.Product!.NameAr)
+            if (warehouseId.HasValue)
+                whQuery = whQuery.Where(w => w.Id == warehouseId.Value);
+            if (effectiveBranchId.HasValue)
+                whQuery = whQuery.Where(w => w.BranchId == effectiveBranchId.Value);
+
+            var targetWarehouseIds = await whQuery.Select(w => w.Id).ToListAsync();
+
+            warehouseStockMap = targetWarehouseIds.Count == 0
+                ? new Dictionary<int, int>()
+                : await _db.ProductWarehouseStocks
+                    .AsNoTracking()
+                    .Where(s => targetWarehouseIds.Contains(s.WarehouseId))
+                    .GroupBy(s => s.ProductVariantId)
+                    .Select(g => new { VariantId = g.Key, Qty = g.Sum(s => s.Quantity) })
+                    .ToDictionaryAsync(x => x.VariantId, x => x.Qty);
+        }
+
+        var rawVariants = await q
             .Select(v => new
             {
-                productId         = v.ProductId,
-                productName       = v.Product!.NameAr,
-                sku               = v.Product!.SKU,
-                categoryName      = v.Product!.Category != null ? v.Product.Category.NameAr : "",
-                variantId         = v.Id,
-                size              = v.Size,
-                color             = v.ColorAr ?? v.Color,
-                stockQuantity     = v.StockQuantity,
-                reorderPoint      = v.ReorderLevel > 0 ? v.ReorderLevel : threshold,
-                suggestedQuantity = Math.Max(0, (v.ReorderLevel > 0 ? v.ReorderLevel : threshold) - v.StockQuantity),
-                isZero            = v.StockQuantity <= 0,
-                isCritical        = v.StockQuantity == 1,
-                costValue         = (decimal)v.StockQuantity * (v.Product!.CostPrice ?? 0)
-            });
+                productId    = v.ProductId,
+                productName  = v.Product!.NameAr,
+                sku          = v.Product!.SKU,
+                categoryName = v.Product!.Category != null ? v.Product.Category.NameAr : "",
+                variantId    = v.Id,
+                size         = v.Size,
+                color        = v.ColorAr ?? v.Color,
+                globalStock  = v.StockQuantity,
+                reorderPoint = v.ReorderLevel > 0 ? v.ReorderLevel : threshold,
+                costPrice    = v.Product!.CostPrice ?? 0
+            })
+            .ToListAsync();
+
+        var alertedVariants = rawVariants
+            .Select(v =>
+            {
+                var stock = warehouseStockMap != null
+                    ? warehouseStockMap.GetValueOrDefault(v.variantId, 0)
+                    : v.globalStock;
+                return new
+                {
+                    v.productId,
+                    v.productName,
+                    v.sku,
+                    v.categoryName,
+                    v.variantId,
+                    v.size,
+                    v.color,
+                    stockQuantity     = stock,
+                    reorderPoint      = v.reorderPoint,
+                    suggestedQuantity = Math.Max(0, v.reorderPoint - stock),
+                    isZero            = stock <= 0,
+                    isCritical        = stock == 1,
+                    costValue         = (decimal)stock * v.costPrice
+                };
+            })
+            .Where(v => zeroOnly ? v.stockQuantity <= 0 : v.stockQuantity <= v.reorderPoint)
+            .OrderBy(v => v.stockQuantity)
+            .ThenBy(v => v.productName)
+            .ToList();
+
+        var totalAlerts = alertedVariants.Count;
+        pageSize = Math.Clamp(pageSize, 1, 200);
 
         var variants = excel
-            ? await variantsQuery.ToListAsync()
-            : await variantsQuery.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync();
+            ? alertedVariants
+            : alertedVariants.Skip((page - 1) * pageSize).Take(pageSize).ToList();
 
         return Ok(new
         {
             threshold,
-            totalAlerts    = totalAlerts,
-            zeroStockCount = counts?.ZeroStockCount ?? 0,
-            criticalCount  = counts?.CriticalCount ?? 0,
+            totalAlerts,
+            zeroStockCount = alertedVariants.Count(v => v.isZero),
+            criticalCount  = alertedVariants.Count(v => v.isCritical),
             rows           = variants,
             pagination     = new {
                 totalCount = totalAlerts,
@@ -231,20 +328,35 @@ public class InventoryIntelligenceController : ControllerBase
         [FromQuery] string? color      = null,
         [FromQuery] string? size       = null)
     {
-        var today = TimeHelper.GetEgyptTime().Date;
+        var bizToday = TimeHelper.GetBusinessDate(TimeHelper.GetEgyptTime());
+        var today = bizToday.Date.AddHours(TimeHelper.GetBusinessDayEndHour());
 
         await _db.Database.OpenConnectionAsync();
         try
         {
-        var auditedToday = await _db.InventoryMovements
+        var auditedTodayMovements = await _db.InventoryMovements
             .AsNoTracking()
             .Where(m => m.Type == InventoryMovementType.Audit
                      && m.CreatedAt >= today
                      && m.Reference != null
-                     && m.Reference.StartsWith("CYCLE-"))
+                     && (m.Reference.StartsWith("CYCLE-") || m.Reference.StartsWith("AUDIT-")))
             .Select(m => m.ProductVariantId)
             .Distinct()
             .ToListAsync();
+
+        var auditedTodayItems = await _db.InventoryAuditItems
+            .AsNoTracking()
+            .Where(i => i.ProductVariantId.HasValue
+                     && i.InventoryAudit.Status != InventoryAuditStatus.Cancelled
+                     && i.InventoryAudit.AuditDate >= today)
+            .Select(i => i.ProductVariantId!.Value)
+            .Distinct()
+            .ToListAsync();
+
+        var auditedToday = auditedTodayMovements
+            .Concat(auditedTodayItems)
+            .Distinct()
+            .ToList();
 
         var q = _db.ProductVariants
             .AsNoTracking()
@@ -347,8 +459,9 @@ public class InventoryIntelligenceController : ControllerBase
             Items = new List<InventoryAuditItem>()
         };
 
-        decimal totalExpectedValue = 0;
+        var totalExpectedValue = 0m;
         decimal totalActualValue = 0;
+        var createdMovements = new List<InventoryMovement>();
 
         foreach (var entry in entries)
         {
@@ -378,7 +491,7 @@ public class InventoryIntelligenceController : ControllerBase
 
             if (diff != 0)
             {
-                _db.InventoryMovements.Add(new InventoryMovement
+                var movement = new InventoryMovement
                 {
                     ProductId = variant.ProductId,
                     ProductVariantId = variant.Id,
@@ -389,7 +502,9 @@ public class InventoryIntelligenceController : ControllerBase
                     Note = entry.Notes ?? "جرد جزئي يومي تلقائي",
                     UnitCost = unitCost,
                     CreatedAt = today
-                });
+                };
+                _db.InventoryMovements.Add(movement);
+                createdMovements.Add(movement);
 
                 variant.StockQuantity = entry.ActualCount;
 
@@ -416,20 +531,38 @@ public class InventoryIntelligenceController : ControllerBase
         audit.TotalActualValue = totalActualValue;
         _db.InventoryAudits.Add(audit);
 
+        // Save first so audit.Id is generated before posting accounting adjustment & tagging references
         await _db.SaveChangesAsync();
+
+        if (createdMovements.Count > 0)
+        {
+            foreach (var mv in createdMovements)
+                mv.Reference = $"AUDIT-{audit.Id}";
+            await _db.SaveChangesAsync();
+        }
 
         //  ACCOUNTING LINK 
         decimal netImpact = audit.TotalActualValue - audit.TotalExpectedValue;
+        string? accountingWarning = null;
         if (netImpact != 0)
         {
-            try {
+            try
+            {
                 var je = await _accounting.PostInventoryAdjustmentAsync(0, netImpact, $"AUDIT-{audit.Id}", User.FindFirst(ClaimTypes.NameIdentifier)?.Value);
                 if (je.HasValue)
                 {
                     audit.JournalEntryId = je.Value;
                     await _db.SaveChangesAsync();
                 }
-            } catch { /* Ignore mappings error */ }
+                else
+                {
+                    accountingWarning = "تم تحديث المخزون، ولكن تعذر إنشاء قيد التسوية المحاسبي. يرجى مراجعة إعدادات حسابات المخزون والفروق.";
+                }
+            }
+            catch (Exception ex)
+            {
+                accountingWarning = $"تم تحديث المخزون، ولكن تعذر إنشاء قيد التسوية المحاسبي: {ex.Message}";
+            }
         }
 
         int withDiff = results.Count(r =>
@@ -444,6 +577,7 @@ public class InventoryIntelligenceController : ControllerBase
             submittedAt = today.ToString("yyyy-MM-dd HH:mm"),
             totalItems = entries.Count,
             withDifferences = withDiff,
+            accountingWarning,
             results
         });
     }
