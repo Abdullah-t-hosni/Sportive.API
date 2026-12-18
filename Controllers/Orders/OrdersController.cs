@@ -2074,12 +2074,23 @@ public class OrdersController : ControllerBase
             return NotFound("Order or Bosta Delivery ID not found.");
 
         var storeSettings = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
-        if (storeSettings == null || string.IsNullOrEmpty(storeSettings.BostaApiKey))
+        var orderCompany = order.ShippingCompanyId.HasValue
+            ? await _db.ShippingCompanies.AsNoTracking().FirstOrDefaultAsync(c => c.Id == order.ShippingCompanyId.Value)
+            : null;
+
+        string? apiKey = !string.IsNullOrWhiteSpace(orderCompany?.ApiKey)
+            ? orderCompany.ApiKey
+            : storeSettings?.BostaApiKey;
+        bool useSandbox = !string.IsNullOrWhiteSpace(orderCompany?.ApiKey)
+            ? orderCompany.UseSandbox
+            : (storeSettings?.BostaUseSandbox ?? false);
+
+        if (string.IsNullOrEmpty(apiKey))
             return BadRequest("Bosta API Key is not configured.");
 
-        string baseUrl = storeSettings.BostaUseSandbox ? "https://stg-api.bosta.co" : "https://api.bosta.co";
+        string baseUrl = useSandbox ? "https://stg-api.bosta.co" : "https://api.bosta.co";
         using var client = new System.Net.Http.HttpClient();
-        client.DefaultRequestHeaders.Add("Authorization", storeSettings.BostaApiKey);
+        client.DefaultRequestHeaders.Add("Authorization", apiKey);
 
         var response = await client.GetAsync($"{baseUrl}/api/v2/deliveries/awb/{order.BostaDeliveryId}");
         if (!response.IsSuccessStatusCode)

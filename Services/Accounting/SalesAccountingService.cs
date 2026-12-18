@@ -942,7 +942,9 @@ public class SalesAccountingService
         }
         else if (!string.IsNullOrEmpty(order.BostaTrackingNumber) || !string.IsNullOrEmpty(order.BostaDeliveryId))
         {
-            company = await _db.ShippingCompanies.FirstOrDefaultAsync(c => c.IsActive && c.IntegrationType == ShippingIntegrationType.Bosta);
+            company = await _db.ShippingCompanies
+                .OrderBy(c => c.Id)
+                .FirstOrDefaultAsync(c => c.IsActive && c.IntegrationType == ShippingIntegrationType.Bosta);
         }
         else if (!string.IsNullOrEmpty(order.ShippingCarrierName))
         {

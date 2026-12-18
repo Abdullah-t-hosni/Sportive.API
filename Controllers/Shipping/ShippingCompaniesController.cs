@@ -93,13 +93,30 @@ namespace Sportive.API.Controllers.Shipping
             if (string.IsNullOrWhiteSpace(dto.NameAr))
                 return BadRequest(new { message = "الاسم باللغة العربية مطلوب" });
 
+            var trimmedAr = dto.NameAr.Trim();
+            var trimmedEn = string.IsNullOrWhiteSpace(dto.NameEn) ? null : dto.NameEn.Trim();
+            var trimmedKey = string.IsNullOrWhiteSpace(dto.ApiKey) ? null : dto.ApiKey.Trim();
+
+            var duplicateName = await _db.ShippingCompanies.AnyAsync(c =>
+                c.NameAr.ToLower() == trimmedAr.ToLower() ||
+                (trimmedEn != null && c.NameEn != null && c.NameEn.ToLower() == trimmedEn.ToLower()));
+            if (duplicateName)
+                return BadRequest(new { message = "يوجد شركة شحن مسجلة بنفس الاسم بالفعل. يرجى اختيار اسم مميز (مثل: بوسطة - حساب 2)." });
+
+            if (trimmedKey != null)
+            {
+                var duplicateKey = await _db.ShippingCompanies.AnyAsync(c => c.ApiKey != null && c.ApiKey == trimmedKey);
+                if (duplicateKey)
+                    return BadRequest(new { message = "مفتاح الـ API مستخدم بالفعل في شركة شحن أخرى." });
+            }
+
             var company = new ShippingCompany
             {
-                NameAr = dto.NameAr,
-                NameEn = dto.NameEn,
+                NameAr = trimmedAr,
+                NameEn = trimmedEn,
                 ContactInfo = dto.ContactInfo,
                 IntegrationType = dto.IntegrationType,
-                ApiKey = dto.ApiKey,
+                ApiKey = trimmedKey,
                 UseSandbox = dto.UseSandbox,
                 IsActive = dto.IsActive
             };
@@ -143,24 +160,45 @@ namespace Sportive.API.Controllers.Shipping
         [HttpPut("{id}")]
         public async Task<IActionResult> Update(int id, [FromBody] ShippingCompanyDto dto)
         {
+            if (string.IsNullOrWhiteSpace(dto.NameAr))
+                return BadRequest(new { message = "الاسم باللغة العربية مطلوب" });
+
             var company = await _db.ShippingCompanies
                 .Include(c => c.Account)
                 .FirstOrDefaultAsync(c => c.Id == id);
 
             if (company == null) return NotFound();
 
-            company.NameAr = dto.NameAr;
-            company.NameEn = dto.NameEn;
+            var trimmedAr = dto.NameAr.Trim();
+            var trimmedEn = string.IsNullOrWhiteSpace(dto.NameEn) ? null : dto.NameEn.Trim();
+            var trimmedKey = string.IsNullOrWhiteSpace(dto.ApiKey) ? null : dto.ApiKey.Trim();
+
+            var duplicateName = await _db.ShippingCompanies.AnyAsync(c =>
+                c.Id != id &&
+                (c.NameAr.ToLower() == trimmedAr.ToLower() ||
+                 (trimmedEn != null && c.NameEn != null && c.NameEn.ToLower() == trimmedEn.ToLower())));
+            if (duplicateName)
+                return BadRequest(new { message = "يوجد شركة شحن أخرى مسجلة بنفس الاسم." });
+
+            if (trimmedKey != null)
+            {
+                var duplicateKey = await _db.ShippingCompanies.AnyAsync(c => c.Id != id && c.ApiKey != null && c.ApiKey == trimmedKey);
+                if (duplicateKey)
+                    return BadRequest(new { message = "مفتاح الـ API مستخدم بالفعل في شركة شحن أخرى." });
+            }
+
+            company.NameAr = trimmedAr;
+            company.NameEn = trimmedEn;
             company.ContactInfo = dto.ContactInfo;
             company.IntegrationType = dto.IntegrationType;
-            company.ApiKey = dto.ApiKey;
+            company.ApiKey = trimmedKey;
             company.UseSandbox = dto.UseSandbox;
             company.IsActive = dto.IsActive;
 
             if (company.Account != null)
             {
-                company.Account.NameAr = dto.NameAr;
-                company.Account.NameEn = dto.NameEn;
+                company.Account.NameAr = trimmedAr;
+                company.Account.NameEn = trimmedEn;
             }
 
             await _db.SaveChangesAsync();

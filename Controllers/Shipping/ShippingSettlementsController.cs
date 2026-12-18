@@ -76,14 +76,15 @@ public class ShippingSettlementsController : ControllerBase
 
         var company = await _db.ShippingCompanies.FindAsync(companyId);
         bool isAsCompany = company != null && (company.NameAr.Contains("AS") || company.NameAr.Contains("A&S") || (company.NameEn != null && (company.NameEn.Contains("AS") || company.NameEn.Contains("A&S"))));
-        bool isBostaCompany = company != null && (company.NameAr.Contains("بوسطة") || (company.NameEn != null && company.NameEn.Contains("Bosta")));
+        bool isBostaCompany = company != null && (company.IntegrationType == ShippingIntegrationType.Bosta || company.NameAr.Contains("بوسطة") || (company.NameEn != null && company.NameEn.Contains("Bosta")));
+        bool isPrimaryBosta = isBostaCompany && (await GetPrimaryBostaCompanyIdAsync() == companyId);
         
         var q = _db.Orders
             .Include(o => o.Customer)
             .Where(o => o.FulfillmentType != FulfillmentType.Pickup &&
                         o.ShippingType != "Pickup" &&
                         (o.ShippingCompanyId == companyId || 
-                         (isBostaCompany && (o.ShippingCompanyId == null || o.ShippingCompanyId == companyId) && (o.ShippingType == "Bosta" || o.BostaTrackingNumber != null || o.BostaDeliveryId != null || (o.ShippingCarrierName != null && (o.ShippingCarrierName.Contains("بوسطة") || o.ShippingCarrierName.Contains("Bosta"))))) ||
+                         (isPrimaryBosta && o.ShippingCompanyId == null && (o.ShippingType == "Bosta" || o.BostaTrackingNumber != null || o.BostaDeliveryId != null || (o.ShippingCarrierName != null && (o.ShippingCarrierName.Contains("بوسطة") || o.ShippingCarrierName.Contains("Bosta"))))) ||
                          (isAsCompany && o.ShippingCompanyId == null && o.ShippingType != "Bosta" && o.BostaDeliveryId == null && o.BostaTrackingNumber == null && (o.ShippingCarrierName == null || (!o.ShippingCarrierName.Contains("الجوهري") && !o.ShippingCarrierName.Contains("بوسطة") && !o.ShippingCarrierName.Contains("Bosta") && !o.ShippingCarrierName.Contains("استلام") && !o.ShippingCarrierName.Contains("فرع"))))) && 
                         (validStatuses.Contains(o.Status) || (int)o.Status == 11) &&
                         o.Source != OrderSource.POS);
@@ -436,6 +437,8 @@ public class ShippingSettlementsController : ControllerBase
             {
 
         bool isAsCompany = company != null && (company.NameAr.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameAr.Contains("A&S", StringComparison.OrdinalIgnoreCase) || (company.NameEn != null && (company.NameEn.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameEn.Contains("A&S", StringComparison.OrdinalIgnoreCase))));
+        bool isBostaCompany = company != null && (company.IntegrationType == ShippingIntegrationType.Bosta || company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) || (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase)));
+        bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company!.Id);
 
         var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
 
@@ -444,7 +447,7 @@ public class ShippingSettlementsController : ControllerBase
             .Where(o => orderIds.Contains(o.Id) && 
                         o.FulfillmentType != FulfillmentType.Pickup &&
                         o.ShippingType != "Pickup" &&
-                        (o.ShippingCompanyId == request.ShippingCompanyId || o.ShippingCompanyId == null || (isAsCompany && o.ShippingCompanyId == null)) &&
+                        (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
                         (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
             .ToListAsync();
 
@@ -956,6 +959,18 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+    private async Task<int?> GetPrimaryBostaCompanyIdAsync()
+    {
+        return await _db.ShippingCompanies
+            .AsNoTracking()
+            .Where(c => c.IntegrationType == ShippingIntegrationType.Bosta ||
+                        c.NameAr.Contains("بوسطة") ||
+                        (c.NameEn != null && c.NameEn.Contains("Bosta")))
+            .OrderBy(c => c.Id)
+            .Select(c => (int?)c.Id)
+            .FirstOrDefaultAsync();
+    }
+
     private async Task<Dictionary<int, decimal>> GetCourierNetDebitByOrderAsync(int companyAccountId, List<int> orderIds)
     {
         if (orderIds.Count == 0)
@@ -994,6 +1009,10 @@ public class ShippingSettlementsController : ControllerBase
         bool isAsCompany = company.NameAr.Contains("AS", StringComparison.OrdinalIgnoreCase) ||
                            company.NameAr.Contains("A&S", StringComparison.OrdinalIgnoreCase) ||
                            (company.NameEn != null && (company.NameEn.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameEn.Contains("A&S", StringComparison.OrdinalIgnoreCase)));
+        bool isBostaCompany = company.IntegrationType == ShippingIntegrationType.Bosta ||
+                              company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) ||
+                              (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase));
+        bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company.Id);
         var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
 
         var orders = await _db.Orders
@@ -1002,7 +1021,7 @@ public class ShippingSettlementsController : ControllerBase
             .Where(o => request.OrderIds.Contains(o.Id) &&
                         o.FulfillmentType != FulfillmentType.Pickup &&
                         o.ShippingType != "Pickup" &&
-                        (o.ShippingCompanyId == request.ShippingCompanyId || o.ShippingCompanyId == null || (isAsCompany && o.ShippingCompanyId == null)) &&
+                        (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
                         (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
             .ToListAsync();
 
@@ -1081,6 +1100,10 @@ public class ShippingSettlementsController : ControllerBase
                 bool isAsCompany = company.NameAr.Contains("AS", StringComparison.OrdinalIgnoreCase) ||
                                    company.NameAr.Contains("A&S", StringComparison.OrdinalIgnoreCase) ||
                                    (company.NameEn != null && (company.NameEn.Contains("AS", StringComparison.OrdinalIgnoreCase) || company.NameEn.Contains("A&S", StringComparison.OrdinalIgnoreCase)));
+                bool isBostaCompany = company.IntegrationType == ShippingIntegrationType.Bosta ||
+                                      company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) ||
+                                      (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase));
+                bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company.Id);
                 var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
 
                 var orders = await _db.Orders
@@ -1088,7 +1111,7 @@ public class ShippingSettlementsController : ControllerBase
                     .Where(o => request.OrderIds.Contains(o.Id) &&
                                 o.FulfillmentType != FulfillmentType.Pickup &&
                                 o.ShippingType != "Pickup" &&
-                                (o.ShippingCompanyId == request.ShippingCompanyId || o.ShippingCompanyId == null || (isAsCompany && o.ShippingCompanyId == null)) &&
+                                (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
                                 (!o.IsSettledWithCourier || (!o.IsReturnSettledWithCourier && (returnStatuses.Contains(o.Status) || (int)o.Status == 11))))
                     .ToListAsync();
 
@@ -1592,12 +1615,9 @@ public class ShippingSettlementsController : ControllerBase
             return BadRequest("يجب تحديد الطلبات.");
 
         var storeSettings = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
-        if (storeSettings == null || string.IsNullOrEmpty(storeSettings.BostaApiKey))
-            return BadRequest("Bosta API Key is not configured.");
+        var companiesById = await _db.ShippingCompanies.AsNoTracking().ToDictionaryAsync(c => c.Id);
 
-        string baseUrl = storeSettings.BostaUseSandbox ? "https://stg-api.bosta.co" : "https://api.bosta.co";
         using var client = new System.Net.Http.HttpClient();
-        client.DefaultRequestHeaders.Add("Authorization", storeSettings.BostaApiKey);
 
         var orders = await _db.Orders
             .Where(o => request.OrderIds.Contains(o.Id) && !string.IsNullOrEmpty(o.BostaDeliveryId))
@@ -1613,6 +1633,15 @@ public class ShippingSettlementsController : ControllerBase
         {
             try
             {
+                var orderCompany = order.ShippingCompanyId.HasValue && companiesById.TryGetValue(order.ShippingCompanyId.Value, out var comp) ? comp : null;
+                string? apiKey = !string.IsNullOrWhiteSpace(orderCompany?.ApiKey) ? orderCompany.ApiKey : storeSettings?.BostaApiKey;
+                if (string.IsNullOrWhiteSpace(apiKey))
+                {
+                    debugLogs.Add($"Order #{order.OrderNumber}: Missing Bosta API Key");
+                    continue;
+                }
+                bool useSandbox = !string.IsNullOrWhiteSpace(orderCompany?.ApiKey) ? orderCompany.UseSandbox : (storeSettings?.BostaUseSandbox ?? false);
+                string baseUrl = useSandbox ? "https://stg-api.bosta.co" : "https://api.bosta.co";
                 string? id = order.BostaDeliveryId;
                 string? trk = order.BostaTrackingNumber;
                 string? refNum = order.OrderNumber;
@@ -1641,7 +1670,9 @@ public class ShippingSettlementsController : ControllerBase
                 {
                     if (foundValidResponse || string.IsNullOrEmpty(endpoint.Split('/').Last())) continue;
 
-                    var response = await client.GetAsync($"{baseUrl}{endpoint}");
+                    using var reqMsg = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}{endpoint}");
+                    reqMsg.Headers.Add("Authorization", apiKey);
+                    var response = await client.SendAsync(reqMsg);
                     var jsonStr = await response.Content.ReadAsStringAsync();
                     
                     if (response.IsSuccessStatusCode && jsonStr.TrimStart().StartsWith("{"))
@@ -2191,10 +2222,11 @@ public class ShippingSettlementsController : ControllerBase
         if (dto.Rows == null || !dto.Rows.Any())
             return BadRequest("شيت بوسطة فارغ أو لا يحتوي على أي شحنات.");
 
-        var bostaCompany = await _db.ShippingCompanies.FirstOrDefaultAsync(c => 
-            c.NameAr.Contains("بوسطة") || 
-            (c.NameEn != null && c.NameEn.Contains("Bosta"))
-        );
+        var primaryBostaId = await GetPrimaryBostaCompanyIdAsync();
+        var bostaCompany = dto.ShippingCompanyId.HasValue
+            ? await _db.ShippingCompanies.FirstOrDefaultAsync(c => c.Id == dto.ShippingCompanyId.Value)
+            : (primaryBostaId.HasValue ? await _db.ShippingCompanies.FindAsync(primaryBostaId.Value) : null);
+        bool isPrimaryBosta = bostaCompany != null && primaryBostaId == bostaCompany.Id;
 
         int settledCount = 0;
         int updatedStatusCount = 0;
@@ -2206,7 +2238,8 @@ public class ShippingSettlementsController : ControllerBase
             .Where(o => o.Source != OrderSource.POS && 
                         o.FulfillmentType != FulfillmentType.Pickup && 
                         o.ShippingType != "Pickup" &&
-                        o.Status != OrderStatus.Cancelled)
+                        o.Status != OrderStatus.Cancelled &&
+                        (bostaCompany == null || o.ShippingCompanyId == bostaCompany.Id || (isPrimaryBosta && o.ShippingCompanyId == null)))
             .ToListAsync();
 
         var unmatchedList = new List<object>();
@@ -2404,6 +2437,7 @@ public class AsExcelRowDto
 
 public class ImportBostaExcelDto
 {
+    public int? ShippingCompanyId { get; set; }
     public List<BostaExcelRowDto> Rows { get; set; } = new();
 }
 
