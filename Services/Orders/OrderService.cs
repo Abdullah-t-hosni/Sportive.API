@@ -5,6 +5,7 @@ using Sportive.API.DTOs;
 using Sportive.API.Interfaces;
 using Sportive.API.Models;
 using Sportive.API.Utils;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -14,6 +15,7 @@ namespace Sportive.API.Services;
 
 public class OrderService : IOrderService
 {
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> _orderStatusLocks = new();
     private readonly AppDbContext _db;
     private readonly INotificationService _notificationService;
     private readonly IEmailService _emailService;
@@ -2764,30 +2766,66 @@ public class OrderService : IOrderService
 
     public async Task<OrderDetailDto> UpdateOrderStatusAsync(int orderId, UpdateOrderStatusDto dto, string updatedByUserId)
     {
-        var order = await _db.Orders.Include(o => o.StatusHistory).Include(o => o.Payments).FirstOrDefaultAsync(o => o.Id == orderId);
-        if (order == null) throw new KeyNotFoundException("Order not found.");
-
-        var oldStatus = order.Status;
-        order.Status = dto.Status;
-        order.UpdatedAt = TimeHelper.GetEgyptTime();
-        var statusUpdaterId = dto.PerformedByEmployeeId?.ToString() ?? updatedByUserId;
-        var statusUpdaterName = await ResolveUserNameAsync(statusUpdaterId);
-        order.StatusHistory.Add(new OrderStatusHistory {
-            Status = dto.Status, 
-            Note = dto.Note, 
-            ChangedByUserId = statusUpdaterId, 
-            ChangedByName = statusUpdaterName,
-            CreatedAt = TimeHelper.GetEgyptTime()
-        });
-
-        // Add cancellation/return reason to AdminNotes so it appears in list views
-        if ((dto.Status == OrderStatus.Cancelled || dto.Status == OrderStatus.Returned || dto.Status == OrderStatus.PartiallyReturned) && !string.IsNullOrWhiteSpace(dto.Note))
+        var orderLock = _orderStatusLocks.GetOrAdd(orderId, _ => new SemaphoreSlim(1, 1));
+        await orderLock.WaitAsync();
+        try
         {
-            if (string.IsNullOrWhiteSpace(order.AdminNotes))
-                order.AdminNotes = dto.Note;
-            else if (!order.AdminNotes.Contains(dto.Note))
-                order.AdminNotes = $"{order.AdminNotes} | {dto.Note}";
-        }
+            var order = await _db.Orders.Include(o => o.StatusHistory).Include(o => o.Payments).FirstOrDefaultAsync(o => o.Id == orderId);
+            if (order == null) throw new KeyNotFoundException("Order not found.");
+
+            var incomingNote = string.IsNullOrWhiteSpace(dto.Note) ? null : dto.Note.Trim();
+            var oldStatus = order.Status;
+            var statusUpdatedAt = TimeHelper.GetEgyptTime();
+
+            // Prevent duplicate same-status updates & duplicate history rows (double-click, auto-print retries, concurrent webhook)
+            if (oldStatus == dto.Status)
+            {
+                if (incomingNote == null)
+                {
+                    return (await GetOrderByIdAsync(orderId))!;
+                }
+
+                var latestHistory = order.StatusHistory
+                    .OrderByDescending(h => h.CreatedAt)
+                    .ThenByDescending(h => h.Id)
+                    .FirstOrDefault();
+
+                if (latestHistory != null &&
+                    latestHistory.Status == dto.Status &&
+                    string.Equals(latestHistory.Note?.Trim(), incomingNote, StringComparison.Ordinal) &&
+                    Math.Abs((statusUpdatedAt - latestHistory.CreatedAt).TotalSeconds) <= 120)
+                {
+                    return (await GetOrderByIdAsync(orderId))!;
+                }
+            }
+
+            order.Status = dto.Status;
+            order.UpdatedAt = statusUpdatedAt;
+            var statusUpdaterId = dto.PerformedByEmployeeId?.ToString() ?? updatedByUserId;
+            var statusUpdaterName = await ResolveUserNameAsync(statusUpdaterId);
+            order.StatusHistory.Add(new OrderStatusHistory {
+                Status = dto.Status,
+                Note = incomingNote,
+                ChangedByUserId = statusUpdaterId,
+                ChangedByName = statusUpdaterName,
+                CreatedAt = statusUpdatedAt
+            });
+
+            // Add cancellation/return reason to AdminNotes so it appears in list views
+            if ((dto.Status == OrderStatus.Cancelled || dto.Status == OrderStatus.Returned || dto.Status == OrderStatus.PartiallyReturned) && !string.IsNullOrWhiteSpace(incomingNote))
+            {
+                if (string.IsNullOrWhiteSpace(order.AdminNotes))
+                    order.AdminNotes = incomingNote;
+                else if (!order.AdminNotes.Contains(incomingNote))
+                    order.AdminNotes = $"{order.AdminNotes} | {incomingNote}";
+            }
+
+            // If only logging a new manual note while staying on the same status, persist history and return without re-running transition side effects
+            if (oldStatus == dto.Status)
+            {
+                await _db.SaveChangesAsync();
+                return (await GetOrderByIdAsync(orderId))!;
+            }
 
         // 💡 AUTO-FLOW: For Non-POS orders, Digital Payments (Vodafone, InstaPay, Visa, Bank) are paid upon Confirmation. Cash is paid ONLY upon Delivery.
         // Preserve PartiallyPaid deposits without overwriting PaidAmount to full TotalAmount.
@@ -3349,7 +3387,7 @@ public class OrderService : IOrderService
             _ = PostOrderPaymentWithRetryAsync(orderId);
         }
 
-        if (dto.Status == OrderStatus.Returned)
+        if (dto.Status == OrderStatus.Returned && oldStatus != OrderStatus.Returned)
         {
             bool isReturnedFromCourier = order.Source != OrderSource.POS && oldStatus >= OrderStatus.OutForDelivery;
             bool isManufacturingDefect = dto.IsManufacturingDefect || dto.Note?.Contains("عيب تصنيع") == true || dto.Note?.Contains("صنف خطأ") == true || dto.Note?.Contains("Manufacturing") == true || dto.Note?.Contains("Wrong Item") == true;
@@ -3370,7 +3408,7 @@ public class OrderService : IOrderService
                 }
             }
         }
-        else if (dto.Status == OrderStatus.Cancelled)
+        else if (dto.Status == OrderStatus.Cancelled && oldStatus != OrderStatus.Cancelled)
         {
             _ = ReverseOrderSalesEntryWithRetryAsync(orderId);
 
@@ -3389,6 +3427,11 @@ public class OrderService : IOrderService
         }
 
         return (await GetOrderByIdAsync(orderId))!;
+        }
+        finally
+        {
+            orderLock.Release();
+        }
     }
 
     public async Task<OrderDetailDto> ProcessPartialReturnAsync(int orderId, PartialReturnDto dto, string updatedByUserId)

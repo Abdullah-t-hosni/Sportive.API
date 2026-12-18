@@ -26,11 +26,28 @@ public class ShippingSettlementsController : ControllerBase
 
     private void RecordOrderStatusHistory(Order order, OrderStatus status, string note, DateTime timestamp)
     {
+        var normalizedNote = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
+        var pendingDuplicate = _db.ChangeTracker.Entries<OrderStatusHistory>()
+            .Any(e => e.State == EntityState.Added &&
+                      e.Entity.OrderId == order.Id &&
+                      e.Entity.Status == status &&
+                      string.Equals(e.Entity.Note?.Trim(), normalizedNote, StringComparison.Ordinal));
+        if (pendingDuplicate) return;
+
+        var cutoff = timestamp.AddSeconds(-120);
+        var recentDuplicate = _db.OrderStatusHistories
+            .AsNoTracking()
+            .Any(h => h.OrderId == order.Id &&
+                      h.Status == status &&
+                      h.CreatedAt >= cutoff &&
+                      (normalizedNote == null ? (h.Note == null || h.Note == "") : h.Note == normalizedNote));
+        if (recentDuplicate) return;
+
         _db.OrderStatusHistories.Add(new OrderStatusHistory
         {
             OrderId = order.Id,
             Status = status,
-            Note = note,
+            Note = normalizedNote,
             ChangedByUserId = User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? "system",
             ChangedByName = User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "CourierExcel",
             CreatedAt = timestamp
