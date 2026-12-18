@@ -21,7 +21,6 @@ public interface INotificationService
     Task ClearAllAsync(string userId);
     Task<int> GetUnreadCountAsync(string userId);
     Task BroadcastStockUpdateAsync(int productId, int variantId, int newStock);
-    Task SendChatWebPushAsync(IEnumerable<string> recipientUserIds, string senderName, string channelName, bool isGroup, string text, int channelId, string? mediaType);
 }
 
 public class NotificationService : INotificationService
@@ -807,91 +806,5 @@ public class NotificationService : INotificationService
         var prefix = GetPrefix();
         await _hubContext.Clients.Group($"{prefix}_Admin")
             .SendAsync("StockUpdate", new { productId, variantId, newStock });
-    }
-
-    public async Task SendChatWebPushAsync(IEnumerable<string> recipientUserIds, string senderName, string channelName, bool isGroup, string text, int channelId, string? mediaType)
-    {
-        try
-        {
-            var userIdsList = recipientUserIds?.Distinct().ToList();
-            if (userIdsList == null || userIdsList.Count == 0) return;
-
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            await VapidConfigHelper.EnsurePushSubscriptionSchemaAsync(db, _tenantContext.CurrentTenant?.Slug);
-
-            var subscriptions = await db.PushSubscriptions
-                .Where(s => userIdsList.Contains(s.UserId) && s.IsEnabled)
-                .ToListAsync();
-
-            if (!subscriptions.Any()) return;
-
-            var vapid = await VapidConfigHelper.ResolveOrGenerateAsync(db, _config, _tenantContext.CurrentTenant?.Slug);
-            if (vapid == null) return;
-
-            var pushOptions = VapidConfigHelper.BuildHighUrgencyPushOptions(vapid, ttlSeconds: 86400);
-            using var webPushClient = new WebPushClient();
-
-            string titleAr = isGroup && !string.IsNullOrWhiteSpace(channelName)
-                ? $"{senderName} ({channelName})"
-                : $"{senderName} - شات الموظفين";
-
-            string titleEn = isGroup && !string.IsNullOrWhiteSpace(channelName)
-                ? $"{senderName} ({channelName})"
-                : $"{senderName} - Staff Chat";
-
-            string body = mediaType switch
-            {
-                "image" => "📷 أرسل صورة",
-                "audio" => "🎤 أرسل رسالة صوتية",
-                _ when !string.IsNullOrWhiteSpace(text) => text.Length > 80 ? text[..80] + "..." : text,
-                _ => "رسالة جديدة في الشات"
-            };
-
-            var payload = JsonSerializer.Serialize(new
-            {
-                titleAr,
-                titleEn,
-                msgAr = body,
-                msgEn = body,
-                type = "InternalChatMessage",
-                channelId,
-                link = $"/admin/staff-chat?channelId={channelId}",
-                isStaff = true,
-                isAdmin = true
-            });
-
-            bool hasChanges = false;
-            foreach (var sub in subscriptions)
-            {
-                try
-                {
-                    var pushSubscription = new WebPush.PushSubscription(sub.Endpoint, sub.P256dh, sub.Auth);
-                    await webPushClient.SendNotificationAsync(pushSubscription, payload, pushOptions);
-                    sub.LastUsedAt = DateTime.UtcNow;
-                    sub.LastDeliveredAt = DateTime.UtcNow;
-                    sub.LastError = null;
-                    hasChanges = true;
-                }
-                catch (WebPushException ex) when (VapidConfigHelper.IsPermanentSubscriptionFailure(ex))
-                {
-                    db.PushSubscriptions.Remove(sub);
-                    hasChanges = true;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to send chat push notification to endpoint {Endpoint}", sub.Endpoint);
-                }
-            }
-
-            if (hasChanges)
-            {
-                await db.SaveChangesAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing chat push notifications");
-        }
     }
 }

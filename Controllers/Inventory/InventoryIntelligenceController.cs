@@ -336,11 +336,12 @@ public class InventoryIntelligenceController : ControllerBase
         {
         var auditedTodayMovements = await _db.InventoryMovements
             .AsNoTracking()
-            .Where(m => m.Type == InventoryMovementType.Audit
+            .Where(m => m.ProductVariantId.HasValue
+                     && m.Type == InventoryMovementType.Audit
                      && m.CreatedAt >= today
                      && m.Reference != null
                      && (m.Reference.StartsWith("CYCLE-") || m.Reference.StartsWith("AUDIT-")))
-            .Select(m => m.ProductVariantId)
+            .Select(m => m.ProductVariantId!.Value)
             .Distinct()
             .ToListAsync();
 

@@ -25,20 +25,17 @@ namespace Sportive.API.Controllers
     {
         private readonly AppDbContext _db;
         private readonly IAuditService _audit;
-        private readonly IInternalChatBotService _chatBot;
         private readonly ILogger<POSShiftClosuresController> _logger;
         private readonly IAccountingService? _accounting;
 
         public POSShiftClosuresController(
             AppDbContext db,
             IAuditService audit,
-            IInternalChatBotService chatBot,
             ILogger<POSShiftClosuresController> logger,
             IAccountingService? accounting = null)
         {
             _db = db;
             _audit = audit;
-            _chatBot = chatBot;
             _logger = logger;
             _accounting = accounting;
         }
@@ -220,15 +217,6 @@ namespace Sportive.API.Controllers
                 }
 
                 try { await _audit.LogAsync("CreatePOSClosure", "POSShiftClosure", closure.Id.ToString(), $"Created POS shift closure (Expected: {serverExpectedCash}, Actual: {closure.ActualCash}, Variance: {serverVariance})", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
-
-                try
-                {
-                    await _chatBot.PostShiftAlertAsync(closure);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Failed to post shift alert for closure #{ClosureId}", closure.Id);
-                }
 
                 try
                 {

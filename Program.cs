@@ -316,7 +316,6 @@ app.UseSerilogRequestLogging(options =>
             path.StartsWith("/notifications-hub", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/webhooks", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/webhooks", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/internal-chat/channels", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/whatsapp/status", StringComparison.OrdinalIgnoreCase) ||
             path.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) ||
             path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
@@ -415,12 +414,6 @@ try
         service => service.RunBackupAsync("Scheduled", System.Threading.CancellationToken.None),
         "0 23 * * *");
 
-    // ✅ Daily Partners & Online Store Report to "الشركاء" channel — runs every day at 8:00 AM Egypt Time (5:00 AM UTC)
-    backgroundJobs.AddOrUpdate<IInternalChatBotService>(
-        "DailyPartnersAndStoreReport",
-        bot => bot.PostDailyPartnersAndStoreReportAsync(null),
-        "0 5 * * *");
-
     // ── Nightly jobs (commented out — heavy DB load, re-enable on dedicated server) ──
     //     backgroundJobs.AddOrUpdate<IOrderService>(
     //         "SyncOrderAccounting",
@@ -484,20 +477,6 @@ if (args.Contains("--recalculate-stock"))
     return;
 }
 
-if (args.Contains("--test-report"))
-{
-    using (var scope = app.Services.CreateScope())
-    {
-        var chatBot = scope.ServiceProvider.GetRequiredService<IInternalChatBotService>();
-        var dateArg = args.SkipWhile(a => a != "--test-report").Skip(1).FirstOrDefault();
-        DateTime targetDate = DateTime.TryParse(dateArg, out var d) ? d : TimeHelper.GetEgyptTime().Date.AddDays(-1);
-        Log.Information("Executing PostDailyPartnersAndStoreReportAsync via CLI for date {Date}...", targetDate.ToString("yyyy-MM-dd"));
-        await chatBot.PostDailyPartnersAndStoreReportAsync(targetDate);
-        Log.Information("Done executing PostDailyPartnersAndStoreReportAsync via CLI.");
-    }
-    return;
-}
-
 
 // 🔄 Auto-Fix Returned Order Statuses & Legacy Settlements on startup (non-blocking)
 _ = Task.Run(async () =>
@@ -509,26 +488,6 @@ _ = Task.Run(async () =>
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `PeriodType` int NOT NULL DEFAULT 1;"); } catch {}
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `FromDate` datetime NULL;"); } catch {}
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE `PayrollRuns` ADD COLUMN `ToDate` datetime NULL;"); } catch {}
-
-        var chatBot = scope.ServiceProvider.GetRequiredService<IInternalChatBotService>();
-        await chatBot.EnsureSystemChannelsExistAsync();
-
-        var egyptNow = TimeHelper.GetEgyptTime();
-        if (egyptNow.Hour >= 8)
-        {
-            var targetD = egyptNow.Date.AddDays(-1);
-            var reportRef = $"PARTNERS-{targetD:yyyy-MM-dd}";
-            var partnersChan = await db.InternalChatChannels
-                .FirstOrDefaultAsync(c => c.DirectKey == InternalChatBotService.ChannelKeyPartners);
-            if (partnersChan != null)
-            {
-                var hasReport = await db.InternalChatMessages.AnyAsync(m => m.ChannelId == partnersChan.Id && m.LinkedEntityRef == reportRef);
-                if (!hasReport)
-                {
-                    await chatBot.PostDailyPartnersAndStoreReportAsync(targetD);
-                }
-            }
-        }
     }
     catch (Exception ex)
     {
