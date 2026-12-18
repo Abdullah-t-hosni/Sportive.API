@@ -97,7 +97,7 @@ public class WhatsAppChatController : ControllerBase
 
     private async Task EnsureSchemaAndIndexesAsync()
     {
-        var dbName = _db.Database.GetDbConnection().Database ?? "default";
+        var dbName = (_db.Database.GetDbConnection().Database ?? "default") + "_v2";
         if (SchemaInitializedDbs.ContainsKey(dbName))
             return;
 
@@ -130,10 +130,73 @@ public class WhatsAppChatController : ControllerBase
                     CREATE TABLE IF NOT EXISTS WhatsAppChatNotes (
                         PhoneKey VARCHAR(50) NOT NULL PRIMARY KEY,
                         Notes LONGTEXT NULL,
+                        StatusTag VARCHAR(40) NULL,
+                        AssignedToUserId VARCHAR(64) NULL,
+                        AssignedToName VARCHAR(150) NULL,
                         UpdatedBy VARCHAR(150) NULL,
                         UpdatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );";
                 await notesCmd.ExecuteNonQueryAsync();
+            }
+
+            foreach (var (colName, colDef) in new[]
+            {
+                ("StatusTag", "VARCHAR(40) NULL"),
+                ("AssignedToUserId", "VARCHAR(64) NULL"),
+                ("AssignedToName", "VARCHAR(150) NULL")
+            })
+            {
+                using var colCheck = conn.CreateCommand();
+                colCheck.CommandText = $@"
+                    SELECT COUNT(*)
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'WhatsAppChatNotes'
+                      AND COLUMN_NAME = '{colName}'";
+                if (Convert.ToInt32(await colCheck.ExecuteScalarAsync() ?? 0) == 0)
+                {
+                    using var alterCmd = conn.CreateCommand();
+                    alterCmd.CommandText = $"ALTER TABLE `WhatsAppChatNotes` ADD COLUMN `{colName}` {colDef};";
+                    await alterCmd.ExecuteNonQueryAsync();
+                }
+            }
+
+            using (var tplCmd = conn.CreateCommand())
+            {
+                tplCmd.CommandText = @"
+                    CREATE TABLE IF NOT EXISTS WhatsAppQuickTemplates (
+                        Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                        Title VARCHAR(120) NOT NULL,
+                        Text LONGTEXT NOT NULL,
+                        SortOrder INT NOT NULL DEFAULT 0,
+                        CreatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );";
+                await tplCmd.ExecuteNonQueryAsync();
+            }
+
+            using (var countCmd = conn.CreateCommand())
+            {
+                countCmd.CommandText = "SELECT COUNT(*) FROM WhatsAppQuickTemplates";
+                if (Convert.ToInt32(await countCmd.ExecuteScalarAsync() ?? 0) == 0)
+                {
+                    var defaults = new[]
+                    {
+                        ("تأكيد الطلب 🚚", "أهلاً بك 👋 تم استلام وتأكيد طلبك بنجاح! وسيقوم مندوب الشحن بالتواصل معك قريباً 🚚✨", 1),
+                        ("قيد التجهيز 📦", "أهلاً بك 👋 طلبك الآن قيد التجهيز والتغليف في المستودع تمهيداً لتسليمه لشركة الشحن 📦", 2),
+                        ("تأكيد العنوان 📍", "أهلاً بك 👋 برجاء تأكيد العنوان بالتفصيل (المحافظة - المنطقة - اسم الشارع ورقم العقار) لسرعة التوصيل 📍", 3),
+                        ("انستاباي / كاش 💳", "يسعدنا خدمتك! يمكنك إتمام الدفع بسهولة عبر InstaPay أو المحافظ الإلكترونية. هل تحب أرسل لك بيانات التحويل؟", 4),
+                        ("المقاسات والاستبدال 👕", "المقاس غير مظبوط؟ ولا يهمك! متاح لدينا استبدال ومعاينة مجانية عند الاستلام، تحب نجهزلك مقاس إيه؟", 5)
+                    };
+                    foreach (var (title, text, sortOrder) in defaults)
+                    {
+                        using var ins = conn.CreateCommand();
+                        ins.CommandText = "INSERT INTO WhatsAppQuickTemplates (Title, Text, SortOrder, CreatedAt) VALUES (@t, @tx, @s, UTC_TIMESTAMP())";
+                        var pt = ins.CreateParameter(); pt.ParameterName = "@t"; pt.Value = title; ins.Parameters.Add(pt);
+                        var ptx = ins.CreateParameter(); ptx.ParameterName = "@tx"; ptx.Value = text; ins.Parameters.Add(ptx);
+                        var ps = ins.CreateParameter(); ps.ParameterName = "@s"; ps.Value = sortOrder; ins.Parameters.Add(ps);
+                        await ins.ExecuteNonQueryAsync();
+                    }
+                }
             }
 
             SchemaInitializedDbs.TryAdd(dbName, true);
@@ -277,7 +340,46 @@ public class WhatsAppChatController : ControllerBase
             && !trimmed.Contains("Sportive", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<(Customer? cust, string? crmNote, string localPhone)> ResolveCustomerAndNoteAsync(string phone)
+    private sealed class ChatMetaRow
+    {
+        public string PhoneKey { get; set; } = string.Empty;
+        public string? Notes { get; set; }
+        public string? StatusTag { get; set; }
+        public string? AssignedToUserId { get; set; }
+        public string? AssignedToName { get; set; }
+    }
+
+    private async Task<Dictionary<string, ChatMetaRow>> LoadAllChatMetaAsync()
+    {
+        var map = new Dictionary<string, ChatMetaRow>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var conn = _db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+                await conn.OpenAsync();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName FROM WhatsAppChatNotes";
+            using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var key = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                if (string.IsNullOrEmpty(key)) continue;
+                map[key] = new ChatMetaRow
+                {
+                    PhoneKey = key,
+                    Notes = reader.IsDBNull(1) ? null : reader.GetString(1),
+                    StatusTag = reader.IsDBNull(2) ? null : reader.GetString(2),
+                    AssignedToUserId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                    AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4)
+                };
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    private async Task<(Customer? cust, ChatMetaRow? meta, string localPhone)> ResolveCustomerAndNoteAsync(string phone)
     {
         var (phoneHashes, emailHashes, localPhone, _) = GenerateSearchHashes(phone);
 
@@ -319,8 +421,8 @@ public class WhatsAppChatController : ControllerBase
             }
         }
 
-        string? crmNote = cust?.Notes;
-        if (string.IsNullOrWhiteSpace(crmNote) && !string.IsNullOrEmpty(localPhone))
+        ChatMetaRow? meta = null;
+        if (!string.IsNullOrEmpty(localPhone))
         {
             try
             {
@@ -328,17 +430,28 @@ public class WhatsAppChatController : ControllerBase
                 if (conn.State != ConnectionState.Open)
                     await conn.OpenAsync();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT Notes FROM WhatsAppChatNotes WHERE PhoneKey = @p LIMIT 1";
+                cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName FROM WhatsAppChatNotes WHERE PhoneKey = @p LIMIT 1";
                 var param = cmd.CreateParameter();
                 param.ParameterName = "@p";
                 param.Value = localPhone;
                 cmd.Parameters.Add(param);
-                crmNote = await cmd.ExecuteScalarAsync() as string;
+                using var reader = await cmd.ExecuteReaderAsync();
+                if (await reader.ReadAsync())
+                {
+                    meta = new ChatMetaRow
+                    {
+                        PhoneKey = localPhone,
+                        Notes = reader.IsDBNull(1) ? null : reader.GetString(1),
+                        StatusTag = reader.IsDBNull(2) ? null : reader.GetString(2),
+                        AssignedToUserId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                        AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4)
+                    };
+                }
             }
             catch { }
         }
 
-        return (cust, crmNote, localPhone);
+        return (cust, meta, localPhone);
     }
 
     private sealed class MergedConversationBucket
@@ -347,8 +460,12 @@ public class WhatsAppChatController : ControllerBase
         public HashSet<string> RawPhones { get; } = new(StringComparer.OrdinalIgnoreCase);
         public long LastTimestamp { get; set; }
         public long? LastIncomingTimestamp { get; set; }
+        public long? LastHumanReplyTimestamp { get; set; }
         public int UnreadCount { get; set; }
         public int TotalMessages { get; set; }
+        public bool NeedsReply =>
+            LastIncomingTimestamp.HasValue &&
+            (!LastHumanReplyTimestamp.HasValue || LastIncomingTimestamp.Value > LastHumanReplyTimestamp.Value);
     }
 
     [HttpGet]
@@ -363,6 +480,7 @@ public class WhatsAppChatController : ControllerBase
 
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 20, 1000);
+        var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
 
         // 1. Aggregate conversation metadata across ALL messages in SQL (no 2000-row cutoff!)
         var rawAggs = await _db.WhatsAppMessages
@@ -373,6 +491,7 @@ public class WhatsAppChatController : ControllerBase
                 Phone = g.Key,
                 LastTimestamp = g.Max(m => m.Timestamp),
                 LastIncomingTimestamp = g.Where(m => !m.FromMe).Max(m => (long?)m.Timestamp),
+                LastHumanReplyTimestamp = g.Where(m => m.FromMe && (m.Text == null || (!m.Text.Contains("شكرًا لاختيارك") && !m.Text.Contains("شكرا لاختيارك")))).Max(m => (long?)m.Timestamp),
                 UnreadCount = g.Sum(m => !m.FromMe && !m.IsRead ? 1 : 0),
                 TotalMessages = g.Count()
             })
@@ -398,6 +517,8 @@ public class WhatsAppChatController : ControllerBase
                 bucket.LastTimestamp = agg.LastTimestamp;
             if (agg.LastIncomingTimestamp.HasValue && (!bucket.LastIncomingTimestamp.HasValue || agg.LastIncomingTimestamp > bucket.LastIncomingTimestamp))
                 bucket.LastIncomingTimestamp = agg.LastIncomingTimestamp;
+            if (agg.LastHumanReplyTimestamp.HasValue && (!bucket.LastHumanReplyTimestamp.HasValue || agg.LastHumanReplyTimestamp > bucket.LastHumanReplyTimestamp))
+                bucket.LastHumanReplyTimestamp = agg.LastHumanReplyTimestamp;
             bucket.UnreadCount += agg.UnreadCount;
             bucket.TotalMessages += agg.TotalMessages;
         }
@@ -405,6 +526,8 @@ public class WhatsAppChatController : ControllerBase
         var allBuckets = mergedMap.Values
             .OrderByDescending(b => b.LastTimestamp)
             .ToList();
+
+        var metaByPhone = await LoadAllChatMetaAsync();
 
         // 2. Collect customer hashes in batches so summary & filters cover all conversations accurately
         var hashesByPhone = new Dictionary<string, (List<string> pHashes, List<string> eHashes)>(allBuckets.Count);
@@ -491,11 +614,15 @@ public class WhatsAppChatController : ControllerBase
             return null;
         }
 
-        // Global accurate counts (distinguish unread conversations from unread messages!)
+        // Global accurate counts (distinguish unread, needsReply, withOrders, and assigned to me)
         int totalConversations = allBuckets.Count;
         int unreadChatsCount = allBuckets.Count(b => b.UnreadCount > 0);
         int unreadMessagesCount = allBuckets.Sum(b => b.UnreadCount);
+        int needsReplyCount = allBuckets.Count(b => b.NeedsReply);
         int withOrdersCount = allBuckets.Count(b => (ResolveCustomer(b.Phone)?.OrdersCount ?? 0) > 0);
+        int assignedToMeCount = string.IsNullOrEmpty(currentUserId)
+            ? 0
+            : allBuckets.Count(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
 
         // 3. Apply optional server search & filter BEFORE fetching message previews
         IEnumerable<MergedConversationBucket> filteredBuckets = allBuckets;
@@ -531,8 +658,12 @@ public class WhatsAppChatController : ControllerBase
 
         if (string.Equals(filter, "unread", StringComparison.OrdinalIgnoreCase))
             filteredBuckets = filteredBuckets.Where(b => b.UnreadCount > 0);
+        else if (string.Equals(filter, "needs_reply", StringComparison.OrdinalIgnoreCase))
+            filteredBuckets = filteredBuckets.Where(b => b.NeedsReply);
         else if (string.Equals(filter, "has_orders", StringComparison.OrdinalIgnoreCase))
             filteredBuckets = filteredBuckets.Where(b => (ResolveCustomer(b.Phone)?.OrdersCount ?? 0) > 0);
+        else if (string.Equals(filter, "mine", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(currentUserId))
+            filteredBuckets = filteredBuckets.Where(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
 
         var filteredList = filteredBuckets.ToList();
         var pagedBuckets = filteredList
@@ -606,6 +737,8 @@ public class WhatsAppChatController : ControllerBase
                 ? cust.FullName
                 : (incomingName ?? latestName ?? b.Phone);
 
+            metaByPhone.TryGetValue(b.Phone, out var metaRow);
+
             return new
             {
                 phone = b.Phone,
@@ -615,6 +748,10 @@ public class WhatsAppChatController : ControllerBase
                 totalSpent = cust?.TotalSpent ?? 0m,
                 city = cust?.City,
                 unreadCount = b.UnreadCount,
+                needsReply = b.NeedsReply,
+                statusTag = metaRow?.StatusTag,
+                assignedToUserId = metaRow?.AssignedToUserId,
+                assignedToName = metaRow?.AssignedToName,
                 totalMessages = b.TotalMessages,
                 lastActivity = b.LastTimestamp,
                 lastMessage = latestMsg == null ? null : new
@@ -650,7 +787,9 @@ public class WhatsAppChatController : ControllerBase
                 totalConversations,
                 unreadChatsCount,
                 unreadMessagesCount,
+                needsReplyCount,
                 withOrdersCount,
+                assignedToMeCount,
                 filteredCount = filteredList.Count,
                 page,
                 pageSize,
@@ -678,7 +817,7 @@ public class WhatsAppChatController : ControllerBase
             return BadRequest("Phone is required");
 
         await EnsureSchemaAndIndexesAsync();
-        var (cust, crmNote, localPhone) = await ResolveCustomerAndNoteAsync(phone);
+        var (cust, meta, localPhone) = await ResolveCustomerAndNoteAsync(phone);
 
         if (cust == null)
         {
@@ -686,7 +825,10 @@ public class WhatsAppChatController : ControllerBase
             {
                 found = false,
                 phone = localPhone,
-                notes = crmNote,
+                notes = meta?.Notes,
+                statusTag = meta?.StatusTag,
+                assignedToUserId = meta?.AssignedToUserId,
+                assignedToName = meta?.AssignedToName,
                 ordersCount = 0,
                 totalSpent = 0m,
                 recentOrders = Array.Empty<object>()
@@ -734,7 +876,10 @@ public class WhatsAppChatController : ControllerBase
             email = cust.Email,
             city = defaultAddress?.City,
             address = fullAddress,
-            notes = !string.IsNullOrWhiteSpace(cust.Notes) ? cust.Notes : crmNote,
+            notes = !string.IsNullOrWhiteSpace(cust.Notes) ? cust.Notes : meta?.Notes,
+            statusTag = meta?.StatusTag,
+            assignedToUserId = meta?.AssignedToUserId,
+            assignedToName = meta?.AssignedToName,
             ordersCount = validOrders.Count,
             totalSpent = validOrders.Sum(o => o.TotalAmount),
             recentOrders = orders
@@ -789,6 +934,235 @@ public class WhatsAppChatController : ControllerBase
         }
 
         return Ok(new { success = true, phone = localPhone, notes = cleanNote });
+    }
+
+    public sealed class UpdateChatMetaRequest
+    {
+        public string? StatusTag { get; set; }
+        public bool? AssignToMe { get; set; }
+    }
+
+    [HttpPut("{phone}/meta")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> UpdateChatMeta(string phone, [FromBody] UpdateChatMetaRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(phone))
+            return BadRequest("Phone is required");
+
+        await EnsureSchemaAndIndexesAsync();
+        var (_, existingMeta, localPhone) = await ResolveCustomerAndNoteAsync(phone);
+        if (string.IsNullOrEmpty(localPhone))
+            return BadRequest("Invalid phone");
+
+        var staffId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
+        var staffName = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("fullName") ?? "Staff";
+
+        var newStatus = request.StatusTag != null
+            ? (string.IsNullOrWhiteSpace(request.StatusTag) ? null : request.StatusTag.Trim())
+            : existingMeta?.StatusTag;
+
+        string? newAssignedId = existingMeta?.AssignedToUserId;
+        string? newAssignedName = existingMeta?.AssignedToName;
+        if (request.AssignToMe == true)
+        {
+            newAssignedId = staffId;
+            newAssignedName = staffName;
+        }
+        else if (request.AssignToMe == false)
+        {
+            newAssignedId = null;
+            newAssignedName = null;
+        }
+
+        var conn = _db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            INSERT INTO WhatsAppChatNotes (PhoneKey, StatusTag, AssignedToUserId, AssignedToName, UpdatedBy, UpdatedAt)
+            VALUES (@p, @st, @uid, @un, @ub, UTC_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE
+                StatusTag = @st,
+                AssignedToUserId = @uid,
+                AssignedToName = @un,
+                UpdatedBy = @ub,
+                UpdatedAt = UTC_TIMESTAMP();";
+
+        var p1 = cmd.CreateParameter(); p1.ParameterName = "@p"; p1.Value = localPhone; cmd.Parameters.Add(p1);
+        var p2 = cmd.CreateParameter(); p2.ParameterName = "@st"; p2.Value = (object?)newStatus ?? DBNull.Value; cmd.Parameters.Add(p2);
+        var p3 = cmd.CreateParameter(); p3.ParameterName = "@uid"; p3.Value = (object?)newAssignedId ?? DBNull.Value; cmd.Parameters.Add(p3);
+        var p4 = cmd.CreateParameter(); p4.ParameterName = "@un"; p4.Value = (object?)newAssignedName ?? DBNull.Value; cmd.Parameters.Add(p4);
+        var p5 = cmd.CreateParameter(); p5.ParameterName = "@ub"; p5.Value = staffName; cmd.Parameters.Add(p5);
+        await cmd.ExecuteNonQueryAsync();
+
+        return Ok(new
+        {
+            success = true,
+            phone = localPhone,
+            statusTag = newStatus,
+            assignedToUserId = newAssignedId,
+            assignedToName = newAssignedName
+        });
+    }
+
+    public sealed class MarkAllReadRequest
+    {
+        public string Mode { get; set; } = "replied";
+        public int Days { get; set; } = 7;
+    }
+
+    [HttpPost("mark-all-read")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> MarkAllRead([FromBody] MarkAllReadRequest? request = null)
+    {
+        await EnsureSchemaAndIndexesAsync();
+        var mode = (request?.Mode ?? "replied").Trim().ToLowerInvariant();
+        int markedMessagesCount = 0;
+
+        if (mode == "all")
+        {
+            markedMessagesCount = await _db.WhatsAppMessages
+                .Where(m => !m.FromMe && !m.IsRead)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsRead, true));
+        }
+        else if (mode == "older_than_days")
+        {
+            int days = Math.Clamp(request?.Days ?? 7, 1, 3650);
+            long cutoffMs = DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds();
+            markedMessagesCount = await _db.WhatsAppMessages
+                .Where(m => !m.FromMe && !m.IsRead && m.Timestamp < cutoffMs)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsRead, true));
+        }
+        else
+        {
+            // "replied": clean up unread incoming messages on conversations already replied to by a human
+            var rawAggs = await _db.WhatsAppMessages
+                .AsNoTracking()
+                .GroupBy(m => m.Phone)
+                .Select(g => new
+                {
+                    Phone = g.Key,
+                    LastIncoming = g.Where(m => !m.FromMe).Max(m => (long?)m.Timestamp),
+                    LastHumanReply = g.Where(m => m.FromMe && (m.Text == null || (!m.Text.Contains("شكرًا لاختيارك") && !m.Text.Contains("شكرا لاختيارك")))).Max(m => (long?)m.Timestamp),
+                    Unread = g.Sum(m => !m.FromMe && !m.IsRead ? 1 : 0)
+                })
+                .Where(x => x.Unread > 0)
+                .ToListAsync();
+
+            var (lidToPhone, _) = await GetLidMapsAsync();
+            var grouped = new Dictionary<string, (List<string> rawPhones, long? lastIn, long? lastOut)>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var row in rawAggs)
+            {
+                var canonical = ResolveCanonicalPhoneKey(row.Phone, lidToPhone);
+                if (string.IsNullOrEmpty(canonical)) continue;
+                if (!grouped.TryGetValue(canonical, out var item))
+                {
+                    item = (new List<string>(), row.LastIncoming, row.LastHumanReply);
+                }
+                item.rawPhones.Add(row.Phone);
+                if (row.LastIncoming.HasValue && (!item.lastIn.HasValue || row.LastIncoming > item.lastIn))
+                    item.lastIn = row.LastIncoming;
+                if (row.LastHumanReply.HasValue && (!item.lastOut.HasValue || row.LastHumanReply > item.lastOut))
+                    item.lastOut = row.LastHumanReply;
+                grouped[canonical] = item;
+            }
+
+            var repliedRawPhones = grouped.Values
+                .Where(g => g.lastOut.HasValue && (!g.lastIn.HasValue || g.lastOut.Value >= g.lastIn.Value))
+                .SelectMany(g => g.rawPhones)
+                .Distinct()
+                .ToList();
+
+            foreach (var chunk in repliedRawPhones.Chunk(400))
+            {
+                var phoneBatch = chunk.ToList();
+                markedMessagesCount += await _db.WhatsAppMessages
+                    .Where(m => !m.FromMe && !m.IsRead && phoneBatch.Contains(m.Phone))
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsRead, true));
+            }
+        }
+
+        return Ok(new { success = true, mode, markedMessagesCount });
+    }
+
+    [HttpGet("templates")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> GetQuickTemplates()
+    {
+        await EnsureSchemaAndIndexesAsync();
+        var list = new List<object>();
+        try
+        {
+            var conn = _db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+                await conn.OpenAsync();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT Id, Title, Text, SortOrder FROM WhatsAppQuickTemplates ORDER BY SortOrder ASC, Id ASC";
+            using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                list.Add(new
+                {
+                    id = reader.GetInt32(0),
+                    title = reader.GetString(1),
+                    text = reader.GetString(2),
+                    sortOrder = reader.GetInt32(3)
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error reading WhatsAppQuickTemplates");
+        }
+        return Ok(list);
+    }
+
+    public sealed class CreateTemplateRequest
+    {
+        public string Title { get; set; } = string.Empty;
+        public string Text { get; set; } = string.Empty;
+    }
+
+    [HttpPost("templates")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> CreateQuickTemplate([FromBody] CreateTemplateRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request?.Title) || string.IsNullOrWhiteSpace(request?.Text))
+            return BadRequest(new { error = "Title and text are required" });
+
+        await EnsureSchemaAndIndexesAsync();
+        var conn = _db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            INSERT INTO WhatsAppQuickTemplates (Title, Text, SortOrder, CreatedAt)
+            VALUES (@t, @tx, 100, UTC_TIMESTAMP());
+            SELECT LAST_INSERT_ID();";
+        var pt = cmd.CreateParameter(); pt.ParameterName = "@t"; pt.Value = request.Title.Trim(); cmd.Parameters.Add(pt);
+        var ptx = cmd.CreateParameter(); ptx.ParameterName = "@tx"; ptx.Value = request.Text.Trim(); cmd.Parameters.Add(ptx);
+        var newId = Convert.ToInt32(await cmd.ExecuteScalarAsync() ?? 0);
+
+        return Ok(new { id = newId, title = request.Title.Trim(), text = request.Text.Trim(), sortOrder = 100 });
+    }
+
+    [HttpDelete("templates/{id:int}")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> DeleteQuickTemplate(int id)
+    {
+        await EnsureSchemaAndIndexesAsync();
+        var conn = _db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM WhatsAppQuickTemplates WHERE Id = @id";
+        var p = cmd.CreateParameter(); p.ParameterName = "@id"; p.Value = id; cmd.Parameters.Add(p);
+        await cmd.ExecuteNonQueryAsync();
+        return Ok(new { success = true, id });
     }
 
     [HttpGet("{phone}")]
@@ -1034,6 +1408,76 @@ public class WhatsAppChatController : ControllerBase
             }
         }
 
+        return await ForwardMediaBytesToGatewayAndSaveAsync(
+            phone, bytes, string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
+            file.FileName, caption, resolvedSender, mediaType, permanentUrl, targetSession);
+    }
+
+    public sealed class SendMediaUrlRequest
+    {
+        public string MediaUrl { get; set; } = string.Empty;
+        public string? Caption { get; set; }
+        public string? FileName { get; set; }
+        public string? SenderName { get; set; }
+        public string? Session { get; set; } = "store";
+    }
+
+    [HttpPost("{phone}/send-media-url")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> SendChatMediaUrl(string phone, [FromBody] SendMediaUrlRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(phone) || string.IsNullOrWhiteSpace(request?.MediaUrl))
+            return BadRequest(new { success = false, error = "Phone and mediaUrl are required" });
+
+        if (!Uri.TryCreate(request.MediaUrl.Trim(), UriKind.Absolute, out var mediaUri) ||
+            (mediaUri.Scheme != Uri.UriSchemeHttps && mediaUri.Scheme != Uri.UriSchemeHttp))
+        {
+            return BadRequest(new { success = false, error = "Invalid media URL" });
+        }
+
+        var targetSession = string.Equals(request.Session, "pos", StringComparison.OrdinalIgnoreCase) ? "pos" : "store";
+        var resolvedSender = string.IsNullOrWhiteSpace(request.SenderName)
+            ? (User.FindFirstValue(ClaimTypes.Name) ?? (targetSession == "pos" ? "الكاشير" : "المتجر"))
+            : request.SenderName.Trim();
+
+        try
+        {
+            var client = _httpFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(15);
+            using var dlResp = await client.GetAsync(mediaUri);
+            if (!dlResp.IsSuccessStatusCode)
+                return StatusCode(502, new { success = false, error = "تعذر تحميل صورة المنتج لإرسالها" });
+
+            var bytes = await dlResp.Content.ReadAsByteArrayAsync();
+            if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024)
+                return BadRequest(new { success = false, error = "حجم الصورة غير صالح" });
+
+            var mimeType = dlResp.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
+            var mediaType = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ? "image" : "document";
+            var fileName = string.IsNullOrWhiteSpace(request.FileName) ? "product.jpg" : request.FileName.Trim();
+
+            return await ForwardMediaBytesToGatewayAndSaveAsync(
+                phone, bytes, mimeType, fileName, request.Caption, resolvedSender, mediaType, request.MediaUrl.Trim(), targetSession);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error downloading/sending media URL to {Phone}", phone);
+            return StatusCode(502, new { success = false, error = "تعذر إرسال صورة المنتج عبر الواتساب" });
+        }
+    }
+
+    private async Task<IActionResult> ForwardMediaBytesToGatewayAndSaveAsync(
+        string phone,
+        byte[] bytes,
+        string mimeType,
+        string fileName,
+        string? caption,
+        string resolvedSender,
+        string mediaType,
+        string? permanentUrl,
+        string targetSession)
+    {
+        var (localPhone, intlPhone, _) = WhatsAppSecretHelper.NormalizeEgyptianPhoneVariants(phone);
         var gatewayUrl = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, targetSession);
         var apiSecret = WhatsAppSecretHelper.ResolveApiSecret(_config);
 
@@ -1048,8 +1492,8 @@ public class WhatsAppChatController : ControllerBase
             req.Content = new StringContent(JsonSerializer.Serialize(new
             {
                 base64 = Convert.ToBase64String(bytes),
-                mimeType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
-                fileName = file.FileName,
+                mimeType,
+                fileName,
                 caption = caption?.Trim() ?? string.Empty,
                 mediaType,
                 mediaUrl = permanentUrl,
@@ -1089,7 +1533,7 @@ public class WhatsAppChatController : ControllerBase
                 : (mediaType == "audio" ? "🎵 [رسالة صوتية]" : mediaType == "image" ? "📷 [صورة]" : "📄 [ملف]");
 
             var saved = await PersistOutgoingMessageAndBroadcastAsync(
-                localPhone, intlPhone, resolvedSender, displayText, ts, finalMediaUrl, mediaType, file.FileName, targetSession);
+                localPhone, intlPhone, resolvedSender, displayText, ts, finalMediaUrl, mediaType, fileName, targetSession);
 
             return Ok(new
             {

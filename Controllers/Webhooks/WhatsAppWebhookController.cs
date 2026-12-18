@@ -222,6 +222,17 @@ public class WhatsAppWebhookController : ControllerBase
                 }
             }
 
+            // When a human staff member replies from the WhatsApp Business mobile app directly,
+            // auto-mark earlier unread incoming messages from this customer as read (skip auto-greetings).
+            if (fromMe && !WhatsAppSecretHelper.IsLikelyAutoGreeting(displayMsg) && !string.IsNullOrEmpty(cleanPhone))
+            {
+                await _db.WhatsAppMessages
+                    .Where(m => !m.FromMe && !m.IsRead
+                        && (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
+                        && m.Timestamp <= timestamp)
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsRead, true));
+            }
+
             // Broadcast real-time WhatsApp message event ONLY to authorized staff/admin SignalR group
             var prefix = GetPrefix();
             await _hubContext.Clients.Group($"{prefix}_Admin").SendAsync("ReceiveWhatsAppMessage", new

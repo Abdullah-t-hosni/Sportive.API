@@ -211,4 +211,16 @@ public static class WhatsAppSecretHelper
 
         return false;
     }
+
+    public static bool IsLikelyAutoGreeting(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        var t = text.Trim();
+        return t.Contains("شكرًا لاختيارك", StringComparison.OrdinalIgnoreCase)
+            || t.Contains("شكرا لاختيارك", StringComparison.OrdinalIgnoreCase)
+            || t.Contains("أهلاً بيك في Sportive 💙", StringComparison.OrdinalIgnoreCase)
+            || t.Contains("Thank you for contacting", StringComparison.OrdinalIgnoreCase);
+    }
 }
