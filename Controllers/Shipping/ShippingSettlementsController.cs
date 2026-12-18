@@ -122,6 +122,8 @@ public class ShippingSettlementsController : ControllerBase
                 o.OrderNumber,
                 CustomerName = o.Customer.FullName,
                 o.TotalAmount,
+                o.PaidAmount,
+                o.PaymentStatus,
                 DeliveryDate = o.ActualDeliveryDate ?? o.UpdatedAt,
                 ActualDeliveryDate = o.ActualDeliveryDate,
                 CreatedAt = o.CreatedAt,
@@ -152,12 +154,16 @@ public class ShippingSettlementsController : ControllerBase
                 isReturnStatus &&
                 !o.HasRtnChild;
 
+            decimal remainingCod = (o.PaidAmount > 0 && o.PaidAmount < o.TotalAmount)
+                ? Math.Max(0m, Math.Round(o.TotalAmount - o.PaidAmount, 2))
+                : o.TotalAmount;
+
             return new
             {
                 o.Id,
                 o.OrderNumber,
                 o.CustomerName,
-                TotalAmount = isPendingReturnSettlement ? 0m : o.TotalAmount,
+                TotalAmount = isPendingReturnSettlement ? 0m : remainingCod,
                 o.DeliveryDate,
                 o.ActualDeliveryDate,
                 o.CreatedAt,
@@ -645,9 +651,12 @@ public class ShippingSettlementsController : ControllerBase
                                   order.CourierSettlementReference != collectionRef;
 
             // 🔥 إذا تم تمرير مبلغ التحصيل صراحة من الواجهة (مثل رسوم فلكس شيب للمرتجع أو تحصيل COD)، نعتمد المبلغ صراحة!
+            decimal orderCod = (order.PaidAmount > 0 && order.PaidAmount < order.TotalAmount)
+                ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2))
+                : order.TotalAmount;
             decimal collected = (reqOrder != null && reqOrder.CollectedAmount.HasValue) 
                 ? reqOrder.CollectedAmount.Value 
-                : (isSecondReturn || returnStatuses.Contains(order.Status) || (int)order.Status == 11 ? 0 : order.TotalAmount);
+                : (isSecondReturn || returnStatuses.Contains(order.Status) || (int)order.Status == 11 ? 0 : orderCod);
 
             decimal shippingCost = isSecondReturn 
                 ? (order.ReturnActualDeliveryCost ?? 0) 
@@ -714,9 +723,12 @@ public class ShippingSettlementsController : ControllerBase
             // حساب المبالغ المطلوب تحويل مديونيتها بدقة متناهية
             decimal pendingCollected = Math.Round(pendingTransferOrders.Sum(o => {
                 var reqOrder = request.Orders?.FirstOrDefault(x => x.OrderId == o.Id);
+                decimal orderCod = (o.PaidAmount > 0 && o.PaidAmount < o.TotalAmount)
+                    ? Math.Max(0m, Math.Round(o.TotalAmount - o.PaidAmount, 2))
+                    : o.TotalAmount;
                 decimal col = (reqOrder != null && reqOrder.CollectedAmount.HasValue) 
                     ? reqOrder.CollectedAmount.Value 
-                    : (returnStatuses.Contains(o.Status) || (int)o.Status == 11 ? 0 : o.TotalAmount);
+                    : (returnStatuses.Contains(o.Status) || (int)o.Status == 11 ? 0 : orderCod);
                 return Math.Round(col, 2);
             }), 2);
 
@@ -733,9 +745,12 @@ public class ShippingSettlementsController : ControllerBase
                 foreach (var order in pendingTransferOrders)
                 {
                     var reqOrder = request.Orders?.FirstOrDefault(x => x.OrderId == order.Id);
+                    decimal orderCod = (order.PaidAmount > 0 && order.PaidAmount < order.TotalAmount)
+                        ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2))
+                        : order.TotalAmount;
                     decimal collected = Math.Round((reqOrder != null && reqOrder.CollectedAmount.HasValue) 
                         ? reqOrder.CollectedAmount.Value 
-                        : (returnStatuses.Contains(order.Status) || (int)order.Status == 11 ? 0 : order.TotalAmount), 2);
+                        : (returnStatuses.Contains(order.Status) || (int)order.Status == 11 ? 0 : orderCod), 2);
 
                     if (collected > 0)
                     {
