@@ -866,10 +866,13 @@ public class WhatsAppChatController : ControllerBase
                 itemCount = o.Items.Sum(i => i.Quantity),
                 items = o.Items.Select(i => new
                 {
+                    productId = i.ProductId,
+                    productVariantId = i.ProductVariantId,
                     productName = i.ProductNameAr,
                     quantity = i.Quantity,
                     size = i.Size,
                     color = i.Color,
+                    unitPrice = i.UnitPrice,
                     totalPrice = i.TotalPrice
                 }).ToList()
             }).ToList();
@@ -899,6 +902,10 @@ public class WhatsAppChatController : ControllerBase
                     city = a.City,
                     district = a.District,
                     street = a.Street,
+                    buildingNo = a.BuildingNo,
+                    floor = a.Floor,
+                    apartmentNo = a.ApartmentNo,
+                    additionalInfo = a.AdditionalInfo,
                     isDefault = a.IsDefault
                 }).ToList(),
             notes = !string.IsNullOrWhiteSpace(cust.Notes) ? cust.Notes : meta?.Notes,
