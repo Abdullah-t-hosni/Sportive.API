@@ -160,11 +160,21 @@ public class WhatsAppWebhookController : ControllerBase
                 );
             }
 
-            // Extract optional fields from payload (mediaUrl, mediaType, fileName, timestamp, gatewayType)
+            // Ensure quote columns exist before EF queries WhatsAppMessages
+            await WhatsAppSecretHelper.EnsureWhatsAppMessageQuoteColumnsAsync(_db);
+
+            // Extract optional fields from payload (mediaUrl, mediaType, fileName, externalId, quote fields, timestamp, gatewayType)
             string? rawMediaUrl = GetPropCaseInsensitive(payload, "mediaUrl", "media_url");
             string? mediaType = GetPropCaseInsensitive(payload, "mediaType", "media_type");
             string? fileName = GetPropCaseInsensitive(payload, "fileName", "file_name");
+            string? externalId = GetPropCaseInsensitive(payload, "externalId", "external_id", "waMessageId");
+            string? quotedExternalId = GetPropCaseInsensitive(payload, "quotedExternalId", "quoted_external_id");
+            string? quotedText = GetPropCaseInsensitive(payload, "quotedText", "quoted_text");
+            string? quotedSender = GetPropCaseInsensitive(payload, "quotedSender", "quoted_sender");
             string gatewayType = GetPropCaseInsensitive(payload, "gatewayType", "session") ?? "store";
+
+            if (quotedText != null && quotedText.Length > 480)
+                quotedText = quotedText[..480];
 
             // Handle timestamp: if it's Unix seconds (~10 digits), convert to ms
             long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -216,6 +226,10 @@ public class WhatsAppWebhookController : ControllerBase
             }
 
             Guid messageId;
+            string? finalExternalId = externalId;
+            string? finalQuotedExternalId = quotedExternalId;
+            string? finalQuotedText = quotedText;
+            string? finalQuotedSender = quotedSender;
             if (existingMsg == null)
             {
                 var waMessage = new WhatsAppMessage
@@ -229,6 +243,10 @@ public class WhatsAppWebhookController : ControllerBase
                     MediaUrl = mediaUrl,
                     MediaType = mediaType,
                     FileName = fileName,
+                    ExternalMessageId = externalId,
+                    QuotedExternalId = quotedExternalId,
+                    QuotedText = quotedText,
+                    QuotedSender = quotedSender,
                     CreatedAt = DateTime.UtcNow
                 };
                 _db.WhatsAppMessages.Add(waMessage);
@@ -238,6 +256,7 @@ public class WhatsAppWebhookController : ControllerBase
             else
             {
                 messageId = existingMsg.Id;
+                var changed = false;
                 var existingIsCloudinary = existingMsg.MediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
                 var incomingIsCloudinary = mediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
                 if (!string.IsNullOrWhiteSpace(mediaUrl) &&
@@ -246,8 +265,27 @@ public class WhatsAppWebhookController : ControllerBase
                     existingMsg.MediaUrl = mediaUrl;
                     existingMsg.MediaType = mediaType ?? existingMsg.MediaType;
                     existingMsg.FileName = fileName ?? existingMsg.FileName;
-                    await _db.SaveChangesAsync();
+                    changed = true;
                 }
+                if (string.IsNullOrWhiteSpace(existingMsg.ExternalMessageId) && !string.IsNullOrWhiteSpace(externalId))
+                {
+                    existingMsg.ExternalMessageId = externalId;
+                    changed = true;
+                }
+                if (string.IsNullOrWhiteSpace(existingMsg.QuotedText) && !string.IsNullOrWhiteSpace(quotedText))
+                {
+                    existingMsg.QuotedExternalId = quotedExternalId;
+                    existingMsg.QuotedText = quotedText;
+                    existingMsg.QuotedSender = quotedSender;
+                    changed = true;
+                }
+                if (changed)
+                    await _db.SaveChangesAsync();
+
+                finalExternalId = existingMsg.ExternalMessageId;
+                finalQuotedExternalId = existingMsg.QuotedExternalId;
+                finalQuotedText = existingMsg.QuotedText;
+                finalQuotedSender = existingMsg.QuotedSender;
             }
 
             // When a human staff member replies from the WhatsApp Business mobile app directly,
@@ -276,6 +314,10 @@ public class WhatsAppWebhookController : ControllerBase
                 mediaUrl = mediaUrl,
                 mediaType = mediaType,
                 fileName = fileName,
+                externalMessageId = finalExternalId,
+                quotedExternalId = finalQuotedExternalId,
+                quotedText = finalQuotedText,
+                quotedSender = finalQuotedSender,
                 gatewayType = gatewayType,
                 link = chatLink
             });

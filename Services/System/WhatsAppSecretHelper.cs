@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.IO;
 using System.Net.Http;
@@ -25,6 +26,47 @@ public static class WhatsAppSecretHelper
     public const string DefaultPosGatewayUrl = "https://sportive-frontend-production-65ac.up.railway.app";
 
     private static readonly Regex NonDigitsRegex = new(@"\D", RegexOptions.Compiled);
+    private static readonly ConcurrentDictionary<string, bool> QuoteColumnsPatchedDbs = new();
+
+    public static async Task EnsureWhatsAppMessageQuoteColumnsAsync(AppDbContext db)
+    {
+        var dbName = db.Database.GetDbConnection().Database ?? "default";
+        if (QuoteColumnsPatchedDbs.ContainsKey(dbName))
+            return;
+
+        try
+        {
+            var conn = db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+                await conn.OpenAsync();
+
+            foreach (var (colName, colDef) in new[]
+            {
+                ("ExternalMessageId", "VARCHAR(120) NULL"),
+                ("QuotedExternalId", "VARCHAR(120) NULL"),
+                ("QuotedText", "VARCHAR(500) NULL"),
+                ("QuotedSender", "VARCHAR(150) NULL")
+            })
+            {
+                using var checkCmd = conn.CreateCommand();
+                checkCmd.CommandText = $@"
+                    SELECT COUNT(*)
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'WhatsAppMessages'
+                      AND COLUMN_NAME = '{colName}'";
+                if (Convert.ToInt32(await checkCmd.ExecuteScalarAsync() ?? 0) == 0)
+                {
+                    using var alterCmd = conn.CreateCommand();
+                    alterCmd.CommandText = $"ALTER TABLE `WhatsAppMessages` ADD COLUMN `{colName}` {colDef};";
+                    await alterCmd.ExecuteNonQueryAsync();
+                }
+            }
+
+            QuoteColumnsPatchedDbs.TryAdd(dbName, true);
+        }
+        catch { }
+    }
 
     public static string GenerateOrderShareHash(string orderNumber)
     {

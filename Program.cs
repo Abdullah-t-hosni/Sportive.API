@@ -264,6 +264,10 @@ using (var scope = app.Services.CreateScope())
                     var db = patchScope.ServiceProvider.GetRequiredService<AppDbContext>();
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN FacebookAdAccountId longtext NULL;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN RealAdCampaignsJson longtext NULL;"); } catch {}
+                    try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN ExternalMessageId varchar(120) NULL;"); } catch {}
+                    try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN QuotedExternalId varchar(120) NULL;"); } catch {}
+                    try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN QuotedText varchar(500) NULL;"); } catch {}
+                    try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN QuotedSender varchar(150) NULL;"); } catch {}
                 }
                 catch {}
             }
