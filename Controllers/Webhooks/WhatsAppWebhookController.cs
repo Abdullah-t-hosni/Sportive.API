@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -31,6 +33,8 @@ public class WhatsAppWebhookController : ControllerBase
     private readonly IHubContext<NotificationHub> _hubContext;
     private readonly ITenantContext _tenantContext;
     private readonly IConfiguration _config;
+    private readonly IImageService _imageService;
+    private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<WhatsAppWebhookController> _logger;
 
     public WhatsAppWebhookController(
@@ -39,6 +43,8 @@ public class WhatsAppWebhookController : ControllerBase
         IHubContext<NotificationHub> hubContext,
         ITenantContext tenantContext,
         IConfiguration config,
+        IImageService imageService,
+        IHttpClientFactory httpFactory,
         ILogger<WhatsAppWebhookController> logger)
     {
         _db = db;
@@ -46,6 +52,8 @@ public class WhatsAppWebhookController : ControllerBase
         _hubContext = hubContext;
         _tenantContext = tenantContext;
         _config = config;
+        _imageService = imageService;
+        _httpFactory = httpFactory;
         _logger = logger;
     }
 
@@ -158,6 +166,22 @@ public class WhatsAppWebhookController : ControllerBase
             string? fileName = GetPropCaseInsensitive(payload, "fileName", "file_name");
             string gatewayType = GetPropCaseInsensitive(payload, "gatewayType", "session") ?? "store";
 
+            // Handle timestamp: if it's Unix seconds (~10 digits), convert to ms
+            long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (payload.TryGetProperty("timestamp", out var tsEl) && tsEl.ValueKind == JsonValueKind.Number)
+            {
+                var tsRaw = tsEl.GetInt64();
+                // If value is <= 2e10 (year ~2603 in seconds), it's Unix seconds, not ms
+                timestamp = tsRaw < 20_000_000_000L ? tsRaw * 1000L : tsRaw;
+            }
+
+            // Check existing message FIRST so echoes from CRM-sent media already on Cloudinary don't trigger a duplicate upload
+            var existingMsg = await _db.WhatsAppMessages
+                .OrderByDescending(m => m.Timestamp)
+                .FirstOrDefaultAsync(m => (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
+                            && m.Text == displayMsg && m.FromMe == fromMe
+                            && Math.Abs(m.Timestamp - timestamp) < 15000);
+
             string? mediaUrl = null;
             if (!string.IsNullOrWhiteSpace(rawMediaUrl))
             {
@@ -172,23 +196,24 @@ public class WhatsAppWebhookController : ControllerBase
                     var gwBase = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, gatewayType);
                     mediaUrl = WhatsAppSecretHelper.ResolveAbsoluteMediaUrl(rawMediaUrl, gwBase);
                 }
-            }
 
-            // Handle timestamp: if it's Unix seconds (~10 digits), convert to ms
-            long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (payload.TryGetProperty("timestamp", out var tsEl) && tsEl.ValueKind == JsonValueKind.Number)
+                var existingIsCloudinary = existingMsg?.MediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
+                if (existingIsCloudinary)
+                {
+                    mediaUrl = existingMsg!.MediaUrl;
+                }
+                else
+                {
+                    // Persist ephemeral gateway /media/... files (voice notes, images, docs) to Cloudinary so they survive redeploys
+                    var permanentUrl = await TryPersistGatewayMediaToCloudinaryAsync(mediaUrl, mediaType, fileName);
+                    if (!string.IsNullOrWhiteSpace(permanentUrl))
+                        mediaUrl = permanentUrl;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(existingMsg?.MediaUrl))
             {
-                var tsRaw = tsEl.GetInt64();
-                // If value is <= 2e10 (year ~2603 in seconds), it's Unix seconds, not ms
-                timestamp = tsRaw < 20_000_000_000L ? tsRaw * 1000L : tsRaw;
+                mediaUrl = existingMsg.MediaUrl;
             }
-
-            // Save message to persistent storage (Database) — skip duplicates (backfill media if missing)
-            var existingMsg = await _db.WhatsAppMessages
-                .OrderByDescending(m => m.Timestamp)
-                .FirstOrDefaultAsync(m => (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
-                            && m.Text == displayMsg && m.FromMe == fromMe
-                            && Math.Abs(m.Timestamp - timestamp) < 15000);
 
             Guid messageId;
             if (existingMsg == null)
@@ -213,7 +238,10 @@ public class WhatsAppWebhookController : ControllerBase
             else
             {
                 messageId = existingMsg.Id;
-                if (string.IsNullOrWhiteSpace(existingMsg.MediaUrl) && !string.IsNullOrWhiteSpace(mediaUrl))
+                var existingIsCloudinary = existingMsg.MediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
+                var incomingIsCloudinary = mediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
+                if (!string.IsNullOrWhiteSpace(mediaUrl) &&
+                    (string.IsNullOrWhiteSpace(existingMsg.MediaUrl) || (!existingIsCloudinary && incomingIsCloudinary)))
                 {
                     existingMsg.MediaUrl = mediaUrl;
                     existingMsg.MediaType = mediaType ?? existingMsg.MediaType;
@@ -412,5 +440,78 @@ public class WhatsAppWebhookController : ControllerBase
         public string? Phone { get; set; }
         public string? CustomerName { get; set; }
         public string? Message { get; set; }
+    }
+
+    private async Task<string?> TryPersistGatewayMediaToCloudinaryAsync(string? candidateUrl, string? mediaType, string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(candidateUrl) ||
+            candidateUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+            candidateUrl.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(candidateUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            !uri.AbsolutePath.Contains("/media/", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        try
+        {
+            var client = _httpFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(5);
+            using var resp = await client.GetAsync(uri);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Failed to download gateway media {Url}: {Status}", candidateUrl, resp.StatusCode);
+                return null;
+            }
+
+            var bytes = await resp.Content.ReadAsByteArrayAsync();
+            if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024)
+                return null;
+
+            var urlFileName = Path.GetFileName(uri.AbsolutePath);
+            var resolvedFileName = !string.IsNullOrWhiteSpace(fileName) && Path.HasExtension(fileName)
+                ? Path.GetFileName(fileName.Trim())
+                : (!string.IsNullOrWhiteSpace(urlFileName) && Path.HasExtension(urlFileName)
+                    ? urlFileName
+                    : (mediaType == "audio" ? "voice.ogg" : mediaType == "image" ? "image.jpg" : "attachment.bin"));
+
+            var ext = Path.GetExtension(resolvedFileName)?.ToLowerInvariant() ?? string.Empty;
+            var mime = resp.Content.Headers.ContentType?.MediaType;
+            if (string.IsNullOrWhiteSpace(mime) || mime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                mime = ext switch
+                {
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".png" => "image/png",
+                    ".webp" => "image/webp",
+                    ".gif" => "image/gif",
+                    ".ogg" or ".opus" => "audio/ogg",
+                    ".webm" => "audio/webm",
+                    ".mp3" => "audio/mpeg",
+                    ".m4a" => "audio/mp4",
+                    ".wav" => "audio/wav",
+                    ".aac" => "audio/aac",
+                    ".mp4" => "video/mp4",
+                    _ => "application/octet-stream"
+                };
+            }
+
+            var upload = await _imageService.UploadMediaBytesAsync(bytes, resolvedFileName, mime, "whatsapp-crm");
+            if (upload.Success && !string.IsNullOrWhiteSpace(upload.Url))
+                return upload.Url;
+
+            _logger.LogWarning("Cloudinary persistence failed for webhook media {File}: {Err}", resolvedFileName, upload.Error);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error persisting webhook media {Url} to Cloudinary; keeping gateway URL", candidateUrl);
+            return null;
+        }
     }
 }

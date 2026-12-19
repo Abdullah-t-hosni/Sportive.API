@@ -9,6 +9,7 @@ public interface IImageService
     Task<ImageUploadDto> UploadProductImageAsync(IFormFile file, int productId);
     Task<ImageUploadDto> UploadCategoryImageAsync(IFormFile file, int categoryId);
     Task<ImageUploadDto> UploadAttachmentAsync(IFormFile file, string subFolder);
+    Task<ImageUploadDto> UploadMediaBytesAsync(byte[] bytes, string fileName, string? contentType, string subFolder);
     Task<bool> DeleteImageAsync(string publicId);
 }
 
@@ -21,7 +22,9 @@ public class CloudinaryImageService : IImageService
     private readonly IWebHostEnvironment _env;
     private readonly Sportive.API.Interfaces.ITenantContext _tenantContext;
 
-    private static readonly string[] AllowedExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf", ".docx", ".xlsx", ".txt", ".heic", ".heif", ".jfif", ".avif", ".svg" };
+    private static readonly string[] AllowedExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf", ".docx", ".xlsx", ".txt", ".heic", ".heif", ".jfif", ".avif", ".svg", ".ogg", ".opus", ".mp3", ".wav", ".m4a", ".webm", ".aac", ".mp4" };
+    private static readonly string[] ImageExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".jfif", ".avif", ".svg" };
+    private static readonly string[] MediaExtensions = { ".ogg", ".opus", ".mp3", ".wav", ".m4a", ".webm", ".aac", ".mp4" };
     private const long MaxFileSizeBytes = 10 * 1024 * 1024; // 10MB for attachments
 
     public CloudinaryImageService(
@@ -51,6 +54,15 @@ public class CloudinaryImageService : IImageService
     public async Task<ImageUploadDto> UploadAttachmentAsync(IFormFile file, string subFolder)
         => await UploadToCloudinaryAsync(file, $"{GetTenantSlug()}/attachments/{subFolder}");
 
+    public async Task<ImageUploadDto> UploadMediaBytesAsync(byte[] bytes, string fileName, string? contentType, string subFolder)
+    {
+        if (bytes == null || bytes.Length == 0)
+            return new ImageUploadDto(false, null, null, "لم يتم إرسال أي ملف");
+
+        await using var ms = new MemoryStream(bytes);
+        return await UploadStreamToCloudinaryAsync(ms, bytes.LongLength, fileName, contentType, $"{GetTenantSlug()}/attachments/{subFolder}");
+    }
+
     private string GetTenantSlug() => _tenantContext.CurrentTenant?.Slug?.ToLowerInvariant() ?? "sportive";
 
     public async Task<bool> DeleteImageAsync(string publicId)
@@ -63,9 +75,13 @@ public class CloudinaryImageService : IImageService
             var result = await _cloudinary.DestroyAsync(deleteParams);
             if (result.Result != "ok")
             {
-                 // Try as raw/auto if image delete failed
-                 deleteParams.ResourceType = ResourceType.Auto;
-                 result = await _cloudinary.DestroyAsync(deleteParams);
+                deleteParams.ResourceType = ResourceType.Video;
+                result = await _cloudinary.DestroyAsync(deleteParams);
+            }
+            if (result.Result != "ok")
+            {
+                deleteParams.ResourceType = ResourceType.Raw;
+                result = await _cloudinary.DestroyAsync(deleteParams);
             }
             return result.Result == "ok";
         }
@@ -84,48 +100,94 @@ public class CloudinaryImageService : IImageService
         if (file == null || file.Length == 0)
             return new ImageUploadDto(false, null, null, "لم يتم إرسال أي ملف");
 
-        var ext = Path.GetExtension(file.FileName)?.ToLowerInvariant() ?? "";
-        if (string.IsNullOrEmpty(ext)) {
-            if (file.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) {
-                ext = ".jpg"; // fallback for images with no extension
-            }
+        await using var stream = file.OpenReadStream();
+        return await UploadStreamToCloudinaryAsync(stream, file.Length, file.FileName, file.ContentType, folder);
+    }
+
+    private async Task<ImageUploadDto> UploadStreamToCloudinaryAsync(
+        Stream stream,
+        long length,
+        string? fileName,
+        string? contentType,
+        string folder)
+    {
+        var safeFileName = string.IsNullOrWhiteSpace(fileName) ? "upload" : fileName.Trim();
+        var mime = contentType?.Trim() ?? string.Empty;
+        var ext = Path.GetExtension(safeFileName)?.ToLowerInvariant() ?? "";
+        if (string.IsNullOrEmpty(ext))
+        {
+            if (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) ext = ".jpg";
+            else if (mime.StartsWith("audio/ogg", StringComparison.OrdinalIgnoreCase)) ext = ".ogg";
+            else if (mime.StartsWith("audio/webm", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("video/webm", StringComparison.OrdinalIgnoreCase)) ext = ".webm";
+            else if (mime.StartsWith("audio/mpeg", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/mp3", StringComparison.OrdinalIgnoreCase)) ext = ".mp3";
+            else if (mime.StartsWith("audio/mp4", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/m4a", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/x-m4a", StringComparison.OrdinalIgnoreCase)) ext = ".m4a";
+            else if (mime.StartsWith("audio/wav", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/x-wav", StringComparison.OrdinalIgnoreCase)) ext = ".wav";
+            else if (mime.StartsWith("audio/aac", StringComparison.OrdinalIgnoreCase)) ext = ".aac";
+            else if (mime.StartsWith("video/mp4", StringComparison.OrdinalIgnoreCase)) ext = ".mp4";
+
+            if (!string.IsNullOrEmpty(ext))
+                safeFileName += ext;
         }
-        
+
         if (!AllowedExtensions.Contains(ext))
             return new ImageUploadDto(false, null, null, $"نوع الملف غير مدعوم ({ext})");
 
-        if (file.Length > MaxFileSizeBytes)
+        if (length > MaxFileSizeBytes)
             return new ImageUploadDto(false, null, null, "حجم الملف يتجاوز 10 ميجابايت");
 
         // 🛡️ MIME type guard: extension alone can be spoofed (e.g. malware.jpg)
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".jfif", ".avif", ".svg" };
-        var isImage = imageExtensions.Contains(ext);
-        if (isImage && !file.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+        var isImage = ImageExtensions.Contains(ext);
+        var isMedia = MediaExtensions.Contains(ext);
+        if (isImage && !mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
             return new ImageUploadDto(false, null, null, "نوع MIME غير مطابق للامتداد");
 
         try
         {
-            await using var stream = file.OpenReadStream();
-
             CloudinaryDotNet.Actions.RawUploadResult uploadResult;
             if (isImage)
             {
                 var uploadParams = new ImageUploadParams
                 {
-                    File      = new FileDescription(file.FileName, stream),
-                    Folder    = folder,
-                    PublicId  = Guid.NewGuid().ToString(),
+                    File = new FileDescription(safeFileName, stream),
+                    Folder = folder,
+                    PublicId = Guid.NewGuid().ToString(),
                     Overwrite = true,
                 };
                 uploadResult = await _cloudinary.UploadAsync(uploadParams);
+            }
+            else if (isMedia)
+            {
+                // Cloudinary handles audio/video under ResourceType.Video with proper audio MIME & HTTP Range seeking
+                var videoParams = new VideoUploadParams
+                {
+                    File = new FileDescription(safeFileName, stream),
+                    Folder = folder,
+                    PublicId = Guid.NewGuid().ToString(),
+                    Overwrite = true,
+                };
+                uploadResult = await _cloudinary.UploadAsync(videoParams);
+
+                if (uploadResult.Error != null && stream.CanSeek)
+                {
+                    _logger.LogWarning("Cloudinary VideoUpload failed for {FileName} ({Error}); retrying as raw", safeFileName, uploadResult.Error.Message);
+                    stream.Position = 0;
+                    var rawFallback = new RawUploadParams
+                    {
+                        File = new FileDescription(safeFileName, stream),
+                        Folder = folder,
+                        PublicId = Guid.NewGuid().ToString(),
+                        Overwrite = true,
+                    };
+                    uploadResult = await _cloudinary.UploadAsync(rawFallback);
+                }
             }
             else
             {
                 var uploadParams = new RawUploadParams
                 {
-                    File      = new FileDescription(file.FileName, stream),
-                    Folder    = folder,
-                    PublicId  = Guid.NewGuid().ToString(),
+                    File = new FileDescription(safeFileName, stream),
+                    Folder = folder,
+                    PublicId = Guid.NewGuid().ToString(),
                     Overwrite = true,
                 };
                 uploadResult = await _cloudinary.UploadAsync(uploadParams);

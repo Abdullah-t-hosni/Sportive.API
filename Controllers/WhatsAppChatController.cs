@@ -59,9 +59,9 @@ public class WhatsAppChatController : ControllerBase
     private static readonly Regex OrderRefRegex = new(@"(SPT|POS|ORD)-\d{4}-\d{4}", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".jfif", ".avif", ".svg",
         ".pdf", ".docx", ".xlsx", ".txt",
-        ".ogg", ".mp3", ".wav", ".m4a", ".webm", ".aac"
+        ".ogg", ".opus", ".mp3", ".wav", ".m4a", ".webm", ".aac", ".mp4"
     };
 
     private readonly AppDbContext _db;
@@ -628,6 +628,16 @@ public class WhatsAppChatController : ControllerBase
             ? 0
             : allBuckets.Count(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
 
+        var statusTagCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in allBuckets)
+        {
+            if (metaByPhone.TryGetValue(b.Phone, out var m) && !string.IsNullOrWhiteSpace(m.StatusTag))
+            {
+                var key = m.StatusTag.Trim().ToLowerInvariant();
+                statusTagCounts[key] = statusTagCounts.GetValueOrDefault(key) + 1;
+            }
+        }
+
         // 3. Apply optional server search & filter BEFORE fetching message previews
         IEnumerable<MergedConversationBucket> filteredBuckets = allBuckets;
 
@@ -668,6 +678,21 @@ public class WhatsAppChatController : ControllerBase
             filteredBuckets = filteredBuckets.Where(b => (ResolveCustomer(b.Phone)?.OrdersCount ?? 0) > 0);
         else if (string.Equals(filter, "mine", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(currentUserId))
             filteredBuckets = filteredBuckets.Where(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
+        else if (!string.IsNullOrWhiteSpace(filter) &&
+            (filter.StartsWith("status:", StringComparison.OrdinalIgnoreCase) || filter.StartsWith("status_", StringComparison.OrdinalIgnoreCase)))
+        {
+            var sepIdx = filter.Contains(':') ? filter.IndexOf(':') : filter.IndexOf('_');
+            var targetTag = filter[(sepIdx + 1)..].Trim();
+            if (string.Equals(targetTag, "untagged", StringComparison.OrdinalIgnoreCase) || string.Equals(targetTag, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                filteredBuckets = filteredBuckets.Where(b => !metaByPhone.TryGetValue(b.Phone, out var m) || string.IsNullOrWhiteSpace(m.StatusTag));
+            }
+            else if (!string.IsNullOrWhiteSpace(targetTag))
+            {
+                filteredBuckets = filteredBuckets.Where(b => metaByPhone.TryGetValue(b.Phone, out var m)
+                    && string.Equals(m.StatusTag?.Trim(), targetTag, StringComparison.OrdinalIgnoreCase));
+            }
+        }
 
         var filteredList = filteredBuckets.ToList();
         var pagedBuckets = filteredList
@@ -796,6 +821,7 @@ public class WhatsAppChatController : ControllerBase
                 needsReplyCount,
                 withOrdersCount,
                 assignedToMeCount,
+                statusTagCounts,
                 filteredCount = filteredList.Count,
                 page,
                 pageSize,
@@ -1405,6 +1431,19 @@ public class WhatsAppChatController : ControllerBase
             return BadRequest(new { success = false, error = "Phone and media file are required" });
 
         var ext = Path.GetExtension(file.FileName)?.ToLowerInvariant() ?? string.Empty;
+        if (string.IsNullOrEmpty(ext) && !string.IsNullOrWhiteSpace(file.ContentType))
+        {
+            var ct = file.ContentType.ToLowerInvariant();
+            if (ct.StartsWith("image/jpeg")) ext = ".jpg";
+            else if (ct.StartsWith("image/png")) ext = ".png";
+            else if (ct.StartsWith("image/webp")) ext = ".webp";
+            else if (ct.StartsWith("image/gif")) ext = ".gif";
+            else if (ct.StartsWith("image/")) ext = ".jpg";
+            else if (ct.StartsWith("audio/ogg")) ext = ".ogg";
+            else if (ct.StartsWith("audio/webm") || ct.StartsWith("video/webm")) ext = ".webm";
+            else if (ct.StartsWith("audio/mpeg") || ct.StartsWith("audio/mp3")) ext = ".mp3";
+            else if (ct.StartsWith("audio/mp4") || ct.StartsWith("audio/m4a")) ext = ".m4a";
+        }
         if (!AllowedMediaExtensions.Contains(ext))
             return BadRequest(new { success = false, error = $"نوع الملف غير مدعوم ({ext})" });
 
@@ -1416,8 +1455,8 @@ public class WhatsAppChatController : ControllerBase
 
         string mediaType = ext switch
         {
-            ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" => "image",
-            ".ogg" or ".mp3" or ".wav" or ".m4a" or ".webm" or ".aac" => "audio",
+            ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".heic" or ".heif" or ".jfif" or ".avif" or ".svg" => "image",
+            ".ogg" or ".opus" or ".mp3" or ".wav" or ".m4a" or ".webm" or ".aac" => "audio",
             _ => "document"
         };
 
@@ -1428,20 +1467,17 @@ public class WhatsAppChatController : ControllerBase
             bytes = ms.ToArray();
         }
 
-        // Persist image/document to Cloudinary when configured so URL never disappears on Railway redeploys
+        // Persist media (images, voice notes, documents) to Cloudinary when configured so URL never disappears on Railway redeploys
         string? permanentUrl = null;
-        if (mediaType != "audio")
+        try
         {
-            try
-            {
-                var upload = await _imageService.UploadAttachmentAsync(file, "whatsapp-crm");
-                if (upload.Success && !string.IsNullOrWhiteSpace(upload.Url))
-                    permanentUrl = upload.Url;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Cloudinary upload skipped/failed for WhatsApp media; falling back to gateway media URL");
-            }
+            var upload = await _imageService.UploadAttachmentAsync(file, "whatsapp-crm");
+            if (upload.Success && !string.IsNullOrWhiteSpace(upload.Url))
+                permanentUrl = upload.Url;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Cloudinary upload skipped/failed for WhatsApp media; falling back to gateway media URL");
         }
 
         return await ForwardMediaBytesToGatewayAndSaveAsync(
@@ -1631,12 +1667,18 @@ public class WhatsAppChatController : ControllerBase
             _db.WhatsAppMessages.Add(existing);
             await _db.SaveChangesAsync();
         }
-        else if (string.IsNullOrWhiteSpace(existing.MediaUrl) && !string.IsNullOrWhiteSpace(mediaUrl))
+        else
         {
-            existing.MediaUrl = mediaUrl;
-            existing.MediaType = mediaType ?? existing.MediaType;
-            existing.FileName = fileName ?? existing.FileName;
-            await _db.SaveChangesAsync();
+            var existingIsCloudinary = existing.MediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
+            var incomingIsCloudinary = mediaUrl?.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase) == true;
+            if (!string.IsNullOrWhiteSpace(mediaUrl) &&
+                (string.IsNullOrWhiteSpace(existing.MediaUrl) || (!existingIsCloudinary && incomingIsCloudinary)))
+            {
+                existing.MediaUrl = mediaUrl;
+                existing.MediaType = mediaType ?? existing.MediaType;
+                existing.FileName = fileName ?? existing.FileName;
+                await _db.SaveChangesAsync();
+            }
         }
 
         var prefix = GetPrefix();
