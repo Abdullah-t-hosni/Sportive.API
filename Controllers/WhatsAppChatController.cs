@@ -389,6 +389,8 @@ public class WhatsAppChatController : ControllerBase
             .Include(c => c.Addresses)
             .Include(c => c.Orders)
                 .ThenInclude(o => o.Items)
+            .Include(c => c.Orders)
+                .ThenInclude(o => o.ShippingCompany)
             .FirstOrDefaultAsync(c =>
                 (c.PhoneHash != null && phoneHashes.Contains(c.PhoneHash)) ||
                 (c.EmailHash != null && emailHashes.Contains(c.EmailHash)));
@@ -413,6 +415,7 @@ public class WhatsAppChatController : ControllerBase
                         .AsSplitQuery()
                         .Include(o => o.Customer).ThenInclude(c => c.Addresses)
                         .Include(o => o.Customer).ThenInclude(c => c.Orders).ThenInclude(co => co.Items)
+                        .Include(o => o.Customer).ThenInclude(c => c.Orders).ThenInclude(co => co.ShippingCompany)
                         .FirstOrDefaultAsync(o => o.OrderNumber == orderNum);
 
                     if (order?.Customer != null)
@@ -890,6 +893,8 @@ public class WhatsAppChatController : ControllerBase
                 paymentStatus = o.PaymentStatus.ToString(),
                 totalAmount = o.TotalAmount,
                 paidAmount = o.PaidAmount,
+                trackingNumber = o.BostaTrackingNumber ?? o.ShippingTrackingNumber,
+                shippingCompanyName = o.ShippingCompany != null ? o.ShippingCompany.NameAr : null,
                 createdAt = o.CreatedAt,
                 itemCount = o.Items.Sum(i => i.Quantity),
                 items = o.Items.Select(i => new
@@ -1681,6 +1686,11 @@ public class WhatsAppChatController : ControllerBase
             }
         }
 
+        if (!WhatsAppSecretHelper.IsLikelyAutoGreeting(text))
+        {
+            await WhatsAppSecretHelper.TryTransitionChatStatusTagAsync(_db, localPhone, "new", "waiting_customer");
+        }
+
         var prefix = GetPrefix();
         await _hubContext.Clients.Group($"{prefix}_Admin").SendAsync("ReceiveWhatsAppMessage", new
         {
@@ -1954,6 +1964,59 @@ public class WhatsAppChatController : ControllerBase
             _logger.LogWarning(ex, "Gateway GET failed for {Url}", url);
             return StatusCode(503, new { connected = false, reachable = false, qr = (string?)null });
         }
+    }
+
+    [HttpPost("migrate-media-to-cloudinary")]
+    [RequirePermission(GatewayAdminModules)]
+    public async Task<IActionResult> MigrateGatewayMediaToCloudinary([FromQuery] int limit = 100)
+    {
+        var takeLimit = Math.Clamp(limit, 1, 250);
+        var gwBase = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, "store");
+
+        var candidates = await _db.WhatsAppMessages
+            .Where(m => m.MediaUrl != null && m.MediaUrl != ""
+                && !m.MediaUrl.Contains("res.cloudinary.com")
+                && !m.MediaUrl.StartsWith("data:"))
+            .OrderByDescending(m => m.Timestamp)
+            .Take(takeLimit)
+            .ToListAsync();
+
+        int migrated = 0;
+        int missing = 0;
+        int failed = 0;
+
+        foreach (var msg in candidates)
+        {
+            var absUrl = WhatsAppSecretHelper.ResolveAbsoluteMediaUrl(msg.MediaUrl, gwBase);
+            var (ok, statusCode, cloudUrl) = await WhatsAppSecretHelper.PersistGatewayMediaToCloudinaryAsync(
+                _httpFactory, _imageService, absUrl, msg.MediaType, msg.FileName, _logger);
+
+            if (ok && !string.IsNullOrWhiteSpace(cloudUrl))
+            {
+                msg.MediaUrl = cloudUrl;
+                migrated++;
+            }
+            else if (statusCode == 404 || statusCode == 410)
+            {
+                missing++;
+            }
+            else
+            {
+                failed++;
+            }
+        }
+
+        if (migrated > 0)
+            await _db.SaveChangesAsync();
+
+        return Ok(new
+        {
+            success = true,
+            scanned = candidates.Count,
+            migrated,
+            missing404 = missing,
+            failed
+        });
     }
 
     private async Task<IActionResult> ForwardGatewayPostAsync(string url, string session, string secret, object body, int timeoutSeconds)

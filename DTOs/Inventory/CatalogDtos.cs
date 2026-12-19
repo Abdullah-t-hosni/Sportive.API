@@ -126,7 +126,8 @@ public record ProductSummaryDto(
     [property: JsonPropertyName("onlineDiscountPrice")] decimal? OnlineDiscountPrice = null,
     [property: JsonPropertyName("bundleQuantity")] int BundleQuantity = 1,
     [property: JsonPropertyName("bundleVariantId")] int? BundleVariantId = null,
-    [property: JsonPropertyName("categoryId")] int? CategoryId = null
+    [property: JsonPropertyName("categoryId")] int? CategoryId = null,
+    [property: JsonPropertyName("sizeChartImageUrl")] string? SizeChartImageUrl = null
 );
 
 public record BundleItemConfigDto(

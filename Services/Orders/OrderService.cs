@@ -2882,18 +2882,23 @@ public class OrderService : IOrderService
             // ✅ Evaluate customer category after delivery
             await _customerService.EvaluateCustomerCategoryAsync(order.CustomerId);
 
-            // Notification on Delivery
+            // Notification on Delivery & auto-close WhatsApp follow-up stage ('ordered' -> 'resolved')
             _ = Task.Run(async () => {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
                 var notificationService = scope.ServiceProvider.GetRequiredService<INotificationService>();
                 var cust = await db.Customers.FindAsync(order.CustomerId);
-                if (cust != null && !string.IsNullOrEmpty(cust.AppUserId)) {
-                   await notificationService.SendAsync(cust.AppUserId, 
-                      $"🎉 تم توصيل طلبك #{order.OrderNumber}", $"🎉 Order Delivered #{order.OrderNumber}",
-                      $"تم تسليم طلبك رقم #{order.OrderNumber} بنجاح. يسعدنا تقييمك وتجربتك معنا!", 
-                      $"Your order #{order.OrderNumber} has been delivered successfully. We'd love your feedback!",
-                      "CustomerOrder", order.Id);
+                if (cust != null)
+                {
+                    await WhatsAppSecretHelper.TryTransitionChatStatusTagAsync(db, cust.Phone, "ordered", "resolved");
+                    if (!string.IsNullOrEmpty(cust.AppUserId))
+                    {
+                        await notificationService.SendAsync(cust.AppUserId,
+                           $"🎉 تم توصيل طلبك #{order.OrderNumber}", $"🎉 Order Delivered #{order.OrderNumber}",
+                           $"تم تسليم طلبك رقم #{order.OrderNumber} بنجاح. يسعدنا تقييمك وتجربتك معنا!",
+                           $"Your order #{order.OrderNumber} has been delivered successfully. We'd love your feedback!",
+                           "CustomerOrder", order.Id);
+                    }
                 }
             });
         }

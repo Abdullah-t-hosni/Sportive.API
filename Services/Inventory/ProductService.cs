@@ -1841,7 +1841,8 @@ public class ProductService : IProductService
                 onlineFinalPrice < onlineBasePrice ? onlineFinalPrice : p.OnlineDiscountPrice,
                 1,
                 null,
-                effectiveCatId ?? p.CategoryId
+                effectiveCatId ?? p.CategoryId,
+                p.SizeChartImageUrl
             ));
         }
 

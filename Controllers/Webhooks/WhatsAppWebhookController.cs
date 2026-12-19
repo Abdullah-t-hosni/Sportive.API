@@ -251,7 +251,7 @@ public class WhatsAppWebhookController : ControllerBase
             }
 
             // When a human staff member replies from the WhatsApp Business mobile app directly,
-            // auto-mark earlier unread incoming messages from this customer as read (skip auto-greetings).
+            // auto-mark earlier unread incoming messages from this customer as read and promote "new" -> "waiting_customer".
             if (fromMe && !WhatsAppSecretHelper.IsLikelyAutoGreeting(displayMsg) && !string.IsNullOrEmpty(cleanPhone))
             {
                 await _db.WhatsAppMessages
@@ -259,6 +259,8 @@ public class WhatsAppWebhookController : ControllerBase
                         && (m.Phone == cleanPhone || m.Phone == intlPhone || m.Phone == rawDigits)
                         && m.Timestamp <= timestamp)
                     .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsRead, true));
+
+                await WhatsAppSecretHelper.TryTransitionChatStatusTagAsync(_db, cleanPhone, "new", "waiting_customer");
             }
 
             // Broadcast real-time WhatsApp message event ONLY to authorized staff/admin SignalR group
@@ -444,74 +446,8 @@ public class WhatsAppWebhookController : ControllerBase
 
     private async Task<string?> TryPersistGatewayMediaToCloudinaryAsync(string? candidateUrl, string? mediaType, string? fileName)
     {
-        if (string.IsNullOrWhiteSpace(candidateUrl) ||
-            candidateUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
-            candidateUrl.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        if (!Uri.TryCreate(candidateUrl, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-            !uri.AbsolutePath.Contains("/media/", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        try
-        {
-            var client = _httpFactory.CreateClient();
-            client.Timeout = TimeSpan.FromSeconds(5);
-            using var resp = await client.GetAsync(uri);
-            if (!resp.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("Failed to download gateway media {Url}: {Status}", candidateUrl, resp.StatusCode);
-                return null;
-            }
-
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024)
-                return null;
-
-            var urlFileName = Path.GetFileName(uri.AbsolutePath);
-            var resolvedFileName = !string.IsNullOrWhiteSpace(fileName) && Path.HasExtension(fileName)
-                ? Path.GetFileName(fileName.Trim())
-                : (!string.IsNullOrWhiteSpace(urlFileName) && Path.HasExtension(urlFileName)
-                    ? urlFileName
-                    : (mediaType == "audio" ? "voice.ogg" : mediaType == "image" ? "image.jpg" : "attachment.bin"));
-
-            var ext = Path.GetExtension(resolvedFileName)?.ToLowerInvariant() ?? string.Empty;
-            var mime = resp.Content.Headers.ContentType?.MediaType;
-            if (string.IsNullOrWhiteSpace(mime) || mime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
-            {
-                mime = ext switch
-                {
-                    ".jpg" or ".jpeg" => "image/jpeg",
-                    ".png" => "image/png",
-                    ".webp" => "image/webp",
-                    ".gif" => "image/gif",
-                    ".ogg" or ".opus" => "audio/ogg",
-                    ".webm" => "audio/webm",
-                    ".mp3" => "audio/mpeg",
-                    ".m4a" => "audio/mp4",
-                    ".wav" => "audio/wav",
-                    ".aac" => "audio/aac",
-                    ".mp4" => "video/mp4",
-                    _ => "application/octet-stream"
-                };
-            }
-
-            var upload = await _imageService.UploadMediaBytesAsync(bytes, resolvedFileName, mime, "whatsapp-crm");
-            if (upload.Success && !string.IsNullOrWhiteSpace(upload.Url))
-                return upload.Url;
-
-            _logger.LogWarning("Cloudinary persistence failed for webhook media {File}: {Err}", resolvedFileName, upload.Error);
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error persisting webhook media {Url} to Cloudinary; keeping gateway URL", candidateUrl);
-            return null;
-        }
+        var (_, _, cloudUrl) = await WhatsAppSecretHelper.PersistGatewayMediaToCloudinaryAsync(
+            _httpFactory, _imageService, candidateUrl, mediaType, fileName, _logger);
+        return cloudUrl;
     }
 }

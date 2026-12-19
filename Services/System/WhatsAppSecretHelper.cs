@@ -1,3 +1,6 @@
+using System.Data;
+using System.IO;
+using System.Net.Http;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -327,5 +330,113 @@ public static class WhatsAppSecretHelper
                 logger?.LogWarning(ex, "Failed to auto-send WhatsApp payment notification for order {OrderId}", orderId);
             }
         });
+    }
+
+    public static async Task TryTransitionChatStatusTagAsync(AppDbContext db, string? phone, string fromTag, string toTag)
+    {
+        if (string.IsNullOrWhiteSpace(phone)) return;
+        var (localPhone, intlPhone, rawDigits) = NormalizeEgyptianPhoneVariants(phone);
+        if (string.IsNullOrEmpty(localPhone)) return;
+
+        try
+        {
+            var conn = db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+                await conn.OpenAsync();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                UPDATE WhatsAppChatNotes
+                SET StatusTag = @toTag, UpdatedAt = UTC_TIMESTAMP()
+                WHERE PhoneKey IN (@p1, @p2, @p3)
+                  AND LOWER(TRIM(COALESCE(StatusTag, ''))) = @fromTag;";
+
+            var pt = cmd.CreateParameter(); pt.ParameterName = "@toTag"; pt.Value = toTag; cmd.Parameters.Add(pt);
+            var pf = cmd.CreateParameter(); pf.ParameterName = "@fromTag"; pf.Value = fromTag.Trim().ToLowerInvariant(); cmd.Parameters.Add(pf);
+            var pp1 = cmd.CreateParameter(); pp1.ParameterName = "@p1"; pp1.Value = localPhone; cmd.Parameters.Add(pp1);
+            var pp2 = cmd.CreateParameter(); pp2.ParameterName = "@p2"; pp2.Value = string.IsNullOrEmpty(intlPhone) ? localPhone : intlPhone; cmd.Parameters.Add(pp2);
+            var pp3 = cmd.CreateParameter(); pp3.ParameterName = "@p3"; pp3.Value = string.IsNullOrEmpty(rawDigits) ? localPhone : rawDigits; cmd.Parameters.Add(pp3);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch { }
+    }
+
+    public static async Task<(bool Success, int StatusCode, string? CloudinaryUrl)> PersistGatewayMediaToCloudinaryAsync(
+        IHttpClientFactory httpFactory,
+        IImageService imageService,
+        string? candidateUrl,
+        string? mediaType,
+        string? fileName,
+        ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(candidateUrl) ||
+            candidateUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+            candidateUrl.Contains("res.cloudinary.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, 0, null);
+        }
+
+        if (!Uri.TryCreate(candidateUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            !uri.AbsolutePath.Contains("/media/", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, 0, null);
+        }
+
+        try
+        {
+            var client = httpFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(6);
+            using var resp = await client.GetAsync(uri);
+            if (!resp.IsSuccessStatusCode)
+            {
+                logger?.LogWarning("Failed to download gateway media {Url}: {Status}", candidateUrl, resp.StatusCode);
+                return (false, (int)resp.StatusCode, null);
+            }
+
+            var bytes = await resp.Content.ReadAsByteArrayAsync();
+            if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024)
+                return (false, 422, null);
+
+            var urlFileName = Path.GetFileName(uri.AbsolutePath);
+            var resolvedFileName = !string.IsNullOrWhiteSpace(fileName) && Path.HasExtension(fileName)
+                ? Path.GetFileName(fileName.Trim())
+                : (!string.IsNullOrWhiteSpace(urlFileName) && Path.HasExtension(urlFileName)
+                    ? urlFileName
+                    : (mediaType == "audio" ? "voice.ogg" : mediaType == "image" ? "image.jpg" : "attachment.bin"));
+
+            var ext = Path.GetExtension(resolvedFileName)?.ToLowerInvariant() ?? string.Empty;
+            var mime = resp.Content.Headers.ContentType?.MediaType;
+            if (string.IsNullOrWhiteSpace(mime) || mime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                mime = ext switch
+                {
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".png" => "image/png",
+                    ".webp" => "image/webp",
+                    ".gif" => "image/gif",
+                    ".ogg" or ".opus" => "audio/ogg",
+                    ".webm" => "audio/webm",
+                    ".mp3" => "audio/mpeg",
+                    ".m4a" => "audio/mp4",
+                    ".wav" => "audio/wav",
+                    ".aac" => "audio/aac",
+                    ".mp4" => "video/mp4",
+                    _ => "application/octet-stream"
+                };
+            }
+
+            var upload = await imageService.UploadMediaBytesAsync(bytes, resolvedFileName, mime, "whatsapp-crm");
+            if (upload.Success && !string.IsNullOrWhiteSpace(upload.Url))
+                return (true, 200, upload.Url);
+
+            logger?.LogWarning("Cloudinary persistence failed for media {File}: {Err}", resolvedFileName, upload.Error);
+            return (false, 502, null);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "Error persisting gateway media {Url} to Cloudinary", candidateUrl);
+            return (false, 500, null);
+        }
     }
 }
