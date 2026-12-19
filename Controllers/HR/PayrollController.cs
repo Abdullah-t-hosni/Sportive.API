@@ -841,6 +841,23 @@ public class PayrollController : ControllerBase
         if (je != null) { run.JournalEntryId = je.Id; await _db.SaveChangesAsync(); }
         try { await _audit.LogAsync("PostPayrollRun", "PayrollRun", run.Id.ToString(), $"Posted payroll run {run.PayrollNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                await notifySvc.SendAsync(null,
+                    $"📋 اعتماد مسير رواتب #{run.PayrollNumber}",
+                    $"📋 Payroll Run Approved #{run.PayrollNumber}",
+                    $"الفترة: {run.PeriodMonth}/{run.PeriodYear} • الصافي: {run.TotalNetPayable:N2} • بواسطة: {actor}",
+                    $"Period: {run.PeriodMonth}/{run.PeriodYear} • Net: {run.TotalNetPayable:N2} • By: {actor}",
+                    "Financial", null, link: "/admin/hr/payroll", excludeUserId: actorId);
+            }
+        }
+        catch { }
+
         return Ok(new { id = run.Id, payrollNumber = run.PayrollNumber, journalEntryId = je?.Id });
     }
 
@@ -930,6 +947,23 @@ public class PayrollController : ControllerBase
         run.UpdatedAt = now;
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("PayPayrollRun", "PayrollRun", run.Id.ToString(), $"Paid payroll run {run.PayrollNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                await notifySvc.SendAsync(null,
+                    $"💰 صرف مسير رواتب #{run.PayrollNumber}",
+                    $"💰 Payroll Run Paid #{run.PayrollNumber}",
+                    $"تم صرف رواتب {run.PeriodMonth}/{run.PeriodYear} بإجمالي {run.TotalNetPayable:N2} • بواسطة: {actor}",
+                    $"Paid payroll {run.PeriodMonth}/{run.PeriodYear} totaling {run.TotalNetPayable:N2} • By: {actor}",
+                    "Financial", null, link: "/admin/hr/payroll", excludeUserId: actorId);
+            }
+        }
+        catch { }
 
         return Ok(new { id = run.Id, status = (int)run.Status, paymentJournalEntryId = payJe.Id });
     }

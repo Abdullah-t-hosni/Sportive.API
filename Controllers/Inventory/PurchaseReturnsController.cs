@@ -407,6 +407,24 @@ public class PurchaseReturnsController : ControllerBase
                 await transaction.CommitAsync();
                 try { await _audit.LogChangeAsync<PurchaseReturn>("CreateStandalonePurchaseReturn", "PurchaseReturn", pReturn.Id.ToString(), null, pReturn, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        var suppName = await _db.Suppliers.AsNoTracking().Where(s => s.Id == pReturn.SupplierId).Select(s => s.Name).FirstOrDefaultAsync() ?? "مورد";
+                        await notifySvc.SendAsync(null,
+                            $"↩️ مرتجع مشتريات جديد #{pReturn.ReturnNumber}",
+                            $"↩️ New Purchase Return #{pReturn.ReturnNumber}",
+                            $"المورد: {suppName} • الإجمالي: {pReturn.TotalAmount:N2} • بواسطة: {actor}",
+                            $"Supplier: {suppName} • Total: {pReturn.TotalAmount:N2} • By: {actor}",
+                            "Purchase", null, link: "/admin/purchases/returns", excludeUserId: actorId);
+                    }
+                }
+                catch { }
+
                 var returnId = pReturn.Id;
                 var returnNum = pReturn.ReturnNumber;
                 _ = Task.Run(async () => {

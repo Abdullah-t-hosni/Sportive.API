@@ -240,6 +240,27 @@ public class StockTransfersController : ControllerBase
 
                 try { await _audit.LogChangeAsync<StockTransfer>("CreateStockTransfer", "StockTransfer", transfer.Id.ToString(), null, transfer, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var whNames = await _db.Warehouses.AsNoTracking()
+                            .Where(w => w.Id == transfer.SourceWarehouseId || w.Id == transfer.DestinationWarehouseId)
+                            .ToDictionaryAsync(w => w.Id, w => new { w.Name, w.BranchId });
+                        var srcName = whNames.TryGetValue(transfer.SourceWarehouseId, out var sWh) ? sWh.Name : $"#{transfer.SourceWarehouseId}";
+                        var dstName = whNames.TryGetValue(transfer.DestinationWarehouseId, out var dWh) ? dWh.Name : $"#{transfer.DestinationWarehouseId}";
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        await notifySvc.SendAsync(null,
+                            $"📦 تحويل مخزني جديد #{transfer.TransferNumber}",
+                            $"📦 New Stock Transfer #{transfer.TransferNumber}",
+                            $"من: {srcName} ← إلى: {dstName} • الأصناف: {transfer.Items.Count} • بواسطة: {actor}",
+                            $"From: {srcName} → To: {dstName} • Items: {transfer.Items.Count} • By: {actor}",
+                            "Stock", null, link: "/admin/stock-transfers", excludeUserId: userId, branchId: whNames.TryGetValue(transfer.DestinationWarehouseId, out var dbh) ? dbh.BranchId : null);
+                    }
+                }
+                catch { }
+
                 return CreatedAtAction(nameof(GetById), new { id = transfer.Id }, transfer);
             }
             catch (Exception ex)
@@ -394,6 +415,22 @@ public class StockTransfersController : ControllerBase
                 
                 try { await _audit.LogChangeAsync<StockTransfer>("ShipStockTransfer", "StockTransfer", id.ToString(), oldTransfer, transfer, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        await notifySvc.SendAsync(null,
+                            $"🚚 تم شحن التحويل المخزني #{transfer.TransferNumber}",
+                            $"🚚 Stock Transfer Shipped #{transfer.TransferNumber}",
+                            $"تم شحن التحويل المخزني #{transfer.TransferNumber} وجارٍ التوصيل للمخزن المستلم • بواسطة: {actor}",
+                            $"Stock transfer #{transfer.TransferNumber} has been shipped • By: {actor}",
+                            "Stock", null, link: "/admin/stock-transfers", excludeUserId: userId);
+                    }
+                }
+                catch { }
+
                 return Ok(transfer);
             }
             catch (Exception ex)
@@ -467,6 +504,22 @@ public class StockTransfersController : ControllerBase
                 await dbTransaction.CommitAsync();
                 
                 try { await _audit.LogChangeAsync<StockTransfer>("ReceiveStockTransfer", "StockTransfer", id.ToString(), oldTransfer, transfer, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        await notifySvc.SendAsync(null,
+                            $"✅ تم استلام التحويل المخزني #{transfer.TransferNumber}",
+                            $"✅ Stock Transfer Received #{transfer.TransferNumber}",
+                            $"تم استلام وإضافة أصناف التحويل #{transfer.TransferNumber} للمخزن • بواسطة: {actor}",
+                            $"Stock transfer #{transfer.TransferNumber} received into warehouse • By: {actor}",
+                            "Stock", null, link: "/admin/stock-transfers", excludeUserId: userId);
+                    }
+                }
+                catch { }
 
                 return Ok(transfer);
             }
@@ -556,6 +609,22 @@ public class StockTransfersController : ControllerBase
                 await dbTransaction.CommitAsync();
 
                 try { await _audit.LogChangeAsync<StockTransfer>("DirectCompleteStockTransfer", "StockTransfer", id.ToString(), oldTransfer, transfer, User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        await notifySvc.SendAsync(null,
+                            $"✅ اكتمال التحويل المخزني #{transfer.TransferNumber}",
+                            $"✅ Stock Transfer Completed #{transfer.TransferNumber}",
+                            $"تم تنفيذ واستلام التحويل المخزني #{transfer.TransferNumber} مباشرةً • بواسطة: {actor}",
+                            $"Stock transfer #{transfer.TransferNumber} completed directly • By: {actor}",
+                            "Stock", null, link: "/admin/stock-transfers", excludeUserId: userId);
+                    }
+                }
+                catch { }
 
                 return Ok(transfer);
             }

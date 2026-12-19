@@ -2577,6 +2577,20 @@ public class OrderService : IOrderService
             string.Join(" • ", partsEn),
             isPos ? "POSOrder" : "OnlineOrder", order.Id, branchId: order.BranchId);
 
+        if (isPos && order.DiscountAmount > 0 && order.SubTotal > 0)
+        {
+            var discPct = Math.Round((order.DiscountAmount / order.SubTotal) * 100m, 1);
+            if (discPct >= 15m)
+            {
+                await notificationService.SendAsync(null,
+                    $"🚨 خصم استثنائي في الكاشير #{order.OrderNumber} ({discPct}%)",
+                    $"🚨 High POS Discount #{order.OrderNumber} ({discPct}%)",
+                    $"تم تطبيق خصم {order.DiscountAmount:N2} ج.م ({discPct}%) على الفاتورة #{order.OrderNumber} • الكاشير: {salesPersonName ?? "—"}",
+                    $"Discount of {order.DiscountAmount:N2} EGP ({discPct}%) applied on #{order.OrderNumber} • Cashier: {salesPersonName ?? "—"}",
+                    "Alert", order.Id, link: $"/admin/orders?viewId={order.Id}", branchId: order.BranchId);
+            }
+        }
+
         /*
         // 2. Admin Email Alert (Commented out to save email quota)
         try 

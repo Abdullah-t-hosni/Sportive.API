@@ -191,6 +191,33 @@ public class EmployeeAdvancesController : ControllerBase
                 
                 try { await _audit.LogAsync("CreateEmployeeAdvance", "EmployeeAdvance", advance.Id.ToString(), $"Created advance {advance.AdvanceNumber} for employee {emp.Name}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+                try
+                {
+                    var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+                    if (notifySvc != null)
+                    {
+                        var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+                        var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                        await notifySvc.SendAsync(null,
+                            $"💸 سلفة موظف جديدة #{advance.AdvanceNumber}",
+                            $"💸 New Employee Advance #{advance.AdvanceNumber}",
+                            $"الموظف: {emp.Name} • المبلغ: {advance.Amount:N2} • بواسطة: {actor}",
+                            $"Employee: {emp.Name} • Amount: {advance.Amount:N2} • By: {actor}",
+                            "Financial", null, link: "/admin/hr/advances", excludeUserId: actorId);
+
+                        if (!string.IsNullOrWhiteSpace(emp.AppUserId) && emp.AppUserId != actorId)
+                        {
+                            await notifySvc.SendAsync(emp.AppUserId,
+                                $"💰 تم تسجيل سلفة لك #{advance.AdvanceNumber}",
+                                $"💰 Advance Recorded #{advance.AdvanceNumber}",
+                                $"تم صرف سلفة بقيمة {advance.Amount:N2} ج.م لحسابك.",
+                                $"An advance of {advance.Amount:N2} has been recorded for your account.",
+                                "General", null, link: "/admin/hr/my-tasks");
+                        }
+                    }
+                }
+                catch { }
+
                 return Ok(new { id = advance.Id, advanceNumber = advance.AdvanceNumber, journalEntryId = advance.JournalEntryId });
             }
             catch (DbUpdateException ex) when (retry < 2 && (ex.InnerException?.Message.Contains("duplicate") == true || ex.Message.Contains("duplicate") == true))

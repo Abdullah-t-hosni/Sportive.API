@@ -101,12 +101,21 @@ public class ReviewService : IReviewService
         // 🔔 ALERT ADMIN
         var p = await _db.Products.FindAsync(productId);
         var c = await _db.Customers.FindAsync(customerId);
+        var reviewerName = !string.IsNullOrWhiteSpace(c?.FullName) ? c.FullName : "عميل";
+        var prodNameAr = !string.IsNullOrWhiteSpace(p?.NameAr) ? p.NameAr : (p?.NameEn ?? "منتج");
+        var prodNameEn = !string.IsNullOrWhiteSpace(p?.NameEn) ? p.NameEn : prodNameAr;
+        var cleanComment = string.IsNullOrWhiteSpace(comment) ? "" : comment.Trim();
+        if (cleanComment.Length > 90) cleanComment = cleanComment[..90] + "...";
+        var commentSuffixAr = !string.IsNullOrEmpty(cleanComment) ? $" • «{cleanComment}»" : "";
+        var commentSuffixEn = !string.IsNullOrEmpty(cleanComment) ? $" • \"{cleanComment}\"" : "";
+        var isLowRating = rating <= 2;
+
         await _notifications.SendAsync(
             null, // Admin Group
-            _t.Get("Reviews.NewReviewPendingTitle"), 
-            "New Review Pending",
-            _t.Get("Reviews.NewReviewPendingDesc", c?.FullName ?? "", p?.NameAr ?? ""),
-            $"Customer {c?.FullName} reviewed {p?.NameEn}",
+            isLowRating ? $"⚠️ تنبيه: تقييم سلبي جديد ({rating}/5)" : $"⭐ تقييم جديد ({rating}/5) بانتظار المراجعة",
+            isLowRating ? $"⚠️ Low Rating Alert ({rating}/5)" : $"⭐ New Review ({rating}/5) Pending Approval",
+            $"العميل ({reviewerName}) قيّم «{prodNameAr}» بـ {rating} من 5{commentSuffixAr}",
+            $"Customer ({reviewerName}) rated \"{prodNameEn}\" {rating}/5{commentSuffixEn}",
             "Review"
         );
 

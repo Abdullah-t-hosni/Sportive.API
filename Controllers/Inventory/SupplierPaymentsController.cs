@@ -283,6 +283,23 @@ public class SupplierPaymentsController : ControllerBase
         
         try { await _audit.LogAsync("CreateSupplierPayment", "SupplierPayment", payment.Id.ToString(), $"Created supplier payment {payment.PaymentNumber} for {payment.Amount}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
 
+        try
+        {
+            var notifySvc = HttpContext?.RequestServices.GetService<INotificationService>();
+            if (notifySvc != null)
+            {
+                var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+                var actor = User.FindFirstValue(ClaimTypes.Name) ?? "مستخدم";
+                await notifySvc.SendAsync(null,
+                    $"💳 دفعة سداد لمورد #{payment.PaymentNumber}",
+                    $"💳 Supplier Payment #{payment.PaymentNumber}",
+                    $"المورد: {supplier.Name} • المبلغ: {payment.Amount:N2} • بواسطة: {actor}",
+                    $"Supplier: {supplier.Name} • Amount: {payment.Amount:N2} • By: {actor}",
+                    "Financial", null, link: "/admin/purchases/invoices", excludeUserId: actorId);
+            }
+        }
+        catch { }
+
         return CreatedAtAction(nameof(GetById), new { id = payment.Id }, new SupplierPaymentSummaryDto(
             payment.Id, payment.PaymentNumber, supplier.Name,
             invoice?.InvoiceNumber,

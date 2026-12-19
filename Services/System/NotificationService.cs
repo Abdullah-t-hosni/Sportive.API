@@ -514,7 +514,14 @@ public class NotificationService : INotificationService
             return orderId.HasValue ? $"/admin/orders?viewId={orderId.Value}" : "/admin/returns";
 
         if (string.Equals(type, "ShiftClosure", StringComparison.OrdinalIgnoreCase))
-            return "/admin/pos-reports";
+            return "/admin/pos?tab=report";
+
+        if (string.Equals(type, "Task", StringComparison.OrdinalIgnoreCase))
+            return "/admin/hr/my-tasks";
+
+        if (string.Equals(type, "WhatsApp", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(type, "WhatsAppMessage", StringComparison.OrdinalIgnoreCase))
+            return "/admin/store-management?tab=whatsapp";
 
         if (string.Equals(type, "Purchase", StringComparison.OrdinalIgnoreCase))
             return "/admin/purchases/invoices";
