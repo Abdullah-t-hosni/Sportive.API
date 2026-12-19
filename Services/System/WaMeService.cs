@@ -93,14 +93,20 @@ public class WaMeService : IWaMeService
         var trackingPart = string.IsNullOrEmpty(tracking) ? "" : $"📍 {_t.Get("WhatsApp.TrackingCode")}: *{tracking}*\n";
         var storeBrandName = _db.StoreInfo.AsNoTracking().FirstOrDefault(s => s.StoreConfigId == 1)?.StoreBrandName ?? "Sportive";
 
+        var cleanStoreUrl = StoreUrl.TrimEnd('/');
         var shareHash = !string.IsNullOrWhiteSpace(order.OrderNumber)
             ? WhatsAppSecretHelper.GenerateOrderShareHash(order.OrderNumber)
             : string.Empty;
+        var encodedOrderNumber = Uri.EscapeDataString(order.OrderNumber ?? string.Empty);
         var invoiceLink = !string.IsNullOrWhiteSpace(shareHash)
-            ? $"{StoreUrl.TrimEnd('/')}/invoice/{order.OrderNumber}?hash={shareHash}"
-            : $"{StoreUrl.TrimEnd('/')}/invoice/{order.OrderNumber}";
+            ? $"{cleanStoreUrl}/invoice/{encodedOrderNumber}?hash={Uri.EscapeDataString(shareHash)}"
+            : $"{cleanStoreUrl}/invoice/{encodedOrderNumber}";
 
-        var result = template
+        var normalizedTemplate = template
+            .Replace("{storeUrl}/invoice/{orderNumber}", "{invoiceUrl}")
+            .Replace("{storeUrl}/invoice/{orderNum}", "{invoiceUrl}");
+
+        var result = normalizedTemplate
             .Replace("{customerName}", customerName)
             .Replace("{customerFirstName}", customerFirstName)
             .Replace("{orderNumber}", order.OrderNumber)
@@ -126,7 +132,7 @@ public class WaMeService : IWaMeService
             .Replace("{paymentStatus}", paymentStatusLabel)
             .Replace("{paymentMethod}", PaymentMethodLabel(order.PaymentMethod))
             .Replace("{fulfillmentType}", FulfillmentLabel(order.FulfillmentType))
-            .Replace("{storeUrl}", StoreUrl)
+            .Replace("{storeUrl}", cleanStoreUrl)
             .Replace("{storePhone}", StorePhone)
             .Replace("{storeAddress}", address)
             .Replace("{invoiceUrl}", invoiceLink)
@@ -358,7 +364,10 @@ public class WaMeService : IWaMeService
                 var productSlug = item.ProductVariant?.Product?.Slug ?? item.Product?.Slug ?? "";
                 if (!string.IsNullOrEmpty(productName))
                 {
-                    var link = string.IsNullOrEmpty(productSlug) ? storeUrl : $"{storeUrl}/product/{productSlug}";
+                    var cleanBase = storeUrl.TrimEnd('/');
+                    var link = string.IsNullOrEmpty(productSlug)
+                        ? cleanBase
+                        : $"{cleanBase}/products/{Uri.EscapeDataString(productSlug)}#reviews";
                     itemsList += $"🛍️ *{productName}*\n🔗 {link}\n\n";
                 }
             }

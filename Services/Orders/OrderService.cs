@@ -169,9 +169,11 @@ public class OrderService : IOrderService
             query = query.OrderByDescending(o => o.CreatedAt);
         }
 
-        var items = await ProjectOrderSummary(
+        var items = (await ProjectOrderSummary(
             query.Skip((page - 1) * pageSize).Take(pageSize)
-        ).ToListAsync();
+        ).ToListAsync())
+        .Select(item => string.IsNullOrWhiteSpace(item.OrderNumber) ? item : item with { ShareHash = GenerateOrderHash(item.OrderNumber) })
+        .ToList();
 
         return new PaginatedResult<OrderSummaryDto>(items, total, page, pageSize, (int)Math.Ceiling(total / (double)pageSize));
     }
@@ -212,7 +214,8 @@ public class OrderService : IOrderService
             o.DeliveryFee,
             o.SubTotal,
             o.PrepaidDiscount,
-            o.Customer != null ? o.Customer.SecondaryPhone : null
+            o.Customer != null ? o.Customer.SecondaryPhone : null,
+            null
         ));
     }
 
@@ -4620,9 +4623,11 @@ public class OrderService : IOrderService
             query = query.OrderByDescending(o => o.CreatedAt);
         }
 
-        var items = await ProjectOrderSummary(
+        var items = (await ProjectOrderSummary(
             query.Skip((page - 1) * pageSize).Take(pageSize)
-        ).ToListAsync();
+        ).ToListAsync())
+        .Select(item => string.IsNullOrWhiteSpace(item.OrderNumber) ? item : item with { ShareHash = GenerateOrderHash(item.OrderNumber) })
+        .ToList();
 
         return new PaginatedResult<OrderSummaryDto>(items, total, page, pageSize, Math.Max(1, (int)Math.Ceiling(total / (double)pageSize)));
     }

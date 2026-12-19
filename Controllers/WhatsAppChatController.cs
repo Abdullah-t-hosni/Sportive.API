@@ -890,6 +890,9 @@ public class WhatsAppChatController : ControllerBase
             {
                 id = o.Id,
                 orderNumber = o.OrderNumber,
+                shareHash = !string.IsNullOrWhiteSpace(o.OrderNumber)
+                    ? WhatsAppSecretHelper.GenerateOrderShareHash(o.OrderNumber)
+                    : null,
                 status = o.Status.ToString(),
                 source = o.Source.ToString(),
                 fulfillmentType = o.FulfillmentType.ToString(),

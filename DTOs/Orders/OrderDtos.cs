@@ -203,7 +203,8 @@ public record OrderSummaryDto(
     decimal DeliveryFee = 0,
     decimal SubTotal = 0,
     decimal? PrepaidDiscount = 0,
-    string? CustomerSecondaryPhone = null
+    string? CustomerSecondaryPhone = null,
+    string? ShareHash = null
 );
 
 public record StorePickupItemDto(

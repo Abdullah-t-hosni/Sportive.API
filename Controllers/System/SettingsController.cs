@@ -176,7 +176,7 @@ public class SettingsController : ControllerBase
             // Populate rich default templates if database values are empty or contain old simple defaults
             if (string.IsNullOrWhiteSpace(info.WhatsAppOrderTemplate) || info.WhatsAppOrderTemplate.Contains("تم تأكيد طلبك رقم #{orderNumber} في {storeName}"))
             {
-                info.WhatsAppOrderTemplate = "أهلاً {customerName} 👋\n✅ *تم تأكيد طلبك بنجاح!*\n🔢 رقم الطلب: *{orderNumber}*\n📦 الطلب:\n{itemsList}\n💰 الإجمالي: *{totalAmount} ج.م*\n{discountPart}💳 الدفع: *{paymentMethod}*\n📍 النوع: *{fulfillmentType}*\nسنتواصل معك قريباً لتأكيد موعد التوصيل 🙏\n📄 الفاتورة الإلكترونية: {storeUrl}/invoice/{orderNumber}";
+                info.WhatsAppOrderTemplate = "أهلاً {customerName} 👋\n✅ *تم تأكيد طلبك بنجاح!*\n🔢 رقم الطلب: *{orderNumber}*\n📦 الطلب:\n{itemsList}\n💰 الإجمالي: *{totalAmount} ج.م*\n{discountPart}💳 الدفع: *{paymentMethod}*\n📍 النوع: *{fulfillmentType}*\nسنتواصل معك قريباً لتأكيد موعد التوصيل 🙏\n📄 الفاتورة الإلكترونية: {invoiceUrl}";
             }
             if (string.IsNullOrWhiteSpace(info.WhatsAppShippingTemplate) || info.WhatsAppShippingTemplate.Contains("تم شحن طلبك رقم #{orderNumber}! سيصلك خلال"))
             {
