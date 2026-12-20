@@ -503,7 +503,12 @@ public class ShippingSettlementsController : ControllerBase
             }
         }
 
-        if (!orders.Any())
+        var extraAdjustments = (request.ExtraAdjustments ?? new List<ExtraSettlementAdjustmentDto>())
+            .Where(x => x.ShippingCost > 0)
+            .ToList();
+        decimal extraShippingCost = Math.Round(extraAdjustments.Sum(x => x.ShippingCost), 2);
+
+        if (!orders.Any() && extraShippingCost <= 0)
             return BadRequest("لا توجد طلبات متاحة للتسوية أو تم تسويتها مسبقاً.");
 
         // Get Store Settings for Delivery Expense Account
@@ -683,9 +688,13 @@ public class ShippingSettlementsController : ControllerBase
             totalShippingCost += Math.Round(shippingCost, 2);
         }
 
+        totalShippingCost += extraShippingCost;
         decimal netAmount = totalCollected - totalShippingCost;
 
         var invNumStr = !string.IsNullOrWhiteSpace(request.InvoiceNumber) ? $" - فاتورة: {request.InvoiceNumber}" : "";
+        var extraCostNote = extraShippingCost > 0
+            ? $" (شامل مصاريف بوالص إضافية/مرتجعات: {extraShippingCost:N2} ج.م — {string.Join("، ", extraAdjustments.Select(x => !string.IsNullOrWhiteSpace(x.OrderRef) && x.OrderRef != "—" ? x.OrderRef : (x.TrackingNumber ?? "بوليصة")))})"
+            : "";
 
         var fullMapDict = await _accountingCore.GetSafeSystemMappingsAsync();
         var defaultCustomerAcctId = await _accountingCore.GetRequiredMappedAccountAsync(Utils.MappingKeys.Customer, fullMapDict);
@@ -701,8 +710,8 @@ public class ShippingSettlementsController : ControllerBase
             var expenseRef = $"SETTLE-EXP-{company.Id}-{timestamp}";
             var expenseLines = new List<(string code, decimal debit, decimal credit, string desc)>
             {
-                (deliveryExpenseAccount, totalShippingCost, 0, $"مصاريف شحن وتوصيل - {company.NameAr}{invNumStr}"),
-                ($"ID:{company.AccountId}", 0, totalShippingCost, $"استحقاق مصاريف شحن لشركة - {company.NameAr}{invNumStr}")
+                (deliveryExpenseAccount, totalShippingCost, 0, $"مصاريف شحن وتوصيل - {company.NameAr}{invNumStr}{extraCostNote}"),
+                ($"ID:{company.AccountId}", 0, totalShippingCost, $"استحقاق مصاريف شحن لشركة - {company.NameAr}{invNumStr}{extraCostNote}")
             };
 
             await _accountingCore.PostEntryAsync(
@@ -2509,6 +2518,14 @@ public class SettleShippingRequest
     public string? InvoiceNumber { get; set; }
     public DateTime? InvoiceDate { get; set; }
     public DateTime? CollectionDate { get; set; }
+    public List<ExtraSettlementAdjustmentDto> ExtraAdjustments { get; set; } = new();
+}
+
+public class ExtraSettlementAdjustmentDto
+{
+    public string? OrderRef { get; set; }
+    public string? TrackingNumber { get; set; }
+    public decimal ShippingCost { get; set; }
 }
 
 public class SettleOrderDto
