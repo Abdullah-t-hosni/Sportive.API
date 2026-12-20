@@ -93,6 +93,10 @@ public class SettingsController : ControllerBase
                 "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueRevealText` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueRevealText` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `VodafoneCashNumber` varchar(100) NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `VodafoneCashNumber` varchar(100) NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `InstaPayNumber` varchar(100) NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `InstaPayNumber` varchar(100) NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;"
@@ -308,6 +312,8 @@ public class SettingsController : ControllerBase
             info.EnableUrgencyTags       = dto.EnableUrgencyTags;
             info.AllowedPaymentMethods   = dto.AllowedPaymentMethods;
             info.MinOrderPaymentMethods  = dto.MinOrderPaymentMethods;
+            info.VodafoneCashNumber      = string.IsNullOrWhiteSpace(dto.VodafoneCashNumber) ? null : dto.VodafoneCashNumber.Trim();
+            info.InstaPayNumber          = string.IsNullOrWhiteSpace(dto.InstaPayNumber) ? null : dto.InstaPayNumber.Trim();
             info.EnablePrepaidDiscount   = dto.EnablePrepaidDiscount;
             info.PrepaidDiscountPercentage = dto.PrepaidDiscountPercentage;
             info.ReceiptHeaderText       = dto.ReceiptHeaderText;

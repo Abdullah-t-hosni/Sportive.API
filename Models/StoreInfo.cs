@@ -217,6 +217,14 @@ public class StoreInfo
     [JsonPropertyName("minOrderPaymentMethods")]
     public string? MinOrderPaymentMethods { get; set; } = "Cash,Vodafone,InstaPay";
 
+    [MaxLength(100)]
+    [JsonPropertyName("vodafoneCashNumber")]
+    public string? VodafoneCashNumber { get; set; }
+
+    [MaxLength(100)]
+    [JsonPropertyName("instaPayNumber")]
+    public string? InstaPayNumber { get; set; }
+
     [JsonPropertyName("enablePrepaidDiscount")]
     public bool EnablePrepaidDiscount { get; set; } = true;
 
