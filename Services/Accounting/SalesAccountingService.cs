@@ -494,6 +494,17 @@ public class SalesAccountingService
             lines.Add((salesDiscAcct, 0, totalNetDiscount,
                 $"إلغاء خصم مبيعات مرتجع - طلب #{order.OrderNumber}"));
 
+        // [ دائن ] إلغاء خصم الدفع الإلكتروني المسبق بالكامل في المرتجع الكامل
+        decimal prepaidDiscToCancel = (order.PrepaidDiscount > 0 && totalNetReturn > 0)
+            ? Math.Min(totalNetReturn, Math.Round(order.PrepaidDiscount, 2))
+            : 0;
+        if (prepaidDiscToCancel > 0)
+        {
+            lines.Add((salesDiscAcct, 0, prepaidDiscToCancel,
+                $"إلغاء خصم الدفع الإلكتروني المسبق - مرتجع طلب #{order.OrderNumber}"));
+            totalNetReturn = Math.Round(totalNetReturn - prepaidDiscToCancel, 2);
+        }
+
         // [ دائن ] العملاء - صافي قيمة البضاعة المرتجعة (يُحسب في رصيد العميل)
         decimal customerCreditAmount = Math.Round(totalNetReturn + totalVatReturn + deliveryFeeToRefund, 2);
         if (customerCreditAmount > 0)
@@ -606,6 +617,33 @@ public class SalesAccountingService
         if (totalNetDiscount > 0)
         {
             lines.Add((salesDiscAcct, 0, totalNetDiscount, $"إلغاء خصم مبيعات مرتجع - طلب #{order.OrderNumber}"));
+        }
+
+        // 🎯 إلغاء خصم الدفع الإلكتروني المسبق بنسبة الأصناف المرتجعة من إجمالي الطلب
+        decimal proportionalPrepaidDisc = 0;
+        if (order.PrepaidDiscount > 0 && totalNetReturn > 0)
+        {
+            if (order.Items == null || !order.Items.Any())
+                try { await _db.Entry(order).Collection(o => o.Items).LoadAsync(); } catch { }
+
+            decimal orderActualItemsTotal = order.Items?.Sum(i => i.TotalPrice) ?? 0;
+            decimal returnedActualItemsTotal = returnedItems.Sum(i => i.TotalPrice);
+            if (orderActualItemsTotal > 0 && returnedActualItemsTotal > 0)
+            {
+                proportionalPrepaidDisc = Math.Round(order.PrepaidDiscount * (returnedActualItemsTotal / orderActualItemsTotal), 2);
+                proportionalPrepaidDisc = Math.Min(proportionalPrepaidDisc, Math.Min(order.PrepaidDiscount, totalNetReturn));
+            }
+        }
+
+        if (proportionalPrepaidDisc > 0)
+        {
+            lines.Add((salesDiscAcct, 0, proportionalPrepaidDisc, $"إلغاء خصم الدفع الإلكتروني المسبق (نسبة المرتجع) - طلب #{order.OrderNumber}"));
+            // Adjust caller-provided refundAmount if it did not already deduct proportionalPrepaidDisc
+            decimal rawRefundBeforePrepaid = Math.Round(totalNetReturn + totalVatReturn, 2);
+            if (Math.Abs(refundAmount - rawRefundBeforePrepaid) <= 0.05m)
+            {
+                refundAmount = Math.Max(0, Math.Round(refundAmount - proportionalPrepaidDisc, 2));
+            }
         }
 
         if (totalVatReturn > 0)
