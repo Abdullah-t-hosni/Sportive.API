@@ -12,7 +12,10 @@ public interface ICustomerService
         int? categoryId = null, bool? hasDebt = null,
         string? orderBy = null, bool isDescending = true,
         string? source = null,
-        bool? hasLedgerActivity = null);
+        bool? hasLedgerActivity = null,
+        bool? isActive = null,
+        int? inactiveDays = null,
+        bool? hasCredit = null);
     Task<List<CustomerLookupDto>> GetCustomerLookupAsync(string? search = null, bool? hasLedgerActivity = null);
     Task<List<int>> GetCustomerIdsByPhoneAsync(string phoneQuery);
     Task<List<int>> SearchCustomerIdsAsync(string query);
@@ -32,5 +35,6 @@ public interface ICustomerService
     Task<List<CustomerRfmDto>> GetRfmDataAsync(int? branchId = null, int? categoryId = null, OrderSource? source = null, DateTime? fromDate = null, DateTime? toDate = null);
     Task<int> GetOrCreateCustomerIdByUserIdAsync(string userId);
     Task EvaluateCustomerCategoryAsync(int customerId);
+    Task<int> BulkUpdateCategoryAsync(List<int> customerIds, int categoryId);
     Task<CustomerInsightsDto> GetInsightsAsync();
 }

@@ -47,8 +47,11 @@ public class CustomersController : ControllerBase
         [FromQuery] string? orderBy = null,
         [FromQuery] bool isDescending = true,
         [FromQuery] string? source = null,
-        [FromQuery] bool? hasLedgerActivity = null) =>
-        Ok(await _customers.GetCustomersAsync(page, pageSize, search, minSpent, minOrders, joinStartDate, joinEndDate, categoryId, hasDebt, orderBy, isDescending, source, hasLedgerActivity));
+        [FromQuery] bool? hasLedgerActivity = null,
+        [FromQuery] bool? isActive = null,
+        [FromQuery] int? inactiveDays = null,
+        [FromQuery] bool? hasCredit = null) =>
+        Ok(await _customers.GetCustomersAsync(page, pageSize, search, minSpent, minOrders, joinStartDate, joinEndDate, categoryId, hasDebt, orderBy, isDescending, source, hasLedgerActivity, isActive, inactiveDays, hasCredit));
 
     [RequirePermission(ModuleKeys.Customers + "," + ModuleKeys.Pos + "," + ModuleKeys.Orders)]
     [HttpGet("lookup")]
@@ -114,6 +117,23 @@ public class CustomersController : ControllerBase
 
         var customer = await _customers.GetCustomerByIdAsync(id);
         return customer == null ? NotFound() : Ok(customer);
+    }
+
+    /// <summary>تحديث فئة مجموعة من العملاء دفعة واحدة — Admin فقط</summary>
+    [RequirePermission(ModuleKeys.Customers, requireEdit: true)]
+    [HttpPatch("bulk-category")]
+    public async Task<IActionResult> BulkUpdateCategory([FromBody] BulkUpdateCustomerCategoryDto dto)
+    {
+        if (dto.CustomerIds == null || dto.CustomerIds.Count == 0)
+            return BadRequest(new { message = "يرجى تحديد عميل واحد على الأقل." });
+
+        try
+        {
+            var updatedCount = await _customers.BulkUpdateCategoryAsync(dto.CustomerIds, dto.CategoryId);
+            try { await _audit.LogAsync("BulkUpdateCategory", "Customer", string.Join(",", dto.CustomerIds), $"Updated category to #{dto.CategoryId} for {updatedCount} customer(s)", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
+            return Ok(new { updatedCount });
+        }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
     }
 
     /// <summary>تفعيل / إيقاف عميل — Admin فقط</summary>

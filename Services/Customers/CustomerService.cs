@@ -30,7 +30,10 @@ public class CustomerService : ICustomerService
         int? categoryId = null, bool? hasDebt = null,
         string? orderBy = null, bool isDescending = true,
         string? source = null,
-        bool? hasLedgerActivity = null)
+        bool? hasLedgerActivity = null,
+        bool? isActive = null,
+        int? inactiveDays = null,
+        bool? hasCredit = null)
     {
         var staffRoleIds = await _db.Roles
             .Where(r => r.Name != null && AppRoles.StaffRoles.Contains(r.Name))
@@ -96,6 +99,17 @@ public class CustomerService : ICustomerService
         if (joinEndDate.HasValue)
             query = query.Where(c => c.CreatedAt <= joinEndDate.Value);
 
+        if (isActive.HasValue)
+            query = query.Where(c => c.IsActive == isActive.Value);
+
+        if (inactiveDays.HasValue && inactiveDays.Value > 0)
+        {
+            var cutoff = TimeHelper.GetEgyptTime().AddDays(-inactiveDays.Value);
+            query = query.Where(c =>
+                !c.Orders.Any(o => o.Status != OrderStatus.Cancelled && o.CreatedAt >= cutoff)
+                && (c.Orders.Any(o => o.Status != OrderStatus.Cancelled) || c.CreatedAt <= cutoff));
+        }
+
         if (!string.IsNullOrWhiteSpace(search))
         {
             var s = PhoneNumberHelper.NormalizeDigits(search).ToLowerInvariant();
@@ -150,9 +164,11 @@ public class CustomerService : ICustomerService
             Balance = x.OpeningBalance + x.JournalNet
         });
 
-        // 3. Conditional Debt Filter
+        // 3. Conditional Debt / Credit Filter
         if (hasDebt.HasValue && hasDebt.Value)
             projectedQuery = projectedQuery.Where(x => x.Balance > 0);
+        if (hasCredit.HasValue && hasCredit.Value)
+            projectedQuery = projectedQuery.Where(x => x.Balance < 0);
 
         // 4. Dynamic Sorting
         projectedQuery = orderBy?.ToLower() switch
@@ -1293,4 +1309,23 @@ public class CustomerService : ICustomerService
     }
 
     public record CachedCustomerPhone(int CustomerId, string CleanPhone);
+
+    public async Task<int> BulkUpdateCategoryAsync(List<int> customerIds, int categoryId)
+    {
+        if (customerIds == null || customerIds.Count == 0)
+            return 0;
+
+        var categoryExists = await _db.CustomerCategories.AnyAsync(c => c.Id == categoryId);
+        if (!categoryExists)
+            throw new KeyNotFoundException($"Customer category {categoryId} not found");
+
+        var distinctIds = customerIds.Distinct().ToList();
+        var now = TimeHelper.GetEgyptTime();
+
+        return await _db.Customers
+            .Where(c => distinctIds.Contains(c.Id))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(c => c.CategoryId, categoryId)
+                .SetProperty(c => c.UpdatedAt, now));
+    }
 }

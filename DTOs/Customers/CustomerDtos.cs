@@ -253,3 +253,8 @@ public record CustomerRewardRequestDto(
     [property: JsonPropertyName("campaignCouponCode")] string? CampaignCouponCode = null
 );
 
+public record BulkUpdateCustomerCategoryDto(
+    [property: JsonPropertyName("customerIds")] List<int> CustomerIds,
+    [property: JsonPropertyName("categoryId")] int CategoryId
+);
+
