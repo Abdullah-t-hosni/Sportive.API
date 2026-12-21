@@ -159,6 +159,11 @@ public class BostaWebhookController : ControllerBase
                     {
                         await _orderService.UpdateOrderStatusAsync(order.Id, new UpdateOrderStatusDto(OrderStatus.Delivered, $"Bosta Webhook (تسليم ناجح للعميل): code={status}, desc={bDesc}"), "BostaWebhook");
                     }
+                    try
+                    {
+                        await Sportive.API.Controllers.WhatsAppChatController.SyncChatStatusForCustomerAsync(_db, order.CustomerId, "delivered", "BostaWebhook");
+                    }
+                    catch { }
                 }
                 else
                 {

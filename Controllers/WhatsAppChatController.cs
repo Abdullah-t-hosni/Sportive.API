@@ -2388,4 +2388,42 @@ public class WhatsAppChatController : ControllerBase
             return StatusCode(503, new { success = false, reachable = false, error = "تعذر الوصول إلى بوابة الواتساب على Railway حالياً." });
         }
     }
+
+    public static async Task SyncChatStatusForCustomerAsync(AppDbContext db, int customerId, string statusTag, string updatedBy = "System")
+    {
+        if (customerId <= 0 || string.IsNullOrWhiteSpace(statusTag)) return;
+
+        var phone = await db.Customers
+            .AsNoTracking()
+            .Where(c => c.Id == customerId)
+            .Select(c => c.Phone)
+            .FirstOrDefaultAsync();
+
+        var (_, _, localPhone, _) = GenerateSearchHashes(phone ?? string.Empty);
+        if (string.IsNullOrEmpty(localPhone)) return;
+
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        using var checkCmd = conn.CreateCommand();
+        checkCmd.CommandText = "SELECT COUNT(*) FROM WhatsAppMessages WHERE PhoneKey = @p OR PhoneKey = @p20";
+        var cp1 = checkCmd.CreateParameter(); cp1.ParameterName = "@p"; cp1.Value = localPhone; checkCmd.Parameters.Add(cp1);
+        var cp2 = checkCmd.CreateParameter(); cp2.ParameterName = "@p20"; cp2.Value = "2" + localPhone; checkCmd.Parameters.Add(cp2);
+        var hasMessages = Convert.ToInt64(await checkCmd.ExecuteScalarAsync()) > 0;
+        if (!hasMessages) return;
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            INSERT INTO WhatsAppChatNotes (PhoneKey, StatusTag, UpdatedBy, UpdatedAt)
+            VALUES (@p, @st, @ub, UTC_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE
+                StatusTag = @st,
+                UpdatedBy = @ub,
+                UpdatedAt = UTC_TIMESTAMP();";
+        var p1 = cmd.CreateParameter(); p1.ParameterName = "@p"; p1.Value = localPhone; cmd.Parameters.Add(p1);
+        var p2 = cmd.CreateParameter(); p2.ParameterName = "@st"; p2.Value = statusTag; cmd.Parameters.Add(p2);
+        var p3 = cmd.CreateParameter(); p3.ParameterName = "@ub"; p3.Value = updatedBy; cmd.Parameters.Add(p3);
+        await cmd.ExecuteNonQueryAsync();
+    }
 }

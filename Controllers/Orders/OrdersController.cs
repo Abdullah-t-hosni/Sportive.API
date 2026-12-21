@@ -2188,8 +2188,10 @@ public class OrdersController : ControllerBase
     [RequirePermission(ModuleKeys.Orders + "," + ModuleKeys.OrdersMain + "," + ModuleKeys.OnlineStore + "," + ModuleKeys.OnlineOrders)]
     public async Task<IActionResult> UpdateBostaShipment(int id, [FromBody] UpdateBostaShipmentDto dto)
     {
-        var order = await _db.Orders.FirstOrDefaultAsync(o => o.Id == id);
+        var order = await _db.Orders.Include(o => o.Customer).FirstOrDefaultAsync(o => o.Id == id);
         if (order == null) return NotFound();
+
+        bool isNewTracking = string.IsNullOrWhiteSpace(order.BostaTrackingNumber) && !string.IsNullOrWhiteSpace(dto.BostaTrackingNumber);
 
         order.BostaDeliveryId = dto.BostaDeliveryId;
         order.BostaTrackingNumber = dto.BostaTrackingNumber;
@@ -2202,6 +2204,43 @@ public class OrdersController : ControllerBase
         order.ShippingCompanyId = dto.ShippingCompanyId ?? order.ShippingCompanyId;
 
         await _db.SaveChangesAsync();
+
+        if (!string.IsNullOrWhiteSpace(order.BostaTrackingNumber) || !string.IsNullOrWhiteSpace(order.BostaDeliveryId))
+        {
+            try
+            {
+                await Sportive.API.Controllers.WhatsAppChatController.SyncChatStatusForCustomerAsync(_db, order.CustomerId, "shipped", "BostaShipment");
+            }
+            catch { }
+        }
+
+        if (isNewTracking && order.Source != OrderSource.POS && order.Customer != null)
+        {
+            var orderNo = order.OrderNumber;
+            var trackingNo = order.BostaTrackingNumber!.Trim();
+            var custPhone = order.Customer.Phone;
+            var custSecPhone = order.Customer.SecondaryPhone;
+            var custName = order.Customer.FullName ?? "عميلنا العزيز";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var waApi = scope.ServiceProvider.GetRequiredService<IWhatsAppApiService>();
+                    var storeSettings = await db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
+                    var storeCountry = CountryPricingHelper.ResolveTenantCountry(storeSettings);
+                    var targetPhone = PhoneNumberHelper.ResolveCustomerWhatsAppPhone(custPhone, custSecPhone, storeCountry);
+                    if (!string.IsNullOrEmpty(targetPhone))
+                    {
+                        var trackUrl = $"https://bosta.co/tracking-shipments?shipmentNumber={Uri.EscapeDataString(trackingNo)}";
+                        var msg = $"أهلاً {custName}، تم شحن طلبك رقم #{orderNo} عبر شركة بوسطة 🚚\nرقم التتبع: {trackingNo}\nرابط متابعة الشحنة:\n{trackUrl}";
+                        await waApi.SendWhatsAppMessageAsync(targetPhone, msg, false);
+                    }
+                }
+                catch { }
+            });
+        }
 
         try
         {
