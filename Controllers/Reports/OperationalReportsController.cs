@@ -4781,9 +4781,22 @@ public class OperationalReportsController : ControllerBase
                 .Where(x => cashAccountSet.Contains(x.AccountId) && (!branchId.HasValue || x.BranchId == branchId.Value))
                 .ToList();
 
-            var dailyCollections = cashAggRows.Where(x => x.EntryType != JournalEntryType.Manual).Sum(x => x.DayDebit);
-            var totalCollections = cashAggRows.Where(x => x.EntryType != JournalEntryType.Manual).Sum(x => x.CumDebit);
-            var mtdCollections   = cashAggRows.Where(x => x.EntryType != JournalEntryType.Manual).Sum(x => x.MtdDebit);
+            var cashCollectionsQuery = _db.JournalLines.AsNoTracking()
+                .Where(l => cashAccounts.Contains(l.AccountId)
+                         && l.JournalEntry.Status == JournalEntryStatus.Posted
+                         && l.Debit > 0
+                         && l.JournalEntry.Type != JournalEntryType.Manual
+                         && l.JournalEntry.Type != JournalEntryType.OpeningBalance
+                         && (string.IsNullOrEmpty(l.JournalEntry.Reference) || !l.JournalEntry.Reference.StartsWith("SHIFT-CLOSE"))
+                         && !_db.JournalLines.Any(other =>
+                             other.JournalEntryId == l.JournalEntryId
+                             && cashAccounts.Contains(other.AccountId)
+                             && other.Credit > 0));
+            if (branchId.HasValue) cashCollectionsQuery = cashCollectionsQuery.Where(l => l.BranchId == branchId.Value);
+
+            var dailyCollections = await cashCollectionsQuery.Where(l => l.JournalEntry.EntryDate >= dayStart && l.JournalEntry.EntryDate <= dayEnd).SumAsync(l => l.Debit);
+            var totalCollections = await cashCollectionsQuery.Where(l => l.JournalEntry.EntryDate <= dayEnd).SumAsync(l => l.Debit);
+            var mtdCollections   = await cashCollectionsQuery.Where(l => l.JournalEntry.EntryDate >= monthStart && l.JournalEntry.EntryDate <= dayEnd).SumAsync(l => l.Debit);
 
             var dailyExpenses    = cashAggRows.Where(x => x.EntryType != JournalEntryType.OpeningBalance).Sum(x => x.DayCredit);
             var totalExpenses    = cashAggRows.Where(x => x.EntryType != JournalEntryType.OpeningBalance).Sum(x => x.CumCredit);
