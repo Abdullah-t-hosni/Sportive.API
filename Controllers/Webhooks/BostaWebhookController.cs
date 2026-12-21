@@ -165,9 +165,20 @@ public class BostaWebhookController : ControllerBase
                     }
                     catch { }
                 }
+                else if (isReturnToBusiness)
+                {
+                    if (order.Status == OrderStatus.OutForDelivery || order.Status == OrderStatus.Confirmed || order.Status == OrderStatus.Processing)
+                    {
+                        await _orderService.UpdateOrderStatusAsync(order.Id, new UpdateOrderStatusDto(OrderStatus.ReturnInShipping, $"Bosta Webhook (مرتجع لدى شركة الشحن / RTO): code={status}, desc={bDesc}"), "BostaWebhook");
+                    }
+                    else
+                    {
+                        await _db.SaveChangesAsync();
+                    }
+                }
                 else
                 {
-                    // Just save the Bosta status update (Out for delivery, Exception, Return to store, etc.) without false delivery transitions
+                    // Just save the Bosta status update (Out for delivery, Exception, etc.) without false delivery transitions
                     await _db.SaveChangesAsync();
                 }
 

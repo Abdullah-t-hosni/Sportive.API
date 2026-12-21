@@ -22,10 +22,19 @@ public class ReturnExchangeItemInputDto
     public string? Color { get; set; }
 }
 
+public class ApproveExchangeRequestDto
+{
+    public bool? ChargeExchangeShipping { get; set; }
+    public decimal? CustomExchangeShippingFee { get; set; }
+    public bool? ChargeFailedDeliveryShipping { get; set; }
+    public string? AdminNotes { get; set; }
+}
+
 public class ConfirmWarehouseReceiptDto
 {
     public int? RefundAccountId { get; set; }
     public bool? RefundShipping { get; set; } = false;
+    public bool IsDamaged { get; set; } = false;
     public string? AdminNotes { get; set; }
 }
 
@@ -82,6 +91,14 @@ public class ReturnExchangeRequestResponseDto
     public string ItemSummary { get; set; } = string.Empty;
     public DateTime CreatedAt { get; set; }
     public DateTime? ReceivedAtWarehouseAt { get; set; }
+
+    public string? OrderStatus { get; set; }
+    public decimal OrderDeliveryFee { get; set; }
+    public int? ExchangeOrderId { get; set; }
+    public string? ExchangeOrderNumber { get; set; }
+    public string? ExchangeMode { get; set; }
+    public decimal PriceDifference { get; set; }
+    public decimal ExchangeShippingFee { get; set; }
 
     public List<ReturnExchangeRequestItemResponseDto> Items { get; set; } = new();
 }

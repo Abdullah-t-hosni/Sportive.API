@@ -40,6 +40,13 @@ public class ReturnExchangeRequest : BaseEntity
 
     public DateTime? ReceivedAtWarehouseAt { get; set; }
 
+    // Exchange tracking (ربط أوردر الاستبدال الفرعي وفرق السعر)
+    public int? ExchangeOrderId { get; set; }
+    public string? ExchangeOrderNumber { get; set; }
+    public string? ExchangeMode { get; set; } // "InPlace" | "OutForDeliverySplit" | "DeliveredExchange"
+    public decimal PriceDifference { get; set; } = 0;
+    public decimal ExchangeShippingFee { get; set; } = 0;
+
     public ICollection<ReturnExchangeRequestItem> Items { get; set; } = new List<ReturnExchangeRequestItem>();
 }
 
@@ -53,4 +60,8 @@ public class ReturnExchangeRequestItem : BaseEntity
 
     public int Quantity { get; set; }
     public string? ReplacementNote { get; set; } // تفاصيل المقاس أو اللون البديل في حالة الاستبدال
+    public int? ReplacementProductId { get; set; }
+    public int? ReplacementVariantId { get; set; }
+    public string? ReplacementSize { get; set; }
+    public string? ReplacementColor { get; set; }
 }

@@ -148,6 +148,12 @@ public class Order : BaseEntity
     public string? ReturnCourierSettlementReference { get; set; }
     public decimal? ReturnActualDeliveryCost { get; set; }
 
+    // Exchange Order Linking (ربط طلب الاستبدال بالطلب الأصلي)
+    public int? ParentOrderId { get; set; }
+    public string? ParentOrderNumber { get; set; }
+    public bool IsExchangeOrder { get; set; } = false;
+    public string? ExchangeReturnDescription { get; set; }
+
 
     // Navigation
     public ICollection<OrderItem> Items { get; set; } = new List<OrderItem>();

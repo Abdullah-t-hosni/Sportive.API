@@ -583,6 +583,10 @@ public class ReturnExchangeRequestsController : ControllerBase
                     OrderItemId = orderItem.Id,
                     Quantity = validQty,
                     ReplacementNote = !string.IsNullOrWhiteSpace(itemDto.ReplacementNote) ? itemDto.ReplacementNote : dto.CustomerNotes,
+                    ReplacementProductId = itemDto.ProductId,
+                    ReplacementVariantId = itemDto.ProductVariantId,
+                    ReplacementSize = itemDto.Size,
+                    ReplacementColor = itemDto.Color,
                     CreatedAt = TimeHelper.GetEgyptTime()
                 });
             }
@@ -758,292 +762,746 @@ public class ReturnExchangeRequestsController : ControllerBase
         });
     }
 
+    private sealed class ResolvedReplacementInfo
+    {
+        public Product Product { get; set; } = null!;
+        public ProductVariant? Variant { get; set; }
+        public string? Color { get; set; }
+        public string? Size { get; set; }
+        public decimal OriginalUnitPrice { get; set; }
+        public decimal FinalUnitPrice { get; set; }
+    }
+
+    private async Task<ResolvedReplacementInfo?> ResolveReplacementProductAsync(ReturnExchangeRequestItem reqItem, OrderItem orderItem)
+    {
+        Product? searchedProduct = null;
+        ProductVariant? matchedVariant = null;
+        string? requestedColor = reqItem.ReplacementColor;
+        string? requestedSize = reqItem.ReplacementSize;
+
+        if (reqItem.ReplacementVariantId.HasValue && reqItem.ReplacementVariantId.Value > 0)
+        {
+            matchedVariant = await _db.ProductVariants
+                .Include(v => v.Product)
+                .FirstOrDefaultAsync(v => v.Id == reqItem.ReplacementVariantId.Value);
+            if (matchedVariant != null)
+            {
+                searchedProduct = matchedVariant.Product;
+            }
+        }
+
+        if (searchedProduct == null && reqItem.ReplacementProductId.HasValue && reqItem.ReplacementProductId.Value > 0)
+        {
+            searchedProduct = await _db.Products
+                .Include(p => p.Variants)
+                .FirstOrDefaultAsync(p => p.Id == reqItem.ReplacementProductId.Value);
+        }
+
+        string productNamePart = string.Empty;
+        if (!string.IsNullOrWhiteSpace(reqItem.ReplacementNote))
+        {
+            string note = reqItem.ReplacementNote.Trim();
+            productNamePart = note;
+
+            if (productNamePart.StartsWith("بديل:"))
+                productNamePart = productNamePart.Substring("بديل:".Length).Trim();
+            else if (productNamePart.StartsWith("استبدال بمنتج:"))
+                productNamePart = productNamePart.Substring("استبدال بمنتج:".Length).Trim();
+            else if (productNamePart.StartsWith("استبدال بـ"))
+                productNamePart = productNamePart.Substring("استبدال بـ".Length).Trim();
+            else if (productNamePart.StartsWith("استبدال منتج:"))
+                productNamePart = productNamePart.Substring("استبدال منتج:".Length).Trim();
+
+            int parenIdx = productNamePart.IndexOf('(');
+            if (parenIdx >= 0)
+            {
+                string detailsPart = productNamePart.Substring(parenIdx + 1).Replace(")", "").Trim();
+                productNamePart = productNamePart.Substring(0, parenIdx).Trim();
+
+                foreach (var d in detailsPart.Split('|'))
+                {
+                    var trimmed = d.Trim();
+                    if (string.IsNullOrEmpty(requestedColor) && trimmed.StartsWith("لون:"))
+                        requestedColor = trimmed.Substring("لون:".Length).Trim();
+                    else if (string.IsNullOrEmpty(requestedColor) && trimmed.StartsWith("بلون:"))
+                        requestedColor = trimmed.Substring("بلون:".Length).Trim();
+                    else if (string.IsNullOrEmpty(requestedSize) && trimmed.StartsWith("مقاس:"))
+                        requestedSize = trimmed.Substring("مقاس:".Length).Trim();
+                    else if (string.IsNullOrEmpty(requestedSize) && trimmed.StartsWith("بمقاس:"))
+                        requestedSize = trimmed.Substring("بمقاس:".Length).Trim();
+                }
+            }
+        }
+
+        if (searchedProduct == null && !string.IsNullOrWhiteSpace(productNamePart))
+        {
+            searchedProduct = await _db.Products
+                .Include(p => p.Variants)
+                .FirstOrDefaultAsync(p => p.NameAr == productNamePart || p.NameEn == productNamePart ||
+                                          (productNamePart.Length > 3 && p.NameAr.Contains(productNamePart)) ||
+                                          (p.NameAr.Length > 3 && productNamePart.Contains(p.NameAr)));
+        }
+
+        if (searchedProduct == null && orderItem.ProductId.HasValue)
+        {
+            searchedProduct = await _db.Products
+                .Include(p => p.Variants)
+                .FirstOrDefaultAsync(p => p.Id == orderItem.ProductId.Value);
+        }
+
+        if (searchedProduct == null) return null;
+
+        if (matchedVariant == null && searchedProduct.Variants != null && searchedProduct.Variants.Any())
+        {
+            matchedVariant = searchedProduct.Variants.FirstOrDefault(v =>
+                (!string.IsNullOrEmpty(requestedColor) && ((v.ColorAr != null && v.ColorAr.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)) || (v.Color != null && v.Color.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)))) &&
+                (!string.IsNullOrEmpty(requestedSize) && v.Size != null && v.Size.Equals(requestedSize, StringComparison.OrdinalIgnoreCase))
+            ) ?? searchedProduct.Variants.FirstOrDefault(v =>
+                (!string.IsNullOrEmpty(requestedColor) && ((v.ColorAr != null && v.ColorAr.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)) || (v.Color != null && v.Color.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)))) ||
+                (!string.IsNullOrEmpty(requestedSize) && v.Size != null && v.Size.Equals(requestedSize, StringComparison.OrdinalIgnoreCase))
+            ) ?? searchedProduct.Variants.FirstOrDefault();
+        }
+
+        var now = TimeHelper.GetEgyptTime();
+        var activeDiscount = await _db.ProductDiscounts
+            .AsNoTracking()
+            .Where(x => (x.ProductId == searchedProduct.Id ||
+                         (searchedProduct.CategoryId != null && x.CategoryId == searchedProduct.CategoryId) ||
+                         (searchedProduct.BrandId != null && x.BrandId == searchedProduct.BrandId) ||
+                         (x.ProductId == null && x.CategoryId == null && x.BrandId == null))
+                    && x.IsActive && x.ValidFrom <= now && x.ValidTo >= now)
+            .Where(x => x.ApplyTo == DiscountApplyTo.All || x.ApplyTo == DiscountApplyTo.Store)
+            .OrderByDescending(x => x.ProductId != null ? 4 : (x.CategoryId != null ? 3 : (x.BrandId != null ? 2 : 1)))
+            .FirstOrDefaultAsync();
+
+        decimal basePrice = searchedProduct.Price;
+        decimal effectiveDiscountPrice = (searchedProduct.DiscountPrice.HasValue && searchedProduct.DiscountPrice.Value > 0 && searchedProduct.DiscountPrice.Value < basePrice)
+            ? searchedProduct.DiscountPrice.Value
+            : basePrice;
+
+        if (activeDiscount != null)
+        {
+            if (activeDiscount.DiscountType == DiscountType.Percentage && activeDiscount.DiscountValue > 0)
+            {
+                decimal calculatedDisc = basePrice * (1 - activeDiscount.DiscountValue / 100m);
+                if (calculatedDisc < effectiveDiscountPrice) effectiveDiscountPrice = calculatedDisc;
+            }
+            else if (activeDiscount.DiscountType == DiscountType.FixedAmount && activeDiscount.DiscountValue > 0)
+            {
+                decimal calculatedDisc = Math.Max(0, basePrice - activeDiscount.DiscountValue);
+                if (calculatedDisc < effectiveDiscountPrice) effectiveDiscountPrice = calculatedDisc;
+            }
+        }
+
+        decimal variantAdj = matchedVariant?.PriceAdjustment ?? 0;
+        return new ResolvedReplacementInfo
+        {
+            Product = searchedProduct,
+            Variant = matchedVariant,
+            Color = matchedVariant != null ? (!string.IsNullOrEmpty(matchedVariant.ColorAr) ? matchedVariant.ColorAr : matchedVariant.Color ?? requestedColor) : requestedColor,
+            Size = matchedVariant?.Size ?? requestedSize,
+            OriginalUnitPrice = basePrice + variantAdj,
+            FinalUnitPrice = effectiveDiscountPrice + variantAdj
+        };
+    }
+
+    private async Task<string> GenerateExchangeOrderNumberAsync(string baseOrderNumber)
+    {
+        string candidate = $"{baseOrderNumber}-EX";
+        int suffix = 2;
+        while (await _db.Orders.AsNoTracking().AnyAsync(o => o.OrderNumber == candidate))
+        {
+            candidate = $"{baseOrderNumber}-EX{suffix}";
+            suffix++;
+        }
+        return candidate;
+    }
+
     /// <summary>
-    /// موافقة الإدارة على طلب الاستبدال
+    /// موافقة الإدارة على طلب الاستبدال — يدعم 3 مسارات ذكية حسب حالة الطلب الأصلي:
+    /// 1) قبل الشحن: تعديل مباشر على نفس الأوردر
+    /// 2) خرج للتوصيل (OutForDelivery): تحويل الأصلي لمرتجع شحن + إنشاء أوردر بديل جديد Pending
+    /// 3) تم التسليم (Delivered): الإبقاء على الأصلي + إنشاء أوردر استبدال بوسطة (type: 30) بفرق السعر + الشحن
     /// </summary>
     [HttpPost("return-exchange-requests/{requestId}/approve-exchange")]
-    public async Task<IActionResult> ApproveExchange(int requestId)
+    public async Task<IActionResult> ApproveExchange(int requestId, [FromBody] ApproveExchangeRequestDto? dto = null)
     {
         var req = await _db.ReturnExchangeRequests
             .Include(r => r.Order)
                 .ThenInclude(o => o.Items)
+                    .ThenInclude(oi => oi.Product)
             .Include(r => r.Items)
                 .ThenInclude(i => i.OrderItem)
+                    .ThenInclude(oi => oi!.Product)
             .FirstOrDefaultAsync(r => r.Id == requestId);
 
         if (req == null) return NotFound("الطلب غير موجود.");
         if (req.Type != ReturnExchangeType.Exchange) return BadRequest("هذا الطلب ليس طلب استبدال.");
         if (req.Status == ReturnExchangeStatus.Rejected) return BadRequest("هذا الطلب مرفوض مسبقاً.");
+        if (req.Status != ReturnExchangeStatus.Pending) return BadRequest("تمت معالجة طلب الاستبدال هذا مسبقاً.");
+        if (req.Order == null) return BadRequest("الطلب الأصلي غير موجود.");
 
-        int targetWarehouseId = req.Order?.WarehouseId ?? 0;
-        if (targetWarehouseId == 0)
+        var now = TimeHelper.GetEgyptTime();
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "system";
+        var userName = User.FindFirstValue(ClaimTypes.Name) ?? "System";
+        int? targetWarehouseId = req.Order.WarehouseId;
+        if (!targetWarehouseId.HasValue || targetWarehouseId.Value == 0)
         {
-            targetWarehouseId = await _db.Warehouses.Where(w => w.IsActive).Select(w => w.Id).FirstOrDefaultAsync();
+            targetWarehouseId = await _db.Warehouses.Where(w => w.IsActive).Select(w => (int?)w.Id).FirstOrDefaultAsync();
         }
 
-        // Process item exchange updates on order items
-        foreach (var reqItem in req.Items)
+        bool isPreShipment = req.Order.Status == OrderStatus.Pending ||
+                             req.Order.Status == OrderStatus.Confirmed ||
+                             req.Order.Status == OrderStatus.Processing ||
+                             req.Order.Status == OrderStatus.ReadyForPickup;
+
+        bool isOutForDelivery = req.Order.Status == OrderStatus.OutForDelivery ||
+                                req.Order.Status == OrderStatus.ReturnInShipping;
+
+        // =========================================================================
+        // PATH 1: PRE-SHIPMENT (تعديل مباشر على نفس الأوردر قبل الشحن)
+        // =========================================================================
+        if (isPreShipment)
         {
-            var orderItem = reqItem.OrderItem;
-            if (orderItem != null && !string.IsNullOrWhiteSpace(reqItem.ReplacementNote))
+            decimal oldVal = 0;
+            decimal newVal = 0;
+
+            foreach (var reqItem in req.Items)
             {
-                string note = reqItem.ReplacementNote.Trim();
-                string productNamePart = note;
-                string? requestedColor = null;
-                string? requestedSize = null;
+                var orderItem = reqItem.OrderItem;
+                if (orderItem == null) continue;
 
-                if (productNamePart.StartsWith("بديل:"))
-                {
-                    productNamePart = productNamePart.Substring("بديل:".Length).Trim();
-                }
-                else if (productNamePart.StartsWith("استبدال بمنتج:"))
-                {
-                    productNamePart = productNamePart.Substring("استبدال بمنتج:".Length).Trim();
-                }
-                else if (productNamePart.StartsWith("استبدال بـ"))
-                {
-                    productNamePart = productNamePart.Substring("استبدال بـ".Length).Trim();
-                }
-                else if (productNamePart.StartsWith("استبدال منتج:"))
-                {
-                    productNamePart = productNamePart.Substring("استبدال منتج:".Length).Trim();
-                }
+                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem);
+                if (resolved == null) continue;
 
-                // Extract parenthetical details if present e.g. " (لون: فوشيا فاتح | مقاس: 2XL)"
-                int parenIdx = productNamePart.IndexOf('(');
-                if (parenIdx >= 0)
-                {
-                    string detailsPart = productNamePart.Substring(parenIdx + 1).Replace(")", "").Trim();
-                    productNamePart = productNamePart.Substring(0, parenIdx).Trim();
+                oldVal += orderItem.UnitPrice * reqItem.Quantity;
+                newVal += resolved.FinalUnitPrice * reqItem.Quantity;
 
-                    var details = detailsPart.Split('|');
-                    foreach (var d in details)
-                    {
-                        var trimmed = d.Trim();
-                        if (trimmed.StartsWith("لون:"))
-                            requestedColor = trimmed.Substring("لون:".Length).Trim();
-                        else if (trimmed.StartsWith("بلون:"))
-                            requestedColor = trimmed.Substring("بلون:".Length).Trim();
-                        else if (trimmed.StartsWith("مقاس:"))
-                            requestedSize = trimmed.Substring("مقاس:".Length).Trim();
-                        else if (trimmed.StartsWith("بمقاس:"))
-                            requestedSize = trimmed.Substring("بمقاس:".Length).Trim();
-                    }
+                // 1. Restock old item via InventoryService audit trail
+                if (_inventory != null)
+                {
+                    await _inventory.LogMovementAsync(
+                        InventoryMovementType.ReturnIn,
+                        reqItem.Quantity,
+                        orderItem.ProductId,
+                        orderItem.ProductVariantId,
+                        req.Order.OrderNumber,
+                        $"استبدال قبل الشحن (إعادة القديم) - طلب #{req.Id}",
+                        userId,
+                        orderItem.Product?.CostPrice ?? 0,
+                        req.Order.Source,
+                        autoSave: false,
+                        warehouseId: targetWarehouseId
+                    );
                 }
-                // Restock old purchased item / variant
-                if (orderItem.ProductVariantId.HasValue)
+                if (req.Order.Source == OrderSource.Website && orderItem.ProductVariantId.HasValue)
                 {
                     var oldVar = await _db.ProductVariants.FindAsync(orderItem.ProductVariantId.Value);
-                    if (oldVar != null)
-                    {
-                        oldVar.StockQuantity += reqItem.Quantity;
-                        if (req.Order?.Source == OrderSource.Website && oldVar.MaxOnlineStock.HasValue)
-                        {
-                            oldVar.MaxOnlineStock += reqItem.Quantity;
-                        }
-                        oldVar.UpdatedAt = TimeHelper.GetEgyptTime();
-
-                        var oldWhStocks = await _db.ProductWarehouseStocks
-                            .Where(w => w.ProductVariantId == oldVar.Id)
-                            .ToListAsync();
-                        if (oldWhStocks.Any())
-                        {
-                            foreach (var whs in oldWhStocks)
-                            {
-                                whs.Quantity = oldVar.StockQuantity;
-                                whs.UpdatedAt = TimeHelper.GetEgyptTime();
-                            }
-                        }
-                    }
-                }
-                else if (orderItem.ProductId.HasValue)
-                {
-                    var oldProd = await _db.Products.FindAsync(orderItem.ProductId.Value);
-                    if (oldProd != null)
-                    {
-                        oldProd.TotalStock += reqItem.Quantity;
-                        oldProd.UpdatedAt = TimeHelper.GetEgyptTime();
-                    }
+                    if (oldVar?.MaxOnlineStock != null) oldVar.MaxOnlineStock += reqItem.Quantity;
                 }
 
-                // 1. Search for matching target product in catalog
-                var searchedProduct = await _db.Products
-                    .Include(p => p.Variants)
-                    .FirstOrDefaultAsync(p => p.NameAr == productNamePart || p.NameEn == productNamePart ||
-                                              (productNamePart.Length > 3 && p.NameAr.Contains(productNamePart)) ||
-                                              (p.NameAr.Length > 3 && productNamePart.Contains(p.NameAr)));
-
-                if (searchedProduct == null && orderItem.ProductId.HasValue)
+                // 2. Deduct new replacement item via InventoryService audit trail
+                if (_inventory != null)
                 {
-                    searchedProduct = await _db.Products
-                        .Include(p => p.Variants)
-                        .FirstOrDefaultAsync(p => p.Id == orderItem.ProductId.Value);
+                    await _inventory.LogMovementAsync(
+                        InventoryMovementType.Sale,
+                        -reqItem.Quantity,
+                        resolved.Product.Id,
+                        resolved.Variant?.Id,
+                        req.Order.OrderNumber,
+                        $"استبدال قبل الشحن (صرف البديل) - طلب #{req.Id}",
+                        userId,
+                        resolved.Product.CostPrice ?? 0,
+                        req.Order.Source,
+                        autoSave: false,
+                        warehouseId: targetWarehouseId
+                    );
+                }
+                if (req.Order.Source == OrderSource.Website && resolved.Variant != null && resolved.Variant.MaxOnlineStock.HasValue)
+                {
+                    resolved.Variant.MaxOnlineStock = Math.Max(0, resolved.Variant.MaxOnlineStock.Value - reqItem.Quantity);
                 }
 
-                if (searchedProduct != null)
+                // 3. Update OrderItem in-place
+                orderItem.ProductId = resolved.Product.Id;
+                orderItem.ProductVariantId = resolved.Variant?.Id;
+                orderItem.ProductNameAr = resolved.Product.NameAr;
+                orderItem.ProductNameEn = !string.IsNullOrEmpty(resolved.Product.NameEn) ? resolved.Product.NameEn : resolved.Product.NameAr;
+                orderItem.SKU = resolved.Product.SKU;
+                orderItem.Color = resolved.Color;
+                orderItem.Size = resolved.Size;
+                orderItem.OriginalUnitPrice = resolved.OriginalUnitPrice;
+                orderItem.UnitPrice = resolved.FinalUnitPrice;
+                orderItem.DiscountAmount = Math.Max(0, (resolved.OriginalUnitPrice - resolved.FinalUnitPrice) * orderItem.Quantity);
+                orderItem.TotalPrice = resolved.FinalUnitPrice * orderItem.Quantity;
+                if (orderItem.HasTax && orderItem.VatRateApplied.HasValue && orderItem.VatRateApplied.Value > 0)
                 {
-                    orderItem.ProductId = searchedProduct.Id;
-                    orderItem.ProductNameAr = searchedProduct.NameAr;
-                    orderItem.ProductNameEn = !string.IsNullOrEmpty(searchedProduct.NameEn) ? searchedProduct.NameEn : searchedProduct.NameAr;
-                    orderItem.SKU = searchedProduct.SKU;
-
-                    ProductVariant? matchedVariant = null;
-                    if (searchedProduct.Variants != null && searchedProduct.Variants.Any())
-                    {
-                        matchedVariant = searchedProduct.Variants.FirstOrDefault(v => 
-                            (!string.IsNullOrEmpty(requestedColor) && ((v.ColorAr != null && v.ColorAr.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)) || (v.Color != null && v.Color.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)))) &&
-                            (!string.IsNullOrEmpty(requestedSize) && v.Size != null && v.Size.Equals(requestedSize, StringComparison.OrdinalIgnoreCase))
-                        ) ?? searchedProduct.Variants.FirstOrDefault(v => 
-                            (!string.IsNullOrEmpty(requestedColor) && ((v.ColorAr != null && v.ColorAr.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)) || (v.Color != null && v.Color.Equals(requestedColor, StringComparison.OrdinalIgnoreCase)))) ||
-                            (!string.IsNullOrEmpty(requestedSize) && v.Size != null && v.Size.Equals(requestedSize, StringComparison.OrdinalIgnoreCase))
-                        ) ?? searchedProduct.Variants.FirstOrDefault();
-                    }
-
-                    if (matchedVariant != null)
-                    {
-                        matchedVariant.StockQuantity = Math.Max(0, matchedVariant.StockQuantity - reqItem.Quantity);
-                        if (req.Order?.Source == OrderSource.Website && matchedVariant.MaxOnlineStock.HasValue)
-                        {
-                            matchedVariant.MaxOnlineStock = Math.Max(0, matchedVariant.MaxOnlineStock.Value - reqItem.Quantity);
-                        }
-                        matchedVariant.UpdatedAt = TimeHelper.GetEgyptTime();
-
-                        var newWhStocks = await _db.ProductWarehouseStocks
-                            .Where(w => w.ProductVariantId == matchedVariant.Id)
-                            .ToListAsync();
-                        if (newWhStocks.Any())
-                        {
-                            foreach (var whs in newWhStocks)
-                            {
-                                whs.Quantity = matchedVariant.StockQuantity;
-                                whs.UpdatedAt = TimeHelper.GetEgyptTime();
-                            }
-                        }
-                        else if (targetWarehouseId > 0)
-                        {
-                            _db.ProductWarehouseStocks.Add(new ProductWarehouseStock
-                            {
-                                ProductVariantId = matchedVariant.Id,
-                                WarehouseId = targetWarehouseId,
-                                Quantity = matchedVariant.StockQuantity,
-                                CreatedAt = TimeHelper.GetEgyptTime()
-                            });
-                        }
-
-                        orderItem.ProductVariantId = matchedVariant.Id;
-                        orderItem.Color = !string.IsNullOrEmpty(matchedVariant.ColorAr) ? matchedVariant.ColorAr : matchedVariant.Color ?? requestedColor;
-                        orderItem.Size = matchedVariant.Size ?? requestedSize;
-                    }
-                    else
-                    {
-                        searchedProduct.TotalStock = Math.Max(0, searchedProduct.TotalStock - reqItem.Quantity);
-                        searchedProduct.UpdatedAt = TimeHelper.GetEgyptTime();
-
-                        orderItem.ProductVariantId = null;
-                        orderItem.Color = requestedColor;
-                        orderItem.Size = requestedSize;
-                    }
-
-                    var now = TimeHelper.GetEgyptTime();
-                    var activeDiscount = await _db.ProductDiscounts
-                        .AsNoTracking()
-                        .Where(x => (x.ProductId == searchedProduct.Id || 
-                                     (searchedProduct.CategoryId != null && x.CategoryId == searchedProduct.CategoryId) || 
-                                     (searchedProduct.BrandId != null && x.BrandId == searchedProduct.BrandId) ||
-                                     (x.ProductId == null && x.CategoryId == null && x.BrandId == null)) 
-                                && x.IsActive && x.ValidFrom <= now && x.ValidTo >= now)
-                        .Where(x => x.ApplyTo == DiscountApplyTo.All || x.ApplyTo == DiscountApplyTo.Store)
-                        .OrderByDescending(x => x.ProductId != null ? 4 : (x.CategoryId != null ? 3 : (x.BrandId != null ? 2 : 1)))
-                        .FirstOrDefaultAsync();
-
-                    decimal basePrice = searchedProduct.Price;
-                    decimal effectiveDiscountPrice = (searchedProduct.DiscountPrice.HasValue && searchedProduct.DiscountPrice.Value > 0 && searchedProduct.DiscountPrice.Value < basePrice)
-                                                      ? searchedProduct.DiscountPrice.Value 
-                                                      : basePrice;
-
-                    if (activeDiscount != null)
-                    {
-                        if (activeDiscount.DiscountType == DiscountType.Percentage && activeDiscount.DiscountValue > 0)
-                        {
-                            decimal calculatedDisc = basePrice * (1 - activeDiscount.DiscountValue / 100m);
-                            if (calculatedDisc < effectiveDiscountPrice) effectiveDiscountPrice = calculatedDisc;
-                        }
-                        else if (activeDiscount.DiscountType == DiscountType.FixedAmount && activeDiscount.DiscountValue > 0)
-                        {
-                            decimal calculatedDisc = Math.Max(0, basePrice - activeDiscount.DiscountValue);
-                            if (calculatedDisc < effectiveDiscountPrice) effectiveDiscountPrice = calculatedDisc;
-                        }
-                    }
-
-                    decimal variantAdj = matchedVariant?.PriceAdjustment ?? 0;
-                    decimal origUnit = basePrice + variantAdj;
-                    decimal finalUnit = effectiveDiscountPrice + variantAdj;
-
-                    orderItem.OriginalUnitPrice = origUnit;
-                    orderItem.UnitPrice = finalUnit;
-                    orderItem.DiscountAmount = Math.Max(0, (origUnit - finalUnit) * reqItem.Quantity);
-                    orderItem.TotalPrice = finalUnit * reqItem.Quantity;
-
-                    if (orderItem.HasTax && orderItem.VatRateApplied.HasValue && orderItem.VatRateApplied.Value > 0)
-                    {
-                        orderItem.ItemVatAmount = (orderItem.TotalPrice * orderItem.VatRateApplied.Value) / 100m;
-                    }
+                    orderItem.ItemVatAmount = Math.Round((orderItem.TotalPrice * orderItem.VatRateApplied.Value) / 100m, 2);
                 }
             }
-        }
 
-        // 🔄 Recalculate order financial totals accurately including discounts and VAT
-        if (req.Order != null)
-        {
             decimal subTotal = req.Order.Items.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
             decimal itemDiscounts = req.Order.Items.Sum(i => i.DiscountAmount);
             decimal totalVat = req.Order.Items.Sum(i => i.ItemVatAmount);
 
-            // 🎯 Fix: Assign product offer discounts to TemporalDiscount, preserving original Coupon DiscountAmount
             req.Order.SubTotal = subTotal;
-            req.Order.TemporalDiscount = itemDiscounts; // خصم عروض المنتجات الفعلي
+            req.Order.TemporalDiscount = itemDiscounts;
             req.Order.TotalVatAmount = totalVat;
             req.Order.TotalAmount = Math.Max(0, subTotal - req.Order.DiscountAmount - req.Order.TemporalDiscount + req.Order.DeliveryFee + totalVat);
-            req.Order.AdminNotes = (req.Order.AdminNotes ?? "") + $" | [تم تنفيذ الاستبدال وحفظ الصنف الجديد #{req.Id}]";
-            req.Order.UpdatedAt = TimeHelper.GetEgyptTime();
+            req.Order.AdminNotes = (req.Order.AdminNotes ?? "") + $" | [تم تنفيذ الاستبدال قبل الشحن #{req.Id}]";
+            req.Order.UpdatedAt = now;
+
+            req.ExchangeMode = "InPlace";
+            req.PriceDifference = newVal - oldVal;
+            req.ExchangeShippingFee = 0;
+            req.Status = ReturnExchangeStatus.Completed;
+            req.AdminNotes = $"[استبدال قبل الشحن — تم تحديث الصنف بالفاتورة والمخزن مباشرة بتاريخ {now:yyyy-MM-dd HH:mm}]" + (!string.IsNullOrWhiteSpace(dto?.AdminNotes) ? $" | {dto.AdminNotes}" : "");
+
+            await _db.SaveChangesAsync();
+
+            if (_accounting != null)
+            {
+                try { await _accounting.PostSalesOrderAsync(req.Order); }
+                catch (Exception ex) { _logger.LogError(ex, "Failed to sync sales journal entry for order #{OrderNumber}", req.Order.OrderNumber); }
+            }
+
+            await SendExchangeApprovedNotificationsAsync(req, $"تمت الموافقة على طلب الاستبدال للفاتورة #{req.Order.OrderNumber} وتحديث الفاتورة بنجاح.");
+
+            return Ok(new
+            {
+                message = "تمت الموافقة على الاستبدال وتحديث الفاتورة والمخزن بنجاح 🌟",
+                exchangeMode = req.ExchangeMode,
+                priceDifference = req.PriceDifference
+            });
         }
 
-        req.Status = ReturnExchangeStatus.Completed;
-        req.AdminNotes = $"[تمت الموافقة على الاستبدال وتحديث الصنف بالفاتورة والمخزن بتاريخ {TimeHelper.GetEgyptTime():yyyy-MM-dd HH:mm}]";
-
-        await _db.SaveChangesAsync();
-
-        // 🏦 🔄 SYNC & RE-POST SALES JOURNAL ENTRY IN ACCOUNTING SYSTEM
-        if (req.Order != null && _accounting != null)
+        // =========================================================================
+        // PATH 2: OUT FOR DELIVERY (خرج للتوصيل والعميل لم يستلم وطلب استبدال)
+        // تحويل الأوردر الأصلي لمرتجع لدى الشحن + إنشاء أوردر بديل جديد Pending
+        // =========================================================================
+        if (isOutForDelivery)
         {
-            try
+            string newOrderNumber = await GenerateExchangeOrderNumberAsync(req.Order.OrderNumber);
+            decimal failedDeliveryFee = dto?.ChargeFailedDeliveryShipping == true ? req.Order.DeliveryFee : 0m;
+            decimal newDeliveryFee = (dto?.CustomExchangeShippingFee ?? req.Order.DeliveryFee) + failedDeliveryFee;
+
+            var replacementLookup = req.Items.ToDictionary(i => i.OrderItemId, i => i);
+            var newOrderItems = new List<OrderItem>();
+            decimal oldExchangedValue = 0m;
+            decimal newExchangedValue = 0m;
+
+            foreach (var origItem in req.Order.Items)
             {
-                await _accounting.PostSalesOrderAsync(req.Order);
+                if (replacementLookup.TryGetValue(origItem.Id, out var reqItem))
+                {
+                    var resolved = await ResolveReplacementProductAsync(reqItem, origItem);
+                    if (resolved != null)
+                    {
+                        oldExchangedValue += origItem.UnitPrice * reqItem.Quantity;
+                        newExchangedValue += resolved.FinalUnitPrice * reqItem.Quantity;
+
+                        decimal lineTotal = resolved.FinalUnitPrice * reqItem.Quantity;
+                        decimal lineDisc = Math.Max(0, (resolved.OriginalUnitPrice - resolved.FinalUnitPrice) * reqItem.Quantity);
+                        decimal lineVat = (resolved.Product.HasTax && resolved.Product.VatRate.HasValue && resolved.Product.VatRate.Value > 0)
+                            ? Math.Round((lineTotal * resolved.Product.VatRate.Value) / 100m, 2)
+                            : 0m;
+
+                        newOrderItems.Add(new OrderItem
+                        {
+                            ProductId = resolved.Product.Id,
+                            ProductVariantId = resolved.Variant?.Id,
+                            ProductNameAr = resolved.Product.NameAr,
+                            ProductNameEn = !string.IsNullOrEmpty(resolved.Product.NameEn) ? resolved.Product.NameEn : resolved.Product.NameAr,
+                            SKU = resolved.Product.SKU,
+                            Color = resolved.Color,
+                            Size = resolved.Size,
+                            Quantity = reqItem.Quantity,
+                            OriginalUnitPrice = resolved.OriginalUnitPrice,
+                            UnitPrice = resolved.FinalUnitPrice,
+                            DiscountAmount = lineDisc,
+                            TotalPrice = lineTotal,
+                            HasTax = resolved.Product.HasTax,
+                            VatRateApplied = resolved.Product.VatRate,
+                            ItemVatAmount = lineVat,
+                            CreatedAt = now
+                        });
+
+                        // If only part of the quantity was exchanged, keep the remaining qty of the original item on the new order
+                        int remainingOrigQty = origItem.Quantity - reqItem.Quantity;
+                        if (remainingOrigQty > 0)
+                        {
+                            newOrderItems.Add(CloneOrderItemForNewOrder(origItem, remainingOrigQty, now));
+                        }
+                        continue;
+                    }
+                }
+
+                // Non-exchanged item from the same unreceived order -> include in the new replacement order
+                newOrderItems.Add(CloneOrderItemForNewOrder(origItem, origItem.Quantity, now));
             }
-            catch (Exception ex)
+
+            decimal newSubTotal = newOrderItems.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
+            decimal newItemDiscounts = newOrderItems.Sum(i => i.DiscountAmount);
+            decimal newTotalVat = newOrderItems.Sum(i => i.ItemVatAmount);
+            decimal newTotalAmount = Math.Max(0, newSubTotal + newDeliveryFee - req.Order.DiscountAmount - newItemDiscounts - req.Order.LoyaltyDiscountAmount - req.Order.PrepaidDiscount);
+            decimal transferredPaid = Math.Min(req.Order.PaidAmount, newTotalAmount);
+
+            var replacementOrder = new Order
             {
-                _logger.LogError(ex, "Failed to sync sales journal entry for order #{OrderNumber}", req.Order.OrderNumber);
+                OrderNumber = newOrderNumber,
+                CustomerId = req.Order.CustomerId,
+                Status = OrderStatus.Pending,
+                FulfillmentType = req.Order.FulfillmentType,
+                PaymentMethod = transferredPaid >= newTotalAmount ? req.Order.PaymentMethod : PaymentMethod.Cash,
+                PaymentStatus = transferredPaid >= newTotalAmount ? PaymentStatus.Paid : (transferredPaid > 0 ? PaymentStatus.PartiallyPaid : PaymentStatus.Pending),
+                Source = req.Order.Source,
+                DeliveryAddressId = req.Order.DeliveryAddressId,
+                DeliveryFee = newDeliveryFee,
+                DeliveryNotes = req.Order.DeliveryNotes,
+                CustomerNotes = req.Order.CustomerNotes,
+                SubTotal = newSubTotal,
+                DiscountAmount = req.Order.DiscountAmount,
+                CouponCode = req.Order.CouponCode,
+                TemporalDiscount = newItemDiscounts,
+                LoyaltyDiscountAmount = req.Order.LoyaltyDiscountAmount,
+                PrepaidDiscount = req.Order.PrepaidDiscount,
+                TotalVatAmount = newTotalVat,
+                TotalAmount = newTotalAmount,
+                PaidAmount = transferredPaid,
+                BranchId = req.Order.BranchId,
+                WarehouseId = targetWarehouseId,
+                SalesPersonId = req.Order.SalesPersonId,
+                ParentOrderId = req.Order.Id,
+                ParentOrderNumber = req.Order.OrderNumber,
+                IsExchangeOrder = false, // شحنة SEND عادية لأن الشحنة القديمة مع بوسطة بالفعل (RTO)
+                AdminNotes = $"[أوردر بديل عن شحنة قيد التوصيل #{req.Order.OrderNumber} - طلب استبدال #{req.Id}]" + (transferredPaid > 0 ? $" | تم تحويل مبلغ مدفوع مسبقاً {transferredPaid:N2} ج.م" : ""),
+                CreatedAt = now,
+                UpdatedAt = now,
+                Items = newOrderItems
+            };
+
+            replacementOrder.StatusHistory.Add(new OrderStatusHistory
+            {
+                Status = OrderStatus.Pending,
+                Note = $"تم إنشاء أوردر بديل تلقائياً لطلب الاستبدال #{req.Id} (الأصل #{req.Order.OrderNumber} مرتجع لدى الشحن)",
+                ChangedByUserId = userId,
+                ChangedByName = userName,
+                CreatedAt = now
+            });
+
+            _db.Orders.Add(replacementOrder);
+
+            // Deduct stock for the new replacement order items (OLD items are NOT restocked until warehouse receives RTO!)
+            foreach (var ni in newOrderItems)
+            {
+                if (_inventory != null)
+                {
+                    var prodCost = ni.ProductId.HasValue ? ((await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == ni.ProductId.Value))?.CostPrice ?? 0) : 0;
+                    await _inventory.LogMovementAsync(
+                        InventoryMovementType.Sale,
+                        -ni.Quantity,
+                        ni.ProductId,
+                        ni.ProductVariantId,
+                        newOrderNumber,
+                        $"صرف أصناف أوردر استبدال #{newOrderNumber} (بدلاً من #{req.Order.OrderNumber})",
+                        userId,
+                        prodCost,
+                        replacementOrder.Source,
+                        autoSave: false,
+                        warehouseId: targetWarehouseId
+                    );
+                }
+                if (replacementOrder.Source == OrderSource.Website && ni.ProductVariantId.HasValue)
+                {
+                    var v = await _db.ProductVariants.FindAsync(ni.ProductVariantId.Value);
+                    if (v?.MaxOnlineStock != null) v.MaxOnlineStock = Math.Max(0, v.MaxOnlineStock.Value - ni.Quantity);
+                }
             }
+
+            // Move original order to ReturnInShipping (awaiting physical return from courier)
+            if (req.Order.Status != OrderStatus.ReturnInShipping)
+            {
+                req.Order.Status = OrderStatus.ReturnInShipping;
+                req.Order.UpdatedAt = now;
+                req.Order.AdminNotes = (req.Order.AdminNotes ?? "") + $" | [تحويل لمرتجع شحن لإنشاء أوردر بديل #{newOrderNumber} - طلب #{req.Id}]";
+                req.Order.StatusHistory.Add(new OrderStatusHistory
+                {
+                    OrderId = req.Order.Id,
+                    Status = OrderStatus.ReturnInShipping,
+                    Note = $"تم طلب استبدال أثناء التوصيل (#{req.Id}) — الشحنة الأصلية مرتجع لدى الشحن، وتم إنشاء الأوردر البديل #{newOrderNumber}",
+                    ChangedByUserId = userId,
+                    ChangedByName = userName,
+                    CreatedAt = now
+                });
+            }
+
+            await _db.SaveChangesAsync();
+
+            req.ExchangeMode = "OutForDeliverySplit";
+            req.ExchangeOrderId = replacementOrder.Id;
+            req.ExchangeOrderNumber = replacementOrder.OrderNumber;
+            req.PriceDifference = newExchangedValue - oldExchangedValue;
+            req.ExchangeShippingFee = newDeliveryFee;
+            req.Status = ReturnExchangeStatus.Approved; // بانتظار وصول الشحنة القديمة للمخزن
+            req.AdminNotes = $"[استبدال أثناء التوصيل — تم تحويل #{req.Order.OrderNumber} لمرتجع شحن وإنشاء أوردر بديل #{replacementOrder.OrderNumber} بحالة قيد الانتظار بتاريخ {now:yyyy-MM-dd HH:mm}]" + (!string.IsNullOrWhiteSpace(dto?.AdminNotes) ? $" | {dto.AdminNotes}" : "");
+
+            await _db.SaveChangesAsync();
+
+            if (_accounting != null)
+            {
+                try { await _accounting.PostSalesOrderAsync(replacementOrder); }
+                catch (Exception ex) { _logger.LogError(ex, "Failed to post sales entry for replacement order #{OrderNumber}", replacementOrder.OrderNumber); }
+            }
+
+            await SendExchangeApprovedNotificationsAsync(req, $"تم قبول طلب الاستبدال وإنشاء طلبك البديل رقم #{replacementOrder.OrderNumber} وسيتم التواصل معك لتأكيد الشحن.");
+
+            return Ok(new
+            {
+                message = $"تم تحويل الطلب الأصلي #{req.Order.OrderNumber} إلى (مرتجع لدى الشحن) وإنشاء الأوردر البديل #{replacementOrder.OrderNumber} بحالة قيد الانتظار بنجاح 🚚",
+                exchangeMode = req.ExchangeMode,
+                exchangeOrderId = replacementOrder.Id,
+                exchangeOrderNumber = replacementOrder.OrderNumber,
+                priceDifference = req.PriceDifference,
+                exchangeShippingFee = req.ExchangeShippingFee
+            });
         }
 
+        // =========================================================================
+        // PATH 3: DELIVERED (العميل استلم الطلب فعلاً ثم طلب استبدال)
+        // الإبقاء على الأوردر الأصلي Delivered + إنشاء أوردر استبدال بوسطة (type: 30) بفرق السعر + الشحن
+        // =========================================================================
+        {
+            string exchangeOrderNumber = await GenerateExchangeOrderNumberAsync(req.Order.OrderNumber);
+
+            bool isDefectOrWrong = req.Reason?.Contains("عيب تصنيع") == true ||
+                                   req.Reason?.Contains("صنف خطأ") == true ||
+                                   req.Reason?.Contains("Manufacturing", StringComparison.OrdinalIgnoreCase) == true ||
+                                   req.Reason?.Contains("Wrong Item", StringComparison.OrdinalIgnoreCase) == true;
+
+            bool chargeShipping = dto?.ChargeExchangeShipping ?? !isDefectOrWrong;
+            decimal exchangeShippingFee = chargeShipping ? (dto?.CustomExchangeShippingFee ?? req.Order.DeliveryFee) : 0m;
+
+            var exchangeItems = new List<OrderItem>();
+            var oldItemsDescParts = new List<string>();
+            decimal oldItemsValue = 0m;
+            decimal newItemsValue = 0m;
+
+            foreach (var reqItem in req.Items)
+            {
+                var orderItem = reqItem.OrderItem;
+                if (orderItem == null) continue;
+
+                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem);
+                if (resolved == null) continue;
+
+                oldItemsValue += orderItem.UnitPrice * reqItem.Quantity;
+                newItemsValue += resolved.FinalUnitPrice * reqItem.Quantity;
+
+                string oldMeta = string.Join(" / ", new[] { orderItem.Color, orderItem.Size }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                oldItemsDescParts.Add($"{reqItem.Quantity}x {orderItem.ProductNameAr}" + (!string.IsNullOrEmpty(oldMeta) ? $" ({oldMeta})" : ""));
+
+                decimal lineTotal = resolved.FinalUnitPrice * reqItem.Quantity;
+                decimal lineDisc = Math.Max(0, (resolved.OriginalUnitPrice - resolved.FinalUnitPrice) * reqItem.Quantity);
+                decimal lineVat = (resolved.Product.HasTax && resolved.Product.VatRate.HasValue && resolved.Product.VatRate.Value > 0)
+                    ? Math.Round((lineTotal * resolved.Product.VatRate.Value) / 100m, 2)
+                    : 0m;
+
+                exchangeItems.Add(new OrderItem
+                {
+                    ProductId = resolved.Product.Id,
+                    ProductVariantId = resolved.Variant?.Id,
+                    ProductNameAr = resolved.Product.NameAr,
+                    ProductNameEn = !string.IsNullOrEmpty(resolved.Product.NameEn) ? resolved.Product.NameEn : resolved.Product.NameAr,
+                    SKU = resolved.Product.SKU,
+                    Color = resolved.Color,
+                    Size = resolved.Size,
+                    Quantity = reqItem.Quantity,
+                    OriginalUnitPrice = resolved.OriginalUnitPrice,
+                    UnitPrice = resolved.FinalUnitPrice,
+                    DiscountAmount = lineDisc,
+                    TotalPrice = lineTotal,
+                    HasTax = resolved.Product.HasTax,
+                    VatRateApplied = resolved.Product.VatRate,
+                    ItemVatAmount = lineVat,
+                    CreatedAt = now
+                });
+            }
+
+            if (!exchangeItems.Any())
+            {
+                return BadRequest("تعذر تحديد الأصناف البديلة لطلب الاستبدال.");
+            }
+
+            decimal priceDiff = newItemsValue - oldItemsValue;
+            decimal exSubTotal = exchangeItems.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
+            decimal exItemDiscounts = exchangeItems.Sum(i => i.DiscountAmount);
+            decimal exTotalVat = exchangeItems.Sum(i => i.ItemVatAmount);
+            decimal exTotalAmount = Math.Max(0, exSubTotal - exItemDiscounts + exchangeShippingFee + exTotalVat);
+
+            // Credit the old item's value as PaidAmount so RemainingAmount == COD to collect (PriceDiff + ExchangeShipping)
+            decimal creditFromOldItem = Math.Min(oldItemsValue, exTotalAmount);
+            decimal codToCollect = Math.Max(0, exTotalAmount - creditFromOldItem);
+            decimal excessCustomerCredit = Math.Max(0, oldItemsValue - exTotalAmount);
+
+            string returnDesc = "استلام من العميل: " + string.Join(" + ", oldItemsDescParts);
+
+            var exchangeOrder = new Order
+            {
+                OrderNumber = exchangeOrderNumber,
+                CustomerId = req.Order.CustomerId,
+                Status = OrderStatus.Confirmed,
+                FulfillmentType = req.Order.FulfillmentType,
+                PaymentMethod = codToCollect > 0 ? PaymentMethod.Cash : PaymentMethod.CustomerBalance,
+                PaymentStatus = codToCollect <= 0 ? PaymentStatus.Paid : PaymentStatus.PartiallyPaid,
+                Source = req.Order.Source,
+                DeliveryAddressId = req.Order.DeliveryAddressId,
+                DeliveryFee = exchangeShippingFee,
+                DeliveryNotes = $"شحنة استبدال للأوردر #{req.Order.OrderNumber} | {returnDesc}",
+                CustomerNotes = req.Order.CustomerNotes,
+                SubTotal = exSubTotal,
+                DiscountAmount = 0,
+                TemporalDiscount = exItemDiscounts,
+                TotalVatAmount = exTotalVat,
+                TotalAmount = exTotalAmount,
+                PaidAmount = creditFromOldItem,
+                BranchId = req.Order.BranchId,
+                WarehouseId = targetWarehouseId,
+                SalesPersonId = req.Order.SalesPersonId,
+                ParentOrderId = req.Order.Id,
+                ParentOrderNumber = req.Order.OrderNumber,
+                IsExchangeOrder = true, // شحنة استبدال بوسطة (type: 30)
+                ExchangeReturnDescription = returnDesc,
+                AdminNotes = $"[أوردر استبدال بوسطة للأصل #{req.Order.OrderNumber} - طلب #{req.Id} | فرق السعر: {priceDiff:N2} | شحن الاستبدال: {exchangeShippingFee:N2} | تحصيل COD: {codToCollect:N2}]" +
+                             (excessCustomerCredit > 0 ? $" | [رصيد متبقي لصالح العميل: {excessCustomerCredit:N2} ج.م]" : ""),
+                CreatedAt = now,
+                UpdatedAt = now,
+                Items = exchangeItems
+            };
+
+            exchangeOrder.StatusHistory.Add(new OrderStatusHistory
+            {
+                Status = OrderStatus.Confirmed,
+                Note = $"تم إنشاء أوردر استبدال (Bosta Exchange) لطلب الاستبدال #{req.Id} عن الفاتورة #{req.Order.OrderNumber}",
+                ChangedByUserId = userId,
+                ChangedByName = userName,
+                CreatedAt = now
+            });
+
+            _db.Orders.Add(exchangeOrder);
+
+            // Deduct ONLY the new replacement items (OLD items are NOT restocked until received at warehouse!)
+            foreach (var ei in exchangeItems)
+            {
+                if (_inventory != null)
+                {
+                    var prodCost = ei.ProductId.HasValue ? ((await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == ei.ProductId.Value))?.CostPrice ?? 0) : 0;
+                    await _inventory.LogMovementAsync(
+                        InventoryMovementType.Sale,
+                        -ei.Quantity,
+                        ei.ProductId,
+                        ei.ProductVariantId,
+                        exchangeOrderNumber,
+                        $"صرف بديل استبدال #{exchangeOrderNumber} (عن #{req.Order.OrderNumber})",
+                        userId,
+                        prodCost,
+                        exchangeOrder.Source,
+                        autoSave: false,
+                        warehouseId: targetWarehouseId
+                    );
+                }
+                if (exchangeOrder.Source == OrderSource.Website && ei.ProductVariantId.HasValue)
+                {
+                    var v = await _db.ProductVariants.FindAsync(ei.ProductVariantId.Value);
+                    if (v?.MaxOnlineStock != null) v.MaxOnlineStock = Math.Max(0, v.MaxOnlineStock.Value - ei.Quantity);
+                }
+            }
+
+            // Log timeline note on original Delivered order without altering its status or financial totals
+            req.Order.AdminNotes = (req.Order.AdminNotes ?? "") + $" | [تم إنشاء أوردر استبدال #{exchangeOrderNumber} لطلب #{req.Id}]";
+            req.Order.UpdatedAt = now;
+
+            await _db.SaveChangesAsync();
+
+            req.ExchangeMode = "DeliveredExchange";
+            req.ExchangeOrderId = exchangeOrder.Id;
+            req.ExchangeOrderNumber = exchangeOrder.OrderNumber;
+            req.PriceDifference = priceDiff;
+            req.ExchangeShippingFee = exchangeShippingFee;
+            req.Status = ReturnExchangeStatus.Approved; // بانتظار استلام القطعة القديمة بالمخزن من المندوب
+            req.AdminNotes = $"[استبدال بعد التسليم — تم إنشاء أوردر استبدال بوسطة #{exchangeOrder.OrderNumber} (COD: {codToCollect:N2} ج.م) بتاريخ {now:yyyy-MM-dd HH:mm}. بانتظار وصول القطعة القديمة للمخزن]" + (!string.IsNullOrWhiteSpace(dto?.AdminNotes) ? $" | {dto.AdminNotes}" : "");
+
+            await _db.SaveChangesAsync();
+
+            if (_accounting != null)
+            {
+                try { await _accounting.PostSalesOrderAsync(exchangeOrder); }
+                catch (Exception ex) { _logger.LogError(ex, "Failed to post sales entry for exchange order #{OrderNumber}", exchangeOrder.OrderNumber); }
+            }
+
+            await SendExchangeApprovedNotificationsAsync(req, $"تمت الموافقة على طلب الاستبدال للفاتورة #{req.Order.OrderNumber} وتم تجهيز شحنة الاستبدال رقم #{exchangeOrder.OrderNumber}.");
+
+            return Ok(new
+            {
+                message = $"تم إنشاء أوردر استبدال بوسطة #{exchangeOrder.OrderNumber} بنجاح (المطلوب تحصيله COD: {codToCollect:N2} ج.م). سيتم إعادة القطعة القديمة للمخزن عند تأكيد وصولها 🔄",
+                exchangeMode = req.ExchangeMode,
+                exchangeOrderId = exchangeOrder.Id,
+                exchangeOrderNumber = exchangeOrder.OrderNumber,
+                priceDifference = req.PriceDifference,
+                exchangeShippingFee = req.ExchangeShippingFee,
+                codToCollect
+            });
+        }
+    }
+
+    private static OrderItem CloneOrderItemForNewOrder(OrderItem src, int qty, DateTime now)
+    {
+        decimal unitPrice = src.UnitPrice;
+        decimal origUnit = src.OriginalUnitPrice > 0 ? src.OriginalUnitPrice : src.UnitPrice;
+        decimal lineTotal = unitPrice * qty;
+        decimal lineDisc = Math.Max(0, (origUnit - unitPrice) * qty);
+        decimal lineVat = (src.HasTax && src.VatRateApplied.HasValue && src.VatRateApplied.Value > 0)
+            ? Math.Round((lineTotal * src.VatRateApplied.Value) / 100m, 2)
+            : 0m;
+
+        return new OrderItem
+        {
+            ProductId = src.ProductId,
+            ProductVariantId = src.ProductVariantId,
+            ProductNameAr = src.ProductNameAr,
+            ProductNameEn = src.ProductNameEn,
+            SKU = src.SKU,
+            Size = src.Size,
+            Color = src.Color,
+            Quantity = qty,
+            OriginalUnitPrice = origUnit,
+            UnitPrice = unitPrice,
+            DiscountAmount = lineDisc,
+            TotalPrice = lineTotal,
+            HasTax = src.HasTax,
+            VatRateApplied = src.VatRateApplied,
+            ItemVatAmount = lineVat,
+            CreatedAt = now
+        };
+    }
+
+    private async Task SendExchangeApprovedNotificationsAsync(ReturnExchangeRequest req, string arMessage)
+    {
         try
         {
             if (_notificationService != null)
             {
-                // جلب AppUserId الصحيح للعميل بدلاً من CustomerId (رقم DB)
                 var custForNotif = await _db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == req.CustomerId);
                 var custAppUserId = custForNotif?.AppUserId;
-
                 if (!string.IsNullOrEmpty(custAppUserId))
                 {
                     await _notificationService.SendAsync(
                         custAppUserId,
                         "تمت الموافقة على طلب الاستبدال 🎉",
                         "Exchange Request Approved",
-                        $"تمت الموافقة على طلب الاستبدال للفاتورة #{req.Order?.OrderNumber} وتحديث الفاتورة بنجاح.",
+                        arMessage,
                         $"Your exchange request for order #{req.Order?.OrderNumber} has been approved.",
                         "CustomerOrder",
-                        req.OrderId
+                        req.ExchangeOrderId ?? req.OrderId
                     );
                 }
             }
@@ -1056,8 +1514,6 @@ public class ReturnExchangeRequestsController : ControllerBase
             await _hubContext.Clients.All.SendAsync("DashboardUpdated", new { type = "OrderUpdated", id = req.OrderId });
         }
         catch { }
-
-        return Ok(new { message = "تمت الموافقة على الاستبدال وتحديث صنف الفاتورة والمخزن بنجاح 🌟" });
     }
 
     /// <summary>
@@ -1203,10 +1659,18 @@ public class ReturnExchangeRequestsController : ControllerBase
             return BadRequest("تم تأكيد استلام هذا الطلب بالمخزن مسبقاً.");
         }
 
-        req.Status = ReturnExchangeStatus.ReceivedAtWarehouse;
+        bool isExchangeReceipt = req.Type == ReturnExchangeType.Exchange;
+        bool isDeliveredExchange = isExchangeReceipt && string.Equals(req.ExchangeMode, "DeliveredExchange", StringComparison.OrdinalIgnoreCase);
+        bool isOutForDeliverySplit = isExchangeReceipt && string.Equals(req.ExchangeMode, "OutForDeliverySplit", StringComparison.OrdinalIgnoreCase);
+
+        req.Status = isExchangeReceipt ? ReturnExchangeStatus.Completed : ReturnExchangeStatus.ReceivedAtWarehouse;
         req.ReceivedAtWarehouseAt = TimeHelper.GetEgyptTime();
         req.RefundAccountId = dto.RefundAccountId;
         req.RefundShipping = dto.RefundShipping ?? false;
+        if (dto.IsDamaged)
+        {
+            req.AdminNotes = (req.AdminNotes ?? "") + " | [القطعة المستلمة تالفة]";
+        }
         if (!string.IsNullOrEmpty(dto.AdminNotes))
         {
             req.AdminNotes = (req.AdminNotes ?? "") + $" | {dto.AdminNotes}";
@@ -1215,77 +1679,97 @@ public class ReturnExchangeRequestsController : ControllerBase
         decimal totalRefundValue = 0;
         int totalRestockedQty = 0;
 
-        // 1. Restock items in inventory & update ReturnedQuantity + Log Movement
-        foreach (var reqItem in req.Items)
+        bool isDamagedFlag = dto.IsDamaged ||
+                             req.Reason?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true ||
+                             req.Reason?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true ||
+                             req.AdminNotes?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true ||
+                             req.AdminNotes?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true;
+
+        // Build list of (OrderItem, QtyToRestock):
+        // For OutForDeliverySplit, the ENTIRE unreceived original shipment returned from courier (RTO), so restock all unreturned items on the original order.
+        var itemsToRestock = new List<(OrderItem OrderItem, int RequestedQty)>();
+        if (isOutForDeliverySplit && req.Order != null)
         {
-            var orderItem = reqItem.OrderItem;
-            if (orderItem != null)
+            foreach (var oi in req.Order.Items)
             {
-                // 🛡️ DEDUPLICATION & STOCK INTEGRITY GUARD:
-                // Cap to remaining unreturned quantity to make duplicate restocks impossible
-                int remainingReturnable = Math.Max(0, orderItem.Quantity - orderItem.ReturnedQuantity);
-                if (remainingReturnable <= 0)
+                int rem = Math.Max(0, oi.Quantity - oi.ReturnedQuantity);
+                if (rem > 0) itemsToRestock.Add((oi, rem));
+            }
+        }
+        else
+        {
+            foreach (var reqItem in req.Items)
+            {
+                if (reqItem.OrderItem != null)
                 {
-                    _logger.LogWarning("Skip duplicate restock for OrderItem {OrderItemId} on Request {RequestId}. Already returned {Returned}/{Total}", 
-                        orderItem.Id, req.Id, orderItem.ReturnedQuantity, orderItem.Quantity);
-                    continue;
+                    itemsToRestock.Add((reqItem.OrderItem, reqItem.Quantity));
                 }
+            }
+        }
 
-                int qtyToRestock = Math.Min(reqItem.Quantity, remainingReturnable);
-                if (qtyToRestock <= 0) continue;
+        // 1. Restock items in inventory & update ReturnedQuantity + Log Movement
+        foreach (var (orderItem, requestedQty) in itemsToRestock)
+        {
+            // 🛡️ DEDUPLICATION & STOCK INTEGRITY GUARD:
+            // Cap to remaining unreturned quantity to make duplicate restocks impossible
+            int remainingReturnable = Math.Max(0, orderItem.Quantity - orderItem.ReturnedQuantity);
+            if (remainingReturnable <= 0)
+            {
+                _logger.LogWarning("Skip duplicate restock for OrderItem {OrderItemId} on Request {RequestId}. Already returned {Returned}/{Total}",
+                    orderItem.Id, req.Id, orderItem.ReturnedQuantity, orderItem.Quantity);
+                continue;
+            }
 
-                orderItem.ReturnedQuantity += qtyToRestock;
-                totalRefundValue += (orderItem.UnitPrice * qtyToRestock);
-                totalRestockedQty += qtyToRestock;
+            int qtyToRestock = Math.Min(requestedQty, remainingReturnable);
+            if (qtyToRestock <= 0) continue;
 
-                if (_inventory != null)
+            orderItem.ReturnedQuantity += qtyToRestock;
+            totalRefundValue += (orderItem.UnitPrice * qtyToRestock);
+            totalRestockedQty += qtyToRestock;
+
+            if (_inventory != null)
+            {
+                string movementNote = isExchangeReceipt
+                    ? $"استلام قطعة استبدال بالمخزن - طلب استبدال #{req.Id}"
+                    : $"مرتجع شحنة بالمخزن - طلب استرجاع #{req.Id}";
+
+                await _inventory.LogMovementAsync(
+                    InventoryMovementType.ReturnIn,
+                    qtyToRestock,
+                    orderItem.ProductId,
+                    orderItem.ProductVariantId,
+                    req.Order.OrderNumber,
+                    movementNote,
+                    User.FindFirstValue(ClaimTypes.NameIdentifier),
+                    0,
+                    req.Order.Source,
+                    false,
+                    true,
+                    true,
+                    warehouseId: req.Order.WarehouseId,
+                    isDamaged: isDamagedFlag
+                );
+            }
+            else
+            {
+                if (orderItem.ProductVariantId.HasValue)
                 {
-                    bool isDamaged = req.Reason?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true || 
-                                     req.Reason?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true ||
-                                     req.AdminNotes?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true ||
-                                     req.AdminNotes?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true;
-                    await _inventory.LogMovementAsync(
-                        InventoryMovementType.ReturnIn,
-                        qtyToRestock,
-                        orderItem.ProductId,
-                        orderItem.ProductVariantId,
-                        req.Order.OrderNumber,
-                        $"مرتجع شحنة بالمخزن - طلب استرجاع #{req.Id}",
-                        User.FindFirstValue(ClaimTypes.NameIdentifier),
-                        0,
-                        req.Order.Source,
-                        false,
-                        true,
-                        true,
-                        warehouseId: req.Order.WarehouseId,
-                        isDamaged: isDamaged
-                    );
+                    var variant = await _db.ProductVariants.FirstOrDefaultAsync(v => v.Id == orderItem.ProductVariantId.Value);
+                    if (variant != null) variant.StockQuantity += qtyToRestock;
                 }
-                else
+                else if (orderItem.ProductId.HasValue)
                 {
-                    if (orderItem.ProductVariantId.HasValue)
-                    {
-                        var variant = await _db.ProductVariants.FirstOrDefaultAsync(v => v.Id == orderItem.ProductVariantId.Value);
-                        if (variant != null) variant.StockQuantity += qtyToRestock;
-                    }
-                    else if (orderItem.ProductId.HasValue)
-                    {
-                        var product = await _db.Products.FirstOrDefaultAsync(p => p.Id == orderItem.ProductId.Value);
-                        if (product != null) product.TotalStock += qtyToRestock;
-                    }
+                    var product = await _db.Products.FirstOrDefaultAsync(p => p.Id == orderItem.ProductId.Value);
+                    if (product != null) product.TotalStock += qtyToRestock;
                 }
+            }
 
-                bool isReturnDamaged = req.Reason?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true ||
-                                       req.Reason?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true ||
-                                       req.AdminNotes?.Contains("تالف", StringComparison.OrdinalIgnoreCase) == true ||
-                                       req.AdminNotes?.Contains("damaged", StringComparison.OrdinalIgnoreCase) == true;
-                if (req.Order.Source == OrderSource.Website && !isReturnDamaged && orderItem.ProductVariantId.HasValue)
+            if (req.Order.Source == OrderSource.Website && !isDamagedFlag && orderItem.ProductVariantId.HasValue)
+            {
+                var quotaVar = await _db.ProductVariants.FirstOrDefaultAsync(v => v.Id == orderItem.ProductVariantId.Value);
+                if (quotaVar?.MaxOnlineStock != null)
                 {
-                    var quotaVar = await _db.ProductVariants.FirstOrDefaultAsync(v => v.Id == orderItem.ProductVariantId.Value);
-                    if (quotaVar?.MaxOnlineStock != null)
-                    {
-                        quotaVar.MaxOnlineStock += qtyToRestock;
-                    }
+                    quotaVar.MaxOnlineStock += qtyToRestock;
                 }
             }
         }
@@ -1384,21 +1868,37 @@ public class ReturnExchangeRequestsController : ControllerBase
             }
         }
 
-        // Always update parent order status & timestamp so it moves out of ReturnInShipping into Returned / PartiallyReturned
-        req.Order.Status = targetStatus;
-        req.Order.UpdatedAt = confirmNow;
-
-        req.Order.StatusHistory.Add(new OrderStatusHistory
+        // Always update parent order status & timestamp — EXCEPT for DeliveredExchange where original Delivered order stays Delivered
+        if (isDeliveredExchange)
         {
-            OrderId = req.OrderId,
-            Status = targetStatus,
-            Note = isFullReturn 
-                ? $"[مرتجع كامل]: تم تأكيد استلام الشحنة وإعادة الأصناف للمخزن (طلب استرجاع #{req.Id})" 
-                : $"[مرتجع جزئي]: تم تأكيد استلام المرتجع بالمخزن (طلب استرجاع #{req.Id})",
-            ChangedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "system",
-            ChangedByName = User.FindFirstValue(ClaimTypes.Name) ?? "System",
-            CreatedAt = confirmNow
-        });
+            req.Order.UpdatedAt = confirmNow;
+            req.Order.StatusHistory.Add(new OrderStatusHistory
+            {
+                OrderId = req.OrderId,
+                Status = req.Order.Status,
+                Note = $"[استبدال مكتمل]: تم استلام القطعة القديمة بالمخزن وإعادتها للمخزون (طلب استبدال #{req.Id} - أوردر بديل #{req.ExchangeOrderNumber})",
+                ChangedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "system",
+                ChangedByName = User.FindFirstValue(ClaimTypes.Name) ?? "System",
+                CreatedAt = confirmNow
+            });
+        }
+        else
+        {
+            req.Order.Status = targetStatus;
+            req.Order.UpdatedAt = confirmNow;
+
+            req.Order.StatusHistory.Add(new OrderStatusHistory
+            {
+                OrderId = req.OrderId,
+                Status = targetStatus,
+                Note = isFullReturn 
+                    ? $"[مرتجع كامل]: تم تأكيد استلام الشحنة وإعادة الأصناف للمخزن (طلب #{req.Id})" 
+                    : $"[مرتجع جزئي]: تم تأكيد استلام المرتجع بالمخزن (طلب #{req.Id})",
+                ChangedByUserId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "system",
+                ChangedByName = User.FindFirstValue(ClaimTypes.Name) ?? "System",
+                CreatedAt = confirmNow
+            });
+        }
 
         // 3. Generate Warehouse Receipt from Courier & Manual Refund Payment Entry
         try
@@ -1835,6 +2335,13 @@ public class ReturnExchangeRequestsController : ControllerBase
             ItemSummary = string.Join(" | ", itemSummaries),
             CreatedAt = r.CreatedAt,
             ReceivedAtWarehouseAt = r.ReceivedAtWarehouseAt,
+            OrderStatus = r.Order != null ? r.Order.Status.ToString() : null,
+            OrderDeliveryFee = r.Order?.DeliveryFee ?? 0,
+            ExchangeOrderId = r.ExchangeOrderId,
+            ExchangeOrderNumber = r.ExchangeOrderNumber,
+            ExchangeMode = r.ExchangeMode,
+            PriceDifference = r.PriceDifference,
+            ExchangeShippingFee = r.ExchangeShippingFee,
             Items = r.Items.Select(i => new ReturnExchangeRequestItemResponseDto
             {
                 Id = i.Id,

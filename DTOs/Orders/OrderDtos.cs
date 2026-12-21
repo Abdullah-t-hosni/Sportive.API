@@ -285,7 +285,11 @@ public record OrderDetailDto(
     decimal LoyaltyPointsEarned = 0,
     decimal CustomerLoyaltyBalance = 0,
     decimal PrepaidDiscount = 0,
-    string? CustomerSecondaryPhone = null
+    string? CustomerSecondaryPhone = null,
+    int? ParentOrderId = null,
+    string? ParentOrderNumber = null,
+    bool IsExchangeOrder = false,
+    string? ExchangeReturnDescription = null
 );
 
 public record UpdateBostaShipmentDto(

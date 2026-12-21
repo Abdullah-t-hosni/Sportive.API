@@ -450,7 +450,11 @@ public class OrderService : IOrderService
             o.LoyaltyPointsEarned,
             o.Customer?.LoyaltyPointsBalance ?? 0,
             o.PrepaidDiscount,
-            o.Customer?.SecondaryPhone
+            o.Customer?.SecondaryPhone,
+            o.ParentOrderId,
+            o.ParentOrderNumber,
+            o.IsExchangeOrder,
+            o.ExchangeReturnDescription
         );
     }
 
