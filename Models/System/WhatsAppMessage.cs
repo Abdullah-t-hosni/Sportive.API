@@ -21,6 +21,8 @@ public class WhatsAppMessage
 
     public bool IsRead { get; set; } = false;
 
+    public int? Ack { get; set; }
+
     public long Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     [MaxLength(2000)]

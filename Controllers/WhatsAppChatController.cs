@@ -1367,6 +1367,7 @@ public class WhatsAppChatController : ControllerBase
                 id = m.Id.ToString(),
                 fromMe = m.FromMe,
                 isRead = m.IsRead,
+                ack = m.Ack,
                 text = m.Text,
                 timestamp = m.Timestamp,
                 pushName = m.CustomerName ?? (m.FromMe ? "Store" : "Customer"),

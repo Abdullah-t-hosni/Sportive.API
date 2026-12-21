@@ -45,7 +45,8 @@ public static class WhatsAppSecretHelper
                 ("ExternalMessageId", "VARCHAR(120) NULL"),
                 ("QuotedExternalId", "VARCHAR(120) NULL"),
                 ("QuotedText", "VARCHAR(500) NULL"),
-                ("QuotedSender", "VARCHAR(150) NULL")
+                ("QuotedSender", "VARCHAR(150) NULL"),
+                ("Ack", "INT NULL")
             })
             {
                 using var checkCmd = conn.CreateCommand();

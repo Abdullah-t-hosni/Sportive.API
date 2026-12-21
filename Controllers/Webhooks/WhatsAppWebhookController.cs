@@ -486,6 +486,54 @@ public class WhatsAppWebhookController : ControllerBase
         public string? Message { get; set; }
     }
 
+    [HttpPost("ack")]
+    [AllowAnonymous]
+    public async Task<IActionResult> ReceiveMessageAck([FromBody] JsonElement payload)
+    {
+        if (!WhatsAppSecretHelper.HasValidGatewaySecret(Request, _config, payload) &&
+            !await WhatsAppSecretHelper.IsAuthorizedStaffAsync(
+                HttpContext,
+                ModuleKeys.OnlineWhatsapp,
+                ModuleKeys.OnlineOrders,
+                ModuleKeys.Orders))
+        {
+            return Unauthorized(new { status = "error", message = "Unauthorized webhook payload" });
+        }
+
+        string? externalId = GetPropCaseInsensitive(payload, "externalId", "external_id", "waMessageId", "messageId", "id");
+        int? ack = null;
+        if (payload.TryGetProperty("ack", out var ackEl) && ackEl.ValueKind == JsonValueKind.Number)
+            ack = ackEl.GetInt32();
+        else if (payload.TryGetProperty("Ack", out var ackEl2) && ackEl2.ValueKind == JsonValueKind.Number)
+            ack = ackEl2.GetInt32();
+
+        if (string.IsNullOrWhiteSpace(externalId) || !ack.HasValue)
+            return BadRequest(new { status = "error", message = "externalId and ack are required" });
+
+        await WhatsAppSecretHelper.EnsureWhatsAppMessageQuoteColumnsAsync(_db);
+
+        var msg = await _db.WhatsAppMessages.FirstOrDefaultAsync(m => m.ExternalMessageId == externalId);
+        if (msg != null)
+        {
+            if (!msg.Ack.HasValue || ack.Value > msg.Ack.Value)
+            {
+                msg.Ack = ack.Value;
+                await _db.SaveChangesAsync();
+            }
+
+            var (cleanPhone, _, _) = WhatsAppSecretHelper.NormalizeEgyptianPhoneVariants(msg.Phone);
+            await _hubContext.Clients.Group($"{GetPrefix()}_Admin").SendAsync("WhatsAppMessageAck", new
+            {
+                id = msg.Id.ToString(),
+                externalMessageId = msg.ExternalMessageId,
+                phone = cleanPhone,
+                ack = msg.Ack
+            });
+        }
+
+        return Ok(new { status = "ok", updated = msg != null });
+    }
+
     private async Task<string?> TryPersistGatewayMediaToCloudinaryAsync(string? candidateUrl, string? mediaType, string? fileName)
     {
         var (_, _, cloudUrl) = await WhatsAppSecretHelper.PersistGatewayMediaToCloudinaryAsync(
