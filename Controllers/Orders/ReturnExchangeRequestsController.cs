@@ -1069,8 +1069,10 @@ public class ReturnExchangeRequestsController : ControllerBase
         var req = await _db.ReturnExchangeRequests
             .Include(r => r.Order)
                 .ThenInclude(o => o.Items)
+                    .ThenInclude(oi => oi.Product)
             .Include(r => r.Items)
                 .ThenInclude(i => i.OrderItem)
+                    .ThenInclude(oi => oi!.Product)
             .FirstOrDefaultAsync(r => r.Id == requestId);
             
         if (req == null) return NotFound("الطلب غير موجود.");
@@ -1189,8 +1191,10 @@ public class ReturnExchangeRequestsController : ControllerBase
         var req = await _db.ReturnExchangeRequests
             .Include(r => r.Order)
                 .ThenInclude(o => o.Items)
+                    .ThenInclude(oi => oi.Product)
             .Include(r => r.Items)
                 .ThenInclude(i => i.OrderItem)
+                    .ThenInclude(oi => oi!.Product)
             .FirstOrDefaultAsync(r => r.Id == requestId);
 
         if (req == null) return NotFound("الطلب غير موجود.");
@@ -1429,7 +1433,11 @@ public class ReturnExchangeRequestsController : ControllerBase
 
                 if (isReturnedFromCourier)
                 {
-                    await _accounting.PostWarehouseReceiptFromCourierAsync(req.Order, req.Id);
+                    await _accounting.PostWarehouseReceiptFromCourierAsync(
+                        req.Order,
+                        req.Id,
+                        isFullReturn ? null : returnedOrderItemsForAccounting
+                    );
                 }
 
                 // 🛡️ ENSURE SALES RETURN ACCOUNTING: Post Sales Return entry if not already posted in ApproveRequest
@@ -1634,8 +1642,10 @@ public class ReturnExchangeRequestsController : ControllerBase
         var req = await _db.ReturnExchangeRequests
             .Include(r => r.Order)
                 .ThenInclude(o => o.Items)
+                    .ThenInclude(oi => oi.Product)
             .Include(r => r.Items)
                 .ThenInclude(i => i.OrderItem)
+                    .ThenInclude(oi => oi!.Product)
             .FirstOrDefaultAsync(r => r.Id == requestId);
 
         if (req == null) return NotFound("طلب المرتجع غير موجود.");

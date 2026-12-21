@@ -312,8 +312,10 @@ public class SalesAccountingService
             if (diff < 0)
             {
                 // Debits are less than Credits: route any unallocated order discount/rounding difference to Sales Discount debit
+                // Skip the free-shipping coverage line so it always matches the shipping revenue line cleanly
                 decimal missingDebit = Math.Abs(diff);
-                var discLineIdx = lines.FindIndex(l => l.code == salesDiscAcct);
+                string freeShipDesc = _t.Get("Accounting.FreeShippingDiscountDesc", order.OrderNumber);
+                var discLineIdx = lines.FindIndex(l => l.code == salesDiscAcct && l.desc != freeShipDesc);
                 if (discLineIdx != -1)
                 {
                     var target = lines[discLineIdx];
@@ -553,6 +555,26 @@ public class SalesAccountingService
         decimal totalNetReturn  = 0;
         decimal totalVatReturn  = 0;
         decimal totalCostReturn = 0;
+
+        // Ensure Product navigation (for CostPrice) is loaded for all returned items so COGS/Inventory reversal is never skipped
+        var missingProductIds = returnedItems
+            .Where(i => i.Product == null && i.ProductId.HasValue)
+            .Select(i => i.ProductId!.Value)
+            .Distinct()
+            .ToList();
+        if (missingProductIds.Any())
+        {
+            var productsMap = await _db.Products.AsNoTracking()
+                .Where(p => missingProductIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id);
+            foreach (var item in returnedItems)
+            {
+                if (item.Product == null && item.ProductId.HasValue && productsMap.TryGetValue(item.ProductId.Value, out var prod))
+                {
+                    item.Product = prod;
+                }
+            }
+        }
 
         foreach (var item in returnedItems)
         {
@@ -1032,34 +1054,40 @@ public class SalesAccountingService
             order.OrderNumber, amountToCollect, company.NameAr);
     }
 
-    public async Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId)
+    public async Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId, List<OrderItem>? returnedItems = null)
     {
-        // ── 1. تأكد من تحميل العناصر والمنتجات ──
-        if (order.Items == null || !order.Items.Any())
-            try { await _db.Entry(order).Collection(o => o.Items).LoadAsync(); } catch { }
+        // ── 1. تحديد الأصناف المرتجعة وتحميل المنتجات لحساب التكلفة بدقة ──
+        List<OrderItem> itemsToTransfer;
+        if (returnedItems != null && returnedItems.Any())
+        {
+            itemsToTransfer = returnedItems;
+        }
+        else
+        {
+            if (order.Items == null || !order.Items.Any())
+                try { await _db.Entry(order).Collection(o => o.Items).LoadAsync(); } catch { }
+            itemsToTransfer = order.Items?.ToList() ?? new List<OrderItem>();
+        }
 
-        if (order.Items != null && order.Items.Any(i => i.Product == null))
+        if (itemsToTransfer.Any(i => i.Product == null))
         {
             try
             {
-                var productIds = order.Items.Where(i => i.ProductId.HasValue)
-                                            .Select(i => i.ProductId!.Value).Distinct().ToList();
+                var productIds = itemsToTransfer.Where(i => i.ProductId.HasValue)
+                                                .Select(i => i.ProductId!.Value).Distinct().ToList();
                 var products = await _db.Products.AsNoTracking()
                                         .Where(p => productIds.Contains(p.Id)).ToListAsync();
-                foreach (var item in order.Items)
+                foreach (var item in itemsToTransfer)
                     item.Product ??= products.FirstOrDefault(p => p.Id == item.ProductId);
             }
             catch { }
         }
 
-        // ── 2. حساب تكلفة المخزون الراجع ──
+        // ── 2. حساب تكلفة المخزون الراجع (للأصناف المرتجعة فقط في المرتجع الجزئي) ──
         decimal totalCostReturn = 0;
-        if (order.Items != null)
+        foreach (var item in itemsToTransfer)
         {
-            foreach (var item in order.Items)
-            {
-                totalCostReturn += (item.Product?.CostPrice ?? 0) * item.Quantity;
-            }
+            totalCostReturn += (item.Product?.CostPrice ?? 0) * item.Quantity;
         }
 
         if (totalCostReturn <= 0) return; // No cost to transfer

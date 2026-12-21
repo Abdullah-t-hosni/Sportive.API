@@ -15,7 +15,7 @@ public interface IAccountingService
     Task PostSalesOrderAsync(Order order, DateTime? overrideDate = null);
     Task PostSalesOrderByIdAsync(int orderId);
     Task PostSalesReturnAsync(Order order, int? refundAccountId = null, bool refundShipping = false, bool chargeReturnShipping = false, decimal returnShippingFee = 0, bool isReturnedFromCourier = false, DateTime? overrideDate = null);
-    Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId);
+    Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId, List<OrderItem>? returnedItems = null);
     Task PostCourierReturnShippingFeeAsync(Order order, int? returnRequestId = null);
     Task PostSuccessfulDeliveryAccountingAsync(Order order);
     Task PostPurchaseInvoiceAsync(PurchaseInvoice invoice);
@@ -80,8 +80,8 @@ public class AccountingService : IAccountingService
     public async Task PostSalesReturnAsync(Order order, int? refundAccountId = null, bool refundShipping = false, bool chargeReturnShipping = false, decimal returnShippingFee = 0, bool isReturnedFromCourier = false, DateTime? overrideDate = null)
         => await _sales.PostSalesReturnAsync(order, refundAccountId, refundShipping, chargeReturnShipping, returnShippingFee, isReturnedFromCourier, overrideDate);
         
-    public async Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId)
-        => await _sales.PostWarehouseReceiptFromCourierAsync(order, returnRequestId);
+    public async Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId, List<OrderItem>? returnedItems = null)
+        => await _sales.PostWarehouseReceiptFromCourierAsync(order, returnRequestId, returnedItems);
 
     public async Task PostCourierReturnShippingFeeAsync(Order order, int? returnRequestId = null)
         => await _sales.PostCourierReturnShippingFeeAsync(order, returnRequestId);
