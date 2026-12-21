@@ -494,7 +494,10 @@ public class SalesAccountingService
             lines.Add((salesDiscAcct, 0, totalNetDiscount,
                 $"إلغاء خصم مبيعات مرتجع - طلب #{order.OrderNumber}"));
 
-        // [ دائن ] إلغاء خصم الدفع الإلكتروني المسبق بالكامل في المرتجع الكامل
+        // [ دائن ] إلغاء الخصومات على مستوى الطلب (الدفع الإلكتروني المسبق + الكوبون + نقاط الولاء) بالكامل في المرتجع الكامل
+        decimal fullOrderActualItemsTotal = order.Items?.Sum(i => i.TotalPrice) ?? totalNetReturn;
+        decimal orderLevelDiscountGap = Math.Max(0, Math.Round(fullOrderActualItemsTotal + order.DeliveryFee - order.TotalAmount, 2));
+
         decimal prepaidDiscToCancel = (order.PrepaidDiscount > 0 && totalNetReturn > 0)
             ? Math.Min(totalNetReturn, Math.Round(order.PrepaidDiscount, 2))
             : 0;
@@ -503,6 +506,26 @@ public class SalesAccountingService
             lines.Add((salesDiscAcct, 0, prepaidDiscToCancel,
                 $"إلغاء خصم الدفع الإلكتروني المسبق - مرتجع طلب #{order.OrderNumber}"));
             totalNetReturn = Math.Round(totalNetReturn - prepaidDiscToCancel, 2);
+        }
+
+        decimal loyaltyDiscToCancel = (order.LoyaltyDiscountAmount > 0 && totalNetReturn > 0)
+            ? Math.Min(totalNetReturn, Math.Min(Math.Round(order.LoyaltyDiscountAmount, 2), Math.Max(0, orderLevelDiscountGap - prepaidDiscToCancel)))
+            : 0;
+        if (loyaltyDiscToCancel > 0)
+        {
+            lines.Add((salesDiscAcct, 0, loyaltyDiscToCancel,
+                $"إلغاء خصم نقاط الولاء - مرتجع طلب #{order.OrderNumber}"));
+            totalNetReturn = Math.Round(totalNetReturn - loyaltyDiscToCancel, 2);
+        }
+
+        decimal couponDiscToCancel = (order.DiscountAmount > 0 && totalNetReturn > 0)
+            ? Math.Min(totalNetReturn, Math.Min(Math.Round(order.DiscountAmount, 2), Math.Max(0, orderLevelDiscountGap - prepaidDiscToCancel - loyaltyDiscToCancel)))
+            : 0;
+        if (couponDiscToCancel > 0)
+        {
+            lines.Add((salesDiscAcct, 0, couponDiscToCancel,
+                $"إلغاء كوبون/خصم يدوي - مرتجع طلب #{order.OrderNumber}"));
+            totalNetReturn = Math.Round(totalNetReturn - couponDiscToCancel, 2);
         }
 
         // [ دائن ] العملاء - صافي قيمة البضاعة المرتجعة (يُحسب في رصيد العميل)
@@ -619,9 +642,9 @@ public class SalesAccountingService
             lines.Add((salesDiscAcct, 0, totalNetDiscount, $"إلغاء خصم مبيعات مرتجع - طلب #{order.OrderNumber}"));
         }
 
-        // 🎯 إلغاء خصم الدفع الإلكتروني المسبق بنسبة الأصناف المرتجعة من إجمالي الطلب
-        decimal proportionalPrepaidDisc = 0;
-        if (order.PrepaidDiscount > 0 && totalNetReturn > 0)
+        // 🎯 إلغاء الخصومات على مستوى الطلب (الدفع المسبق + نقاط الولاء + الكوبون) بنسبة الأصناف المرتجعة من إجمالي الطلب
+        decimal totalProportionalOrderDisc = 0;
+        if ((order.PrepaidDiscount > 0 || order.LoyaltyDiscountAmount > 0 || order.DiscountAmount > 0) && totalNetReturn > 0)
         {
             if (order.Items == null || !order.Items.Any())
                 try { await _db.Entry(order).Collection(o => o.Items).LoadAsync(); } catch { }
@@ -630,19 +653,50 @@ public class SalesAccountingService
             decimal returnedActualItemsTotal = returnedItems.Sum(i => i.TotalPrice);
             if (orderActualItemsTotal > 0 && returnedActualItemsTotal > 0)
             {
-                proportionalPrepaidDisc = Math.Round(order.PrepaidDiscount * (returnedActualItemsTotal / orderActualItemsTotal), 2);
-                proportionalPrepaidDisc = Math.Min(proportionalPrepaidDisc, Math.Min(order.PrepaidDiscount, totalNetReturn));
+                decimal ratio = returnedActualItemsTotal / orderActualItemsTotal;
+                decimal orderLevelGap = Math.Max(0, Math.Round(orderActualItemsTotal + order.DeliveryFee - order.TotalAmount, 2));
+                decimal remainingNetCap = totalNetReturn;
+
+                decimal propPrepaid = order.PrepaidDiscount > 0
+                    ? Math.Min(remainingNetCap, Math.Min(order.PrepaidDiscount, Math.Round(order.PrepaidDiscount * ratio, 2)))
+                    : 0;
+                if (propPrepaid > 0)
+                {
+                    lines.Add((salesDiscAcct, 0, propPrepaid, $"إلغاء خصم الدفع الإلكتروني المسبق (نسبة المرتجع) - طلب #{order.OrderNumber}"));
+                    totalProportionalOrderDisc += propPrepaid;
+                    remainingNetCap = Math.Max(0, remainingNetCap - propPrepaid);
+                }
+
+                decimal effectiveOrderLoyalty = Math.Min(order.LoyaltyDiscountAmount, Math.Max(0, orderLevelGap - order.PrepaidDiscount));
+                decimal propLoyalty = effectiveOrderLoyalty > 0
+                    ? Math.Min(remainingNetCap, Math.Min(effectiveOrderLoyalty, Math.Round(effectiveOrderLoyalty * ratio, 2)))
+                    : 0;
+                if (propLoyalty > 0)
+                {
+                    lines.Add((salesDiscAcct, 0, propLoyalty, $"إلغاء خصم نقاط الولاء (نسبة المرتجع) - طلب #{order.OrderNumber}"));
+                    totalProportionalOrderDisc += propLoyalty;
+                    remainingNetCap = Math.Max(0, remainingNetCap - propLoyalty);
+                }
+
+                decimal effectiveOrderCoupon = Math.Min(order.DiscountAmount, Math.Max(0, orderLevelGap - order.PrepaidDiscount - effectiveOrderLoyalty));
+                decimal propCoupon = effectiveOrderCoupon > 0
+                    ? Math.Min(remainingNetCap, Math.Min(effectiveOrderCoupon, Math.Round(effectiveOrderCoupon * ratio, 2)))
+                    : 0;
+                if (propCoupon > 0)
+                {
+                    lines.Add((salesDiscAcct, 0, propCoupon, $"إلغاء كوبون/خصم يدوي (نسبة المرتجع) - طلب #{order.OrderNumber}"));
+                    totalProportionalOrderDisc += propCoupon;
+                }
             }
         }
 
-        if (proportionalPrepaidDisc > 0)
+        if (totalProportionalOrderDisc > 0)
         {
-            lines.Add((salesDiscAcct, 0, proportionalPrepaidDisc, $"إلغاء خصم الدفع الإلكتروني المسبق (نسبة المرتجع) - طلب #{order.OrderNumber}"));
-            // Adjust caller-provided refundAmount if it did not already deduct proportionalPrepaidDisc
-            decimal rawRefundBeforePrepaid = Math.Round(totalNetReturn + totalVatReturn, 2);
-            if (Math.Abs(refundAmount - rawRefundBeforePrepaid) <= 0.05m)
+            // Adjust caller-provided refundAmount if it did not already deduct proportional order-level discounts
+            decimal rawRefundBeforeOrderDisc = Math.Round(totalNetReturn + totalVatReturn, 2);
+            if (Math.Abs(refundAmount - rawRefundBeforeOrderDisc) <= 0.05m)
             {
-                refundAmount = Math.Max(0, Math.Round(refundAmount - proportionalPrepaidDisc, 2));
+                refundAmount = Math.Max(0, Math.Round(refundAmount - totalProportionalOrderDisc, 2));
             }
         }
 
