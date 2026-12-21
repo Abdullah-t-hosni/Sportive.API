@@ -1440,11 +1440,17 @@ public class ReturnExchangeRequestsController : ControllerBase
                     );
                 }
 
-                // 🛡️ ENSURE SALES RETURN ACCOUNTING: Post Sales Return entry if not already posted in ApproveRequest
-                var hasSalesReturn = await _db.JournalEntries.AnyAsync(e => 
-                    e.OrderId == req.OrderId && 
-                    (e.Type == JournalEntryType.SalesReturn || (e.Reference != null && e.Reference.StartsWith(req.Order.OrderNumber + "-RTN"))) && 
-                    e.Status != JournalEntryStatus.Reversed);
+                // 🛡️ ENSURE SALES RETURN ACCOUNTING: Post Sales Return entry if not already posted in ApproveReturn
+                string expectedPartialRef = $"{req.Order.OrderNumber}-RTN-{req.Id}";
+                var hasSalesReturn = isFullReturn
+                    ? await _db.JournalEntries.AnyAsync(e =>
+                        e.OrderId == req.OrderId &&
+                        (e.Type == JournalEntryType.SalesReturn || (e.Reference != null && e.Reference.StartsWith(req.Order.OrderNumber + "-RTN"))) &&
+                        e.Status != JournalEntryStatus.Reversed)
+                    : await _db.JournalEntries.AnyAsync(e =>
+                        e.OrderId == req.OrderId &&
+                        e.Reference == expectedPartialRef &&
+                        e.Status != JournalEntryStatus.Reversed);
 
                 if (!hasSalesReturn)
                 {
