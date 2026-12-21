@@ -495,15 +495,25 @@ public class OrdersController : ControllerBase
     public async Task<ActionResult<OrderDetailDto>> CreateOrder([FromBody] CreateOrderDto dto, [FromQuery] int? customerId = null)
     {
         var claimCustomerIdStr = User.FindFirst("CustomerId")?.Value;
-        int? finalCustomerId = null;
+        bool isStaffCaller =
+            User.IsInRole("Admin") ||
+            User.IsInRole("Staff") ||
+            User.IsInRole("Cashier") ||
+            User.IsInRole("Manager") ||
+            User.IsInRole("SuperAdmin") ||
+            User.HasClaim(c => c.Type == "Permission");
+        bool hasExplicitGuestInfo = !string.IsNullOrWhiteSpace(dto.CustomerPhone) && !string.IsNullOrWhiteSpace(dto.CustomerName);
 
-        if (!string.IsNullOrEmpty(claimCustomerIdStr) && int.TryParse(claimCustomerIdStr, out var parsedId))
+        int? finalCustomerId = null;
+        if (isStaffCaller || customerId.HasValue || hasExplicitGuestInfo)
+        {
+            // Staff creating an order on behalf of a customer (or explicit customerId / guest info):
+            // Never overwrite with the logged-in staff user's own CustomerId JWT claim.
+            finalCustomerId = customerId;
+        }
+        else if (!string.IsNullOrEmpty(claimCustomerIdStr) && int.TryParse(claimCustomerIdStr, out var parsedId))
         {
             finalCustomerId = parsedId;
-        }
-        else
-        {
-            finalCustomerId = customerId;
         }
 
         var order = await _orderService.CreateOrderAsync(finalCustomerId, dto);
