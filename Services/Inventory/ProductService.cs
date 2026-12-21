@@ -221,7 +221,25 @@ public class ProductService : IProductService
             if (sizes.Count > 0)
             {
                 bool publicOnly = filter.OnlyPublic == true;
-                query = query.Where(p => p.Variants.Any(v => (!publicOnly || v.IsActive) && v.Size != null && sizes.Contains(v.Size.ToLower())));
+                bool requireStock = filter.OnlyInStock == true;
+                if (requireStock && filter.WarehouseId.HasValue)
+                {
+                    query = query.Where(p => _db.ProductWarehouseStocks
+                        .Where(w => w.ProductVariant.ProductId == p.Id
+                            && w.WarehouseId == filter.WarehouseId.Value
+                            && w.ProductVariant.Size != null
+                            && sizes.Contains(w.ProductVariant.Size.ToLower())
+                            && (!publicOnly || (w.ProductVariant.IsActive && (w.ProductVariant.MaxOnlineStock == null || w.ProductVariant.MaxOnlineStock > 0))))
+                        .Sum(w => (int?)w.Quantity) > 0);
+                }
+                else
+                {
+                    query = query.Where(p => p.Variants.Any(v =>
+                        (!publicOnly || v.IsActive)
+                        && v.Size != null
+                        && sizes.Contains(v.Size.ToLower())
+                        && (!requireStock || (v.StockQuantity > 0 && (!publicOnly || v.MaxOnlineStock == null || v.MaxOnlineStock > 0)))));
+                }
             }
         }
 
