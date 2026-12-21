@@ -253,6 +253,7 @@ public class AccountingCoreService
 
             
             bool isDiscountAccount = actualAccount?.NameAr?.Contains("خصم") == true || actualAccount?.NameEn?.ToLower().Contains("discount") == true;
+            bool isSalesEmployeeLine = (type == JournalEntryType.SalesInvoice || type == JournalEntryType.SalesReturn) && (isDiscountAccount || isReceivables || actualAccount?.Type == AccountType.Revenue);
             
             entry.Lines.Add(new JournalLine
             {
@@ -262,7 +263,7 @@ public class AccountingCoreService
                 Description = finalDesc,
                 CustomerId  = isReceivables ? customerId : null,
                 SupplierId  = isPayables ? supplierId : null,
-                EmployeeId  = (isEmployeeAccount || ((type == JournalEntryType.SalesInvoice || type == JournalEntryType.SalesReturn) && isDiscountAccount)) ? employeeId : (type == JournalEntryType.Payroll ? employeeId : (isEmployeeAccount ? employeeId : null)),
+                EmployeeId  = (isEmployeeAccount || isSalesEmployeeLine || type == JournalEntryType.Payroll) ? employeeId : null,
                 OrderId     = orderId,
                 PurchaseInvoiceId = purchaseInvoiceId,
                 CostCenter  = source, // 🎯 حفظ مركز التكلفة على كل سطر محاسبي

@@ -258,6 +258,7 @@ public class JournalEntriesController : ControllerBase
                     TotalAmount = e.Lines.Where(l => l.Debit > 0).Sum(l => (decimal?)l.Debit) ?? 0,
                     InvoiceSupplierName = e.PurchaseInvoice != null && e.PurchaseInvoice.Supplier != null ? e.PurchaseInvoice.Supplier.Name : null,
                     OrderCustomerName = e.Order != null && e.Order.Customer != null ? e.Order.Customer.FullName : null,
+                    OrderSalesPersonId = e.Order != null ? e.Order.SalesPersonId : null,
                     Lines = e.Lines.Select(l => new {
                         l.AccountId,
                         AccountCode = l.Account != null ? l.Account.Code : null,
@@ -275,7 +276,7 @@ public class JournalEntriesController : ControllerBase
                 .ToListAsync();
 
             var partnerLookup = await LoadEntryPartnerNamesAsync(
-                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName)));
+                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName, x.OrderSalesPersonId)));
 
             entries = rawEntries.Select(e => BuildEntryListItem(
                 e.Id, e.EntryNumber, e.EntryDate, e.Description, e.Reference, e.CreatedAt,
@@ -314,12 +315,13 @@ public class JournalEntriesController : ControllerBase
                     LineCount = e.Lines.Count,
                     TotalAmount = e.Lines.Where(l => l.Debit > 0).Sum(l => (decimal?)l.Debit) ?? 0,
                     InvoiceSupplierName = e.PurchaseInvoice != null && e.PurchaseInvoice.Supplier != null ? e.PurchaseInvoice.Supplier.Name : null,
-                    OrderCustomerName = e.Order != null && e.Order.Customer != null ? e.Order.Customer.FullName : null
+                    OrderCustomerName = e.Order != null && e.Order.Customer != null ? e.Order.Customer.FullName : null,
+                    OrderSalesPersonId = e.Order != null ? e.Order.SalesPersonId : null
                 })
                 .ToListAsync();
 
             var partnerLookup = await LoadEntryPartnerNamesAsync(
-                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName)));
+                rawEntries.ToDictionary(x => x.Id, x => (x.InvoiceSupplierName, x.OrderCustomerName, x.OrderSalesPersonId)));
 
             entries = rawEntries.Select(e => BuildEntryListItem(
                 e.Id, e.EntryNumber, e.EntryDate, e.Description, e.Reference, e.CreatedAt,
@@ -376,7 +378,7 @@ public class JournalEntriesController : ControllerBase
     }
 
     private async Task<Dictionary<int, EntryPartnerSummary>> LoadEntryPartnerNamesAsync(
-        IReadOnlyDictionary<int, (string? InvoiceSupplierName, string? OrderCustomerName)> fallbacks)
+        IReadOnlyDictionary<int, (string? InvoiceSupplierName, string? OrderCustomerName, string? OrderSalesPersonId)> fallbacks)
     {
         if (fallbacks.Count == 0)
             return new Dictionary<int, EntryPartnerSummary>();
@@ -399,6 +401,73 @@ public class JournalEntriesController : ControllerBase
         var grouped = linePartners
             .GroupBy(x => x.JournalEntryId)
             .ToDictionary(g => g.Key, g => g.ToList());
+
+        var salesPersonIds = fallbacks.Values
+            .Where(x => !string.IsNullOrWhiteSpace(x.OrderSalesPersonId))
+            .Select(x => x.OrderSalesPersonId!.Trim())
+            .Distinct()
+            .ToList();
+
+        var empNameBySalesPersonKey = new Dictionary<string, string>();
+        if (salesPersonIds.Count > 0)
+        {
+            var numericEmpIds = salesPersonIds
+                .Select(s => int.TryParse(s, out var id) ? (int?)id : null)
+                .Where(id => id.HasValue)
+                .Select(id => id!.Value)
+                .Distinct()
+                .ToList();
+
+            var appUserIds = salesPersonIds
+                .Where(s => !int.TryParse(s, out _))
+                .Distinct()
+                .ToList();
+
+            var matchedEmployees = await _db.Employees
+                .AsNoTracking()
+                .Where(e => numericEmpIds.Contains(e.Id) || (e.AppUserId != null && appUserIds.Contains(e.AppUserId)))
+                .Select(e => new { e.Id, e.Name, e.AppUserId })
+                .ToListAsync();
+
+            foreach (var emp in matchedEmployees)
+            {
+                if (!string.IsNullOrWhiteSpace(emp.Name))
+                {
+                    empNameBySalesPersonKey[emp.Id.ToString()] = emp.Name;
+                    if (!string.IsNullOrEmpty(emp.AppUserId))
+                        empNameBySalesPersonKey[emp.AppUserId] = emp.Name;
+                }
+            }
+
+            var unresolvedAppUserIds = appUserIds.Where(id => !empNameBySalesPersonKey.ContainsKey(id)).ToList();
+            if (unresolvedAppUserIds.Count > 0)
+            {
+                var users = await _db.Users
+                    .AsNoTracking()
+                    .Where(u => unresolvedAppUserIds.Contains(u.Id))
+                    .Select(u => new { u.Id, u.Email, u.FullName, u.UserName })
+                    .ToListAsync();
+
+                var emails = users.Where(u => !string.IsNullOrEmpty(u.Email)).Select(u => u.Email!).Distinct().ToList();
+                var empsByEmail = emails.Count > 0
+                    ? await _db.Employees.AsNoTracking()
+                        .Where(e => e.Email != null && emails.Contains(e.Email))
+                        .Select(e => new { e.Name, e.Email })
+                        .ToListAsync()
+                    : new();
+
+                foreach (var u in users)
+                {
+                    var emp = !string.IsNullOrEmpty(u.Email)
+                        ? empsByEmail.FirstOrDefault(e => string.Equals(e.Email, u.Email, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                    if (emp != null && !string.IsNullOrWhiteSpace(emp.Name))
+                        empNameBySalesPersonKey[u.Id] = emp.Name;
+                    else if (!string.IsNullOrWhiteSpace(u.FullName ?? u.UserName))
+                        empNameBySalesPersonKey[u.Id] = (u.FullName ?? u.UserName)!;
+                }
+            }
+        }
 
         var result = new Dictionary<int, EntryPartnerSummary>(entryIds.Count);
         foreach (var id in entryIds)
@@ -430,6 +499,11 @@ public class JournalEntriesController : ControllerBase
                 .Cast<string>()
                 .Distinct()
                 .ToList();
+            if (employees.Count == 0 && !string.IsNullOrWhiteSpace(fb.OrderSalesPersonId) &&
+                empNameBySalesPersonKey.TryGetValue(fb.OrderSalesPersonId.Trim(), out var spEmpName))
+            {
+                employees.Add(spEmpName);
+            }
 
             result[id] = new EntryPartnerSummary(
                 suppliers.Count > 0 ? string.Join(" ، ", suppliers) : null,
