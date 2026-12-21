@@ -1766,7 +1766,7 @@ public class OrdersController : ControllerBase
             return BadRequest(new { message = $"الحساب المرتبط بطريقة الدفع {dto.PaymentMethod} غير مهيأ في إعدادات الحسابات." });
 
         int fromAccountId = order.Customer?.MainAccountId ?? await accountingCore.GetRequiredMappedAccountAsync(MappingKeys.Customer, mapDict);
-        var fromAccount = await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == fromAccountId);
+        var fromAccount = await _db.Accounts.FindAsync(fromAccountId);
 
         var now = TimeHelper.GetEgyptTime();
         var vNo = await seq.NextAsync("RV");
@@ -1806,10 +1806,15 @@ public class OrdersController : ControllerBase
         if (fromAccount != null) voucher.FromAccount = fromAccount;
         _db.ReceiptVouchers.Add(voucher);
 
+        var wasUnpaid = order.PaidAmount <= 0.01m;
         order.PaidAmount = Math.Round(order.PaidAmount + dto.Amount, 2);
         order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m
             ? PaymentStatus.Paid
             : PaymentStatus.PartiallyPaid;
+        if (wasUnpaid || order.PaymentMethod == PaymentMethod.Cash || order.PaymentMethod == PaymentMethod.Credit)
+        {
+            order.PaymentMethod = dto.PaymentMethod;
+        }
         if (!string.IsNullOrWhiteSpace(dto.AttachmentUrl) && string.IsNullOrWhiteSpace(order.AttachmentUrl))
         {
             order.AttachmentUrl = dto.AttachmentUrl;
