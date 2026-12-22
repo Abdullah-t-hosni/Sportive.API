@@ -837,6 +837,7 @@ public class ShippingSettlementsController : ControllerBase
         // ----------------------------------------------------
         var uncollectedCandidateOrders = orders
             .Where(o => !alreadyTransferredOrderIds.Contains(o.Id))
+            .Where(o => o.PaymentMethod == PaymentMethod.Cash && o.PaymentStatus != PaymentStatus.Paid && o.PaidAmount < o.TotalAmount - 0.01m)
             .Where(o => 
             {
                 var r = request.Orders?.FirstOrDefault(x => x.OrderId == o.Id);
