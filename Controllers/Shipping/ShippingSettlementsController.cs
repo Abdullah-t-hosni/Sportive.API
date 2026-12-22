@@ -777,6 +777,7 @@ public class ShippingSettlementsController : ControllerBase
                 decimal totalCreditAdded = 0;
                 foreach (var order in pendingTransferOrders)
                 {
+                    if (order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase)) continue;
                     var reqOrder = request.Orders?.FirstOrDefault(x => x.OrderId == order.Id);
                     decimal orderCod = (order.PaidAmount > 0 && order.PaidAmount < order.TotalAmount)
                         ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2))
