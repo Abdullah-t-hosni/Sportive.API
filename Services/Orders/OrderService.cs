@@ -2824,13 +2824,14 @@ public class OrderService : IOrderService
             order.UpdatedAt = statusUpdatedAt;
             var statusUpdaterId = dto.PerformedByEmployeeId?.ToString() ?? updatedByUserId;
             var statusUpdaterName = await ResolveUserNameAsync(statusUpdaterId);
-            order.StatusHistory.Add(new OrderStatusHistory {
+            var statusHistoryEntry = new OrderStatusHistory {
                 Status = dto.Status,
                 Note = incomingNote,
                 ChangedByUserId = statusUpdaterId,
                 ChangedByName = statusUpdaterName,
                 CreatedAt = statusUpdatedAt
-            });
+            };
+            order.StatusHistory.Add(statusHistoryEntry);
 
             // Add cancellation/return reason to AdminNotes so it appears in list views
             if ((dto.Status == OrderStatus.Cancelled || dto.Status == OrderStatus.Returned || dto.Status == OrderStatus.PartiallyReturned) && !string.IsNullOrWhiteSpace(incomingNote))
@@ -2959,6 +2960,11 @@ public class OrderService : IOrderService
                     // DO NOT allow changing status to Returned (full return) if it's a partial return!
                     order.Status = OrderStatus.PartiallyReturned;
                     dto = dto with { Status = OrderStatus.PartiallyReturned };
+                    statusHistoryEntry.Status = OrderStatus.PartiallyReturned;
+                    if (string.IsNullOrWhiteSpace(statusHistoryEntry.Note))
+                    {
+                        statusHistoryEntry.Note = "تحديث تلقائي: الإبقاء على (مرتجع جزئي) لوجود أصناف غير مسترجعة";
+                    }
 
                     // Close active return requests as partial
                     foreach (var req in returnRequests.Where(r => r.Status == ReturnExchangeStatus.Pending || r.Status == ReturnExchangeStatus.Approved))
