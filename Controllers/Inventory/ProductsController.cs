@@ -46,6 +46,16 @@ public class ProductsController : ControllerBase
         return Ok(await _products.GetProductsAsync(filter));
     }
 
+    /// <summary>عدد المنتجات منخفضة المخزون (خفيف جداً للشريط الجانبي)</summary>
+    [HttpGet("low-stock-count")]
+    public async Task<IActionResult> GetLowStockCount([FromQuery] int maxStock = 5)
+    {
+        var count = await _db.Products
+            .AsNoTracking()
+            .CountAsync(p => p.TotalStock <= maxStock && p.TotalStock >= 0 && p.Status == ProductStatus.Active);
+        return Ok(new { count });
+    }
+
     /// <summary>أعلى رقم SKU في قاعدة البيانات (للعرض في فورم الإضافة)</summary>
     [HttpGet("last-sku")]
     public async Task<IActionResult> GetLastSku()

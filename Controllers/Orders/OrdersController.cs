@@ -276,7 +276,7 @@ public class OrdersController : ControllerBase
             _logger.LogWarning(ex, "Failed to read ReturnedBarcodePrints");
         }
 
-        var orders = await _db.Orders
+        var ordersQuery = _db.Orders
             .AsSplitQuery()
             .AsNoTracking()
             .Include(o => o.Customer)
@@ -288,8 +288,17 @@ public class OrdersController : ControllerBase
             .Where(o => o.Source == OrderSource.Website &&
                         !o.OrderNumber.StartsWith("POS") &&
                         !o.OrderNumber.EndsWith("-RTN") &&
-                        (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned))
+                        (o.Status == OrderStatus.Returned || o.Status == OrderStatus.PartiallyReturned));
+
+        // Filter out orders whose items are all already printed at SQL level to avoid loading hundreds of historical orders into RAM
+        if (printedIds.Count > 0)
+        {
+            ordersQuery = ordersQuery.Where(o => o.Items.Any(i => !printedIds.Contains(i.Id)));
+        }
+
+        var orders = await ordersQuery
             .OrderByDescending(o => o.UpdatedAt ?? o.CreatedAt)
+            .Take(200)
             .ToListAsync();
 
         var result = new List<object>();

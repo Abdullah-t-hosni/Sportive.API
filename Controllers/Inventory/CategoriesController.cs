@@ -23,11 +23,13 @@ public class CategoriesController : ControllerBase
 
     /// <summary>Flat list of all categories (includes parent info and direct children)</summary>
     [HttpGet]
+    [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any)]
     public async Task<IActionResult> GetAll() =>
         Ok(await _categories.GetAllAsync());
 
     /// <summary>Hierarchical tree â€” roots only, with nested children</summary>
     [HttpGet("tree")]
+    [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any)]
     public async Task<IActionResult> GetTree() =>
         Ok(await _categories.GetTreeAsync());
 

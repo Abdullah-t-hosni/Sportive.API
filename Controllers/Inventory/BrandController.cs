@@ -23,6 +23,7 @@ public class BrandController : ControllerBase
     }
 
     [HttpGet]
+    [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any)]
     public async Task<IActionResult> GetAll()
     {
         return Ok(await _brands.GetAllAsync());
