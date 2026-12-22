@@ -2791,6 +2791,58 @@ public class OrderService : IOrderService
         return auditName;
     }
 
+    private static string GetArabicStatusName(OrderStatus status) => status switch
+    {
+        OrderStatus.Pending => "جديد / في الانتظار",
+        OrderStatus.Confirmed => "مؤكد",
+        OrderStatus.Processing => "جاري التجهيز",
+        OrderStatus.ReadyForPickup => "جاهز للاستلام",
+        OrderStatus.OutForDelivery => "خرج للتوصيل",
+        OrderStatus.Delivered => "تم التوصيل",
+        OrderStatus.Cancelled => "ملغي",
+        OrderStatus.Returned => "مرتجع كامل",
+        OrderStatus.PartiallyReturned => "مرتجع جزئي",
+        OrderStatus.ReturnInShipping => "مرتجع لدى شركة الشحن",
+        OrderStatus.CourierCompensated => "تعويض / مشكلة شحن",
+        _ => status.ToString()
+    };
+
+    private static bool IsValidStatusTransition(OrderStatus from, OrderStatus to, FulfillmentType fulfillmentType, string updatedByUserId)
+    {
+        if (from == to) return true;
+        bool isPickup = fulfillmentType == FulfillmentType.Pickup;
+        bool isWebhook = string.Equals(updatedByUserId, "BostaWebhook", StringComparison.OrdinalIgnoreCase);
+
+        // Automated carrier webhooks reflect real-world courier events and may skip manual intermediate steps
+        if (isWebhook && to is OrderStatus.OutForDelivery or OrderStatus.Delivered or OrderStatus.ReturnInShipping or OrderStatus.Returned or OrderStatus.Cancelled)
+        {
+            return from != OrderStatus.CourierCompensated;
+        }
+
+        return from switch
+        {
+            OrderStatus.Pending => to is OrderStatus.Confirmed or OrderStatus.Processing or OrderStatus.Delivered or OrderStatus.Cancelled
+                || (isPickup && to == OrderStatus.ReadyForPickup)
+                || (!isPickup && to == OrderStatus.OutForDelivery),
+            OrderStatus.Confirmed => to is OrderStatus.Pending or OrderStatus.Processing or OrderStatus.Delivered or OrderStatus.Cancelled
+                || (isPickup && to == OrderStatus.ReadyForPickup)
+                || (!isPickup && to == OrderStatus.OutForDelivery),
+            OrderStatus.Processing => to is OrderStatus.Pending or OrderStatus.Confirmed or OrderStatus.Delivered or OrderStatus.Cancelled
+                || (isPickup && to == OrderStatus.ReadyForPickup)
+                || (!isPickup && to == OrderStatus.OutForDelivery),
+            OrderStatus.ReadyForPickup => to is OrderStatus.Confirmed or OrderStatus.Processing or OrderStatus.Delivered or OrderStatus.Cancelled,
+            OrderStatus.OutForDelivery => to is OrderStatus.Confirmed or OrderStatus.Processing or OrderStatus.Delivered or OrderStatus.ReturnInShipping or OrderStatus.Returned or OrderStatus.Cancelled,
+            OrderStatus.Delivered => to is OrderStatus.OutForDelivery or OrderStatus.ReadyForPickup or OrderStatus.ReturnInShipping or OrderStatus.Returned or OrderStatus.PartiallyReturned,
+            OrderStatus.ReturnInShipping => to is OrderStatus.Returned or OrderStatus.PartiallyReturned or OrderStatus.OutForDelivery or OrderStatus.Delivered
+                || (isWebhook && to == OrderStatus.Delivered),
+            OrderStatus.PartiallyReturned => to is OrderStatus.ReturnInShipping or OrderStatus.Returned or OrderStatus.Delivered,
+            OrderStatus.Returned => to is OrderStatus.ReturnInShipping or OrderStatus.PartiallyReturned or OrderStatus.Delivered,
+            OrderStatus.Cancelled => to is OrderStatus.Pending or OrderStatus.Confirmed,
+            OrderStatus.CourierCompensated => to is OrderStatus.ReturnInShipping,
+            _ => true
+        };
+    }
+
     public async Task<OrderDetailDto> UpdateOrderStatusAsync(int orderId, UpdateOrderStatusDto dto, string updatedByUserId)
     {
         var orderLock = _orderStatusLocks.GetOrAdd(orderId, _ => new SemaphoreSlim(1, 1));
@@ -2824,6 +2876,12 @@ public class OrderService : IOrderService
                 {
                     return (await GetOrderByIdAsync(orderId))!;
                 }
+            }
+
+            if (oldStatus != dto.Status && !IsValidStatusTransition(oldStatus, dto.Status, order.FulfillmentType, updatedByUserId))
+            {
+                throw new InvalidOperationException(
+                    $"لا يمكن تغيير حالة الطلب من \"{GetArabicStatusName(oldStatus)}\" إلى \"{GetArabicStatusName(dto.Status)}\" لأن هذا الانتقال غير مسموح في مسار الطلب.");
             }
 
             order.Status = dto.Status;
@@ -4722,8 +4780,8 @@ public class OrderService : IOrderService
                 PrepaidCount = g.Sum(o => o.PaymentMethod != PaymentMethod.Cash ? 1 : 0),
                 PrepaidAmount = g.Sum(o => o.PaymentMethod != PaymentMethod.Cash ? o.TotalAmount : 0m),
 
-                SlaDelayedCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt <= slaDelayedCutoff) ? 1 : 0),
-                SlaWarningCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.CreatedAt > slaDelayedCutoff && o.CreatedAt <= slaWarningCutoff) ? 1 : 0)
+                SlaDelayedCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Status != OrderStatus.CourierCompensated && o.CreatedAt <= slaDelayedCutoff) ? 1 : 0),
+                SlaWarningCount = g.Sum(o => (o.Status != OrderStatus.Delivered && o.Status != OrderStatus.Cancelled && o.Status != OrderStatus.Returned && o.Status != OrderStatus.CourierCompensated && o.CreatedAt > slaDelayedCutoff && o.CreatedAt <= slaWarningCutoff) ? 1 : 0)
             })
             .FirstOrDefaultAsync();
 
