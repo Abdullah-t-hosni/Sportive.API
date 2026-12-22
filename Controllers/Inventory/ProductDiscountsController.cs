@@ -174,15 +174,45 @@ public class ProductDiscountsController : ControllerBase
         return Ok(discount);
     }
 
+    public record ToggleDiscountDatesDto(DateTime? ValidFrom = null, DateTime? ValidTo = null);
+
     [HttpPatch("{id}/toggle")]
     [RequirePermission(ModuleKeys.Discounts, requireEdit: true)]
-    public async Task<IActionResult> ToggleActive(int id)
+    public async Task<IActionResult> ToggleActive(int id, [FromBody] ToggleDiscountDatesDto? body = null)
     {
         var discount = await _db.ProductDiscounts.FindAsync(id);
         if (discount == null) return NotFound();
 
+        var now = TimeHelper.GetEgyptTime();
+
+        if (body?.ValidTo != null)
+        {
+            var validFrom = (body.ValidFrom ?? now).ToStoreTime();
+            var validTo = body.ValidTo.Value.ToStoreTime();
+            if (validFrom >= validTo)
+                return BadRequest(new { message = "تاريخ البداية يجب أن يكون قبل تاريخ النهاية." });
+            if (validTo <= now)
+                return BadRequest(new { message = "تاريخ الانتهاء يجب أن يكون في المستقبل." });
+
+            discount.ValidFrom = validFrom;
+            discount.ValidTo = validTo;
+            discount.IsActive = true;
+            discount.UpdatedAt = now;
+
+            await _db.SaveChangesAsync();
+            await InvalidateDiscountCachesAsync();
+            return Ok(new { id = discount.Id, isActive = discount.IsActive, validFrom = discount.ValidFrom, validTo = discount.ValidTo });
+        }
+
+        if (!discount.IsActive && discount.ValidTo < now)
+        {
+            return BadRequest(new { 
+                message = "لا يمكن تفعيل هذا الخصم لأن تاريخ انتهائه قد انقضى. يرجى تعديل تاريخ الانتهاء أولاً." 
+            });
+        }
+
         discount.IsActive = !discount.IsActive;
-        discount.UpdatedAt = TimeHelper.GetEgyptTime();
+        discount.UpdatedAt = now;
 
         await _db.SaveChangesAsync();
         await InvalidateDiscountCachesAsync();

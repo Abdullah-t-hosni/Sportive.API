@@ -101,15 +101,44 @@ public class SpecialOffersController : ControllerBase
         return Ok(offer);
     }
 
+    public record ToggleSpecialOfferDatesDto(DateTime? ValidFrom = null, DateTime? ValidTo = null);
+
     [HttpPatch("{id}/toggle")]
     [RequirePermission(ModuleKeys.Promotions, requireEdit: true)]
-    public async Task<IActionResult> ToggleActive(int id)
+    public async Task<IActionResult> ToggleActive(int id, [FromBody] ToggleSpecialOfferDatesDto? body = null)
     {
         var offer = await _db.SpecialOffers.FindAsync(id);
         if (offer == null) return NotFound();
 
+        var now = TimeHelper.GetEgyptTime();
+
+        if (body?.ValidTo != null)
+        {
+            var validFrom = (body.ValidFrom ?? now).ToStoreTime();
+            var validTo = body.ValidTo.Value.ToStoreTime();
+            if (validFrom >= validTo)
+                return BadRequest(new { message = "تاريخ البداية يجب أن يكون قبل تاريخ النهاية." });
+            if (validTo <= now)
+                return BadRequest(new { message = "تاريخ الانتهاء يجب أن يكون في المستقبل." });
+
+            offer.ValidFrom = validFrom;
+            offer.ValidTo = validTo;
+            offer.IsActive = true;
+            offer.UpdatedAt = now;
+
+            await _db.SaveChangesAsync();
+            return Ok(new { id = offer.Id, isActive = offer.IsActive, validFrom = offer.ValidFrom, validTo = offer.ValidTo });
+        }
+
+        if (!offer.IsActive && offer.ValidTo != default && offer.ValidTo < now)
+        {
+            return BadRequest(new { 
+                message = "لا يمكن تفعيل هذا العرض لأن تاريخ انتهائه قد انقضى. يرجى تمديد تاريخ الانتهاء أولاً." 
+            });
+        }
+
         offer.IsActive = !offer.IsActive;
-        offer.UpdatedAt = TimeHelper.GetEgyptTime();
+        offer.UpdatedAt = now;
 
         await _db.SaveChangesAsync();
         return Ok(new { id = offer.Id, isActive = offer.IsActive });
