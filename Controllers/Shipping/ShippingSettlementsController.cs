@@ -773,8 +773,23 @@ public class ShippingSettlementsController : ControllerBase
                 // إجمالي المبلغ مدين لشركة الشحن
                 settlementLines.Add(($"ID:{company.AccountId}", pendingCollected, 0, $"تحصيل مديونية طلبات مجمعة - {company.NameAr}{invNumStr}"));
 
-                // التفقيط الدائن للعملاء
+                // التفقيط الدائن للعملاء (مع فحص عدم وجود رصيد مسدد مسبقاً لتجنب الأرصدة الدائنة الوهمية)
                 decimal totalCreditAdded = 0;
+                var pendingOrderIds = pendingTransferOrders.Select(o => o.Id).ToList();
+                var pendingCustAcctIds = pendingTransferOrders
+                    .Select(o => o.Customer?.MainAccountId ?? defaultCustomerAcctId)
+                    .Distinct()
+                    .ToList();
+                var pendingOrderNets = await _db.JournalLines
+                    .AsNoTracking()
+                    .Where(jl => jl.JournalEntry.Status != JournalEntryStatus.Reversed &&
+                                 pendingCustAcctIds.Contains(jl.AccountId) &&
+                                 jl.JournalEntry.OrderId.HasValue &&
+                                 pendingOrderIds.Contains(jl.JournalEntry.OrderId.Value))
+                    .GroupBy(jl => jl.JournalEntry.OrderId!.Value)
+                    .Select(g => new { OrderId = g.Key, Net = g.Sum(x => x.Debit - x.Credit) })
+                    .ToDictionaryAsync(x => x.OrderId, x => x.Net);
+
                 foreach (var order in pendingTransferOrders)
                 {
                     if (order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase)) continue;
@@ -785,6 +800,10 @@ public class ShippingSettlementsController : ControllerBase
                     decimal collected = Math.Round((reqOrder != null && reqOrder.CollectedAmount.HasValue) 
                         ? reqOrder.CollectedAmount.Value 
                         : (returnStatuses.Contains(order.Status) || (int)order.Status == 11 ? 0 : orderCod), 2);
+
+                    decimal netOrderBal = pendingOrderNets.TryGetValue(order.Id, out var nb) ? nb : 0m;
+                    if (netOrderBal <= 0.01m) continue;
+                    collected = Math.Min(collected, Math.Round(netOrderBal, 2));
 
                     if (collected > 0)
                     {
