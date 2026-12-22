@@ -165,7 +165,7 @@ public class EmployeeDeductionsController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdateEmployeeDeduction", "EmployeeDeduction", id.ToString(), $"Updated deduction {ded.DeductionNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
-        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل خصم موظف #{ded.DeductionNumber}", $"Employee Deduction Edited #{ded.DeductionNumber}", $"تعديل خصم الموظف #{ded.DeductionNumber}", $"edited employee deduction #{ded.DeductionNumber}", null, "/admin/hr");
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل خصم موظف #{ded.DeductionNumber}", $"Employee Deduction Edited #{ded.DeductionNumber}", $"تعديل خصم الموظف #{ded.DeductionNumber}", $"edited employee deduction #{ded.DeductionNumber}", null, "/admin/hr/vouchers");
         return NoContent();
     }
 }

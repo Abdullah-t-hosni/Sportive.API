@@ -1720,6 +1720,19 @@ public class OrdersController : ControllerBase
                 id, order.OrderNumber);
         }
 
+        var paymentSummary = string.Join(" + ", dto.Payments.Select(p => $"{p.Method}: {p.Amount:N2}"));
+        var redistributorId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "System";
+        var redistributorName = User.FindFirstValue(ClaimTypes.Name) ?? redistributorId;
+        _db.OrderStatusHistories.Add(new OrderStatusHistory
+        {
+            OrderId = order.Id,
+            Status = order.Status,
+            Note = $"[إعادة توزيع الدفعات]: {paymentSummary} | المدفوع: {oldPaidAmount:N2} ← {order.PaidAmount:N2} ج.م",
+            ChangedByUserId = redistributorId,
+            ChangedByName = redistributorName,
+            CreatedAt = TimeHelper.GetEgyptTime()
+        });
+
         await _db.SaveChangesAsync();
 
         if (order.Source != OrderSource.POS && order.PaidAmount > oldPaidAmount + 0.01m)

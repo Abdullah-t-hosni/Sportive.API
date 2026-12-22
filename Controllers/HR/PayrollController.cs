@@ -603,7 +603,7 @@ public class PayrollController : ControllerBase
 
             await _db.SaveChangesAsync();
             try { await _audit.LogAsync("UpdatePayrollRun", "PayrollRun", run.Id.ToString(), $"Updated payroll run {run.PayrollNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
-            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل كشف رواتب #{run.PayrollNumber}", $"Payroll Run Edited #{run.PayrollNumber}", $"تعديل كشف الرواتب #{run.PayrollNumber}", $"edited payroll run #{run.PayrollNumber}", null, "/admin/payroll");
+            await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل كشف رواتب #{run.PayrollNumber}", $"Payroll Run Edited #{run.PayrollNumber}", $"تعديل كشف الرواتب #{run.PayrollNumber}", $"edited payroll run #{run.PayrollNumber}", null, "/admin/hr/payroll");
             return Ok(new { id = run.Id, payrollNumber = run.PayrollNumber });
         }
         catch (Exception ex)

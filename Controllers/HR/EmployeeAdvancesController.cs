@@ -334,7 +334,7 @@ public class EmployeeAdvancesController : ControllerBase
 
         await _db.SaveChangesAsync();
         try { await _audit.LogAsync("UpdateEmployeeAdvance", "EmployeeAdvance", id.ToString(), $"Updated advance {adv.AdvanceNumber}", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
-        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل سلفة موظف #{adv.AdvanceNumber}", $"Employee Advance Edited #{adv.AdvanceNumber}", $"تعديل سلفة الموظف #{adv.AdvanceNumber}", $"edited employee advance #{adv.AdvanceNumber}", null, "/admin/advances");
+        await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل سلفة موظف #{adv.AdvanceNumber}", $"Employee Advance Edited #{adv.AdvanceNumber}", $"تعديل سلفة الموظف #{adv.AdvanceNumber}", $"edited employee advance #{adv.AdvanceNumber}", null, "/admin/hr/advances");
         return NoContent();
     }
 }

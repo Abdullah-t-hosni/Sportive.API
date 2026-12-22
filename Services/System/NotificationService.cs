@@ -548,7 +548,7 @@ public class NotificationService : INotificationService
         if (string.Equals(type, "Edit", StringComparison.OrdinalIgnoreCase))
         {
             var combined = $"{titleAr} {titleEn}";
-            if (combined.Contains("سند صرف", StringComparison.OrdinalIgnoreCase) || combined.Contains("Payment Voucher", StringComparison.OrdinalIgnoreCase))
+            if (combined.Contains("سند صرف", StringComparison.OrdinalIgnoreCase) || combined.Contains("سند دفع", StringComparison.OrdinalIgnoreCase) || combined.Contains("Payment Voucher", StringComparison.OrdinalIgnoreCase))
                 return "/admin/accounting?tab=payment";
             if (combined.Contains("سند قبض", StringComparison.OrdinalIgnoreCase) || combined.Contains("Receipt Voucher", StringComparison.OrdinalIgnoreCase))
                 return "/admin/accounting?tab=receipt";
@@ -556,8 +556,16 @@ public class NotificationService : INotificationService
                 return "/admin/accounting?tab=journal";
             if (combined.Contains("حساب", StringComparison.OrdinalIgnoreCase) || combined.Contains("Account", StringComparison.OrdinalIgnoreCase))
                 return "/admin/accounting?tab=coa";
+            if (combined.Contains("مورد", StringComparison.OrdinalIgnoreCase) || combined.Contains("Supplier", StringComparison.OrdinalIgnoreCase))
+                return "/admin/purchases/suppliers";
             if (combined.Contains("مشتريات", StringComparison.OrdinalIgnoreCase) || combined.Contains("دفعة مورد", StringComparison.OrdinalIgnoreCase) || combined.Contains("Purchase", StringComparison.OrdinalIgnoreCase))
                 return "/admin/purchases";
+            if (combined.Contains("سلفة", StringComparison.OrdinalIgnoreCase) || combined.Contains("Advance", StringComparison.OrdinalIgnoreCase))
+                return "/admin/hr/advances";
+            if (combined.Contains("رواتب", StringComparison.OrdinalIgnoreCase) || combined.Contains("Payroll", StringComparison.OrdinalIgnoreCase))
+                return "/admin/hr/payroll";
+            if (combined.Contains("مكافأة", StringComparison.OrdinalIgnoreCase) || combined.Contains("خصم", StringComparison.OrdinalIgnoreCase) || combined.Contains("Bonus", StringComparison.OrdinalIgnoreCase) || combined.Contains("Deduction", StringComparison.OrdinalIgnoreCase))
+                return "/admin/hr/vouchers";
             if (combined.Contains("منتج", StringComparison.OrdinalIgnoreCase) || combined.Contains("متغير", StringComparison.OrdinalIgnoreCase) || combined.Contains("سعر", StringComparison.OrdinalIgnoreCase) || combined.Contains("تكلفة", StringComparison.OrdinalIgnoreCase) || combined.Contains("Product", StringComparison.OrdinalIgnoreCase) || combined.Contains("Variant", StringComparison.OrdinalIgnoreCase))
                 return orderId.HasValue ? $"/admin/products/edit/{orderId.Value}" : "/admin/products";
             if (orderId.HasValue)
