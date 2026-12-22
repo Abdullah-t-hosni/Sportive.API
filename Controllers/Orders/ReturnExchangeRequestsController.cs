@@ -2139,12 +2139,41 @@ public class ReturnExchangeRequestsController : ControllerBase
         req.Status = ReturnExchangeStatus.Rejected;
         req.RejectionReason = dto?.Reason ?? "مرفوض من قبل الإدارة";
 
-        // إذا كان الطلب قد تم قبوله سابقاً، نعكس تأثيره المحاسبي ونعيد حالة الأوردر إذا كان مرتجع لدى الشحن
+        // إذا كان الطلب قد تم قبوله سابقاً، نعكس تأثيره المحاسبي ونعيد حالة الأوردر لحالته السابقة قبل المرتجع (بدلاً من Pending)
         if (oldReqStatus == ReturnExchangeStatus.Approved && req.Order != null)
         {
-            if (req.Order.Status == OrderStatus.ReturnInShipping)
+            bool hasOtherApprovedReq = await _db.ReturnExchangeRequests
+                .AnyAsync(r => r.Id != req.Id && r.OrderId == req.Order.Id && r.Status == ReturnExchangeStatus.Approved);
+
+            if (req.Order.Status == OrderStatus.ReturnInShipping && !hasOtherApprovedReq)
             {
-                req.Order.Status = OrderStatus.Pending;
+                var prevStatus = await _db.OrderStatusHistories
+                    .AsNoTracking()
+                    .Where(h => h.OrderId == req.Order.Id &&
+                                h.Status != OrderStatus.ReturnInShipping &&
+                                h.Status != OrderStatus.Returned &&
+                                h.Status != OrderStatus.PartiallyReturned)
+                    .OrderByDescending(h => h.CreatedAt)
+                    .ThenByDescending(h => h.Id)
+                    .Select(h => (OrderStatus?)h.Status)
+                    .FirstOrDefaultAsync();
+
+                var targetRestoreStatus = prevStatus ?? (req.Order.ActualDeliveryDate.HasValue ? OrderStatus.Delivered : OrderStatus.OutForDelivery);
+                var now = TimeHelper.GetEgyptTime();
+                req.Order.Status = targetRestoreStatus;
+                req.Order.UpdatedAt = now;
+
+                var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "System";
+                var actorName = User.FindFirstValue(ClaimTypes.Name) ?? actorId;
+                _db.OrderStatusHistories.Add(new OrderStatusHistory
+                {
+                    OrderId = req.Order.Id,
+                    Status = targetRestoreStatus,
+                    Note = $"تم رفض طلب الاسترجاع/الاستبدال #{req.Id} وإعادة حالة الطلب لحالته السابقة",
+                    ChangedByUserId = actorId,
+                    ChangedByName = actorName,
+                    CreatedAt = now
+                });
             }
 
             var returnEntries = await _db.JournalEntries
