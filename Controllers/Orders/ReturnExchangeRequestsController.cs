@@ -786,7 +786,7 @@ public class ReturnExchangeRequestsController : ControllerBase
         public decimal FinalUnitPrice { get; set; }
     }
 
-    private async Task<ResolvedReplacementInfo?> ResolveReplacementProductAsync(ReturnExchangeRequestItem reqItem, OrderItem orderItem)
+    private async Task<ResolvedReplacementInfo?> ResolveReplacementProductAsync(ReturnExchangeRequestItem reqItem, OrderItem orderItem, OrderSource orderSource = OrderSource.Website)
     {
         Product? searchedProduct = null;
         ProductVariant? matchedVariant = null;
@@ -877,6 +877,7 @@ public class ReturnExchangeRequestsController : ControllerBase
         }
 
         var now = TimeHelper.GetEgyptTime();
+        bool isOnlineOrder = orderSource != OrderSource.POS;
         var activeDiscount = await _db.ProductDiscounts
             .AsNoTracking()
             .Where(x => (x.ProductId == searchedProduct.Id ||
@@ -884,13 +885,22 @@ public class ReturnExchangeRequestsController : ControllerBase
                          (searchedProduct.BrandId != null && x.BrandId == searchedProduct.BrandId) ||
                          (x.ProductId == null && x.CategoryId == null && x.BrandId == null))
                     && x.IsActive && x.ValidFrom <= now && x.ValidTo >= now)
-            .Where(x => x.ApplyTo == DiscountApplyTo.All || x.ApplyTo == DiscountApplyTo.Store)
+            .Where(x => x.ApplyTo == DiscountApplyTo.All || x.ApplyTo == (isOnlineOrder ? DiscountApplyTo.Store : DiscountApplyTo.POS))
             .OrderByDescending(x => x.ProductId != null ? 4 : (x.CategoryId != null ? 3 : (x.BrandId != null ? 2 : 1)))
             .FirstOrDefaultAsync();
 
-        decimal basePrice = searchedProduct.Price;
-        decimal effectiveDiscountPrice = (searchedProduct.DiscountPrice.HasValue && searchedProduct.DiscountPrice.Value > 0 && searchedProduct.DiscountPrice.Value < basePrice)
-            ? searchedProduct.DiscountPrice.Value
+        decimal basePrice = (isOnlineOrder && searchedProduct.OnlinePrice.HasValue && searchedProduct.OnlinePrice.Value > 0)
+            ? searchedProduct.OnlinePrice.Value
+            : searchedProduct.Price;
+
+        decimal? channelDiscount = isOnlineOrder
+            ? ((searchedProduct.OnlineDiscountPrice.HasValue && searchedProduct.OnlineDiscountPrice.Value > 0)
+                ? searchedProduct.OnlineDiscountPrice
+                : ((searchedProduct.OnlinePrice.HasValue && searchedProduct.OnlinePrice.Value > 0) ? null : searchedProduct.DiscountPrice))
+            : searchedProduct.DiscountPrice;
+
+        decimal effectiveDiscountPrice = (channelDiscount.HasValue && channelDiscount.Value > 0 && channelDiscount.Value < basePrice)
+            ? channelDiscount.Value
             : basePrice;
 
         if (activeDiscount != null)
@@ -907,7 +917,9 @@ public class ReturnExchangeRequestsController : ControllerBase
             }
         }
 
-        decimal variantAdj = matchedVariant?.PriceAdjustment ?? 0;
+        decimal variantAdj = (isOnlineOrder && matchedVariant?.OnlinePriceAdjustment.HasValue == true)
+            ? matchedVariant.OnlinePriceAdjustment.Value
+            : (matchedVariant?.PriceAdjustment ?? 0);
         return new ResolvedReplacementInfo
         {
             Product = searchedProduct,
@@ -985,7 +997,7 @@ public class ReturnExchangeRequestsController : ControllerBase
                 var orderItem = reqItem.OrderItem;
                 if (orderItem == null) continue;
 
-                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem);
+                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem, req.Order.Source);
                 if (resolved == null) continue;
 
                 oldVal += orderItem.UnitPrice * reqItem.Quantity;
@@ -1108,7 +1120,7 @@ public class ReturnExchangeRequestsController : ControllerBase
             {
                 if (replacementLookup.TryGetValue(origItem.Id, out var reqItem))
                 {
-                    var resolved = await ResolveReplacementProductAsync(reqItem, origItem);
+                    var resolved = await ResolveReplacementProductAsync(reqItem, origItem, req.Order.Source);
                     if (resolved != null)
                     {
                         oldExchangedValue += origItem.UnitPrice * reqItem.Quantity;
@@ -1305,7 +1317,7 @@ public class ReturnExchangeRequestsController : ControllerBase
                 var orderItem = reqItem.OrderItem;
                 if (orderItem == null) continue;
 
-                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem);
+                var resolved = await ResolveReplacementProductAsync(reqItem, orderItem, req.Order.Source);
                 if (resolved == null) continue;
 
                 oldItemsValue += orderItem.UnitPrice * reqItem.Quantity;
