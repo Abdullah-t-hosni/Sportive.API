@@ -872,20 +872,40 @@ public class ShippingSettlementsController : ControllerBase
             var uncollectedRef = $"SETTLE-UNCOLLECTED-{company.Id}-{timestamp}";
             var uncollectedLines = new List<(string code, decimal debit, decimal credit, string desc)>();
             
-            // التفقيط الدائن للعملاء
+            // التفقيط الدائن للعملاء (فقط لو العميل فعلاً عليه مديونية شحن متبقية على الطلب)
             decimal totalCreditFee = 0;
             var customerLines = new List<(string code, decimal debit, decimal credit, string desc)>();
+            var uncollectedIds = uncollectedOrders.Select(o => o.Id).ToList();
+            var custAccountIds = uncollectedOrders
+                .Select(o => o.Customer?.MainAccountId ?? defaultCustomerAcctId)
+                .Distinct()
+                .ToList();
+            var orderCustNets = await _db.JournalLines
+                .AsNoTracking()
+                .Where(jl => jl.JournalEntry.Status != JournalEntryStatus.Reversed &&
+                             custAccountIds.Contains(jl.AccountId) &&
+                             jl.JournalEntry.OrderId.HasValue &&
+                             uncollectedIds.Contains(jl.JournalEntry.OrderId.Value) &&
+                             (jl.JournalEntry.Reference == null || !jl.JournalEntry.Reference.StartsWith("SETTLE-UNCOLLECTED-")))
+                .GroupBy(jl => jl.JournalEntry.OrderId!.Value)
+                .Select(g => new { OrderId = g.Key, Net = g.Sum(x => x.Debit - x.Credit) })
+                .ToDictionaryAsync(x => x.OrderId, x => x.Net);
+
             foreach (var order in uncollectedOrders)
             {
+                if (order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase)) continue;
                 decimal fee = Math.Round(order.DeliveryFee, 2);
-                if (fee > 0)
+                decimal netBal = orderCustNets.TryGetValue(order.Id, out var nb) ? nb : 0m;
+                if (netBal <= 0.01m) continue;
+                decimal safeFee = Math.Min(fee, Math.Round(netBal, 2));
+                if (safeFee > 0)
                 {
                     string customerAcct = order.Customer?.MainAccountId != null 
                         ? $"ID:{order.Customer.MainAccountId}" 
                         : $"ID:{defaultCustomerAcctId}";
                     
-                    customerLines.Add((customerAcct, 0, fee, $"إلغاء مديونية شحن لعدم الاستلام طلب #{order.OrderNumber}"));
-                    totalCreditFee += fee;
+                    customerLines.Add((customerAcct, 0, safeFee, $"إلغاء مديونية شحن لعدم الاستلام طلب #{order.OrderNumber}"));
+                    totalCreditFee += safeFee;
                 }
             }
 
