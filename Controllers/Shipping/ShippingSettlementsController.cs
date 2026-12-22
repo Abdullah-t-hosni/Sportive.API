@@ -6,6 +6,9 @@ using Sportive.API.Models;
 using Sportive.API.Utils;
 using Sportive.API.Services;
 using Sportive.API.Services.Shipping;
+using Sportive.API.Interfaces;
+using Sportive.API.DTOs;
+using System.Security.Claims;
 
 namespace Sportive.API.Controllers.Shipping;
 
@@ -17,11 +20,15 @@ public class ShippingSettlementsController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly AccountingCoreService _accountingCore;
+    private readonly IOrderService _orderService;
+    private readonly IAccountingService _accounting;
 
-    public ShippingSettlementsController(AppDbContext db, AccountingCoreService accountingCore)
+    public ShippingSettlementsController(AppDbContext db, AccountingCoreService accountingCore, IOrderService orderService, IAccountingService accounting)
     {
         _db = db;
         _accountingCore = accountingCore;
+        _orderService = orderService;
+        _accounting = accounting;
     }
 
     private void RecordOrderStatusHistory(Order order, OrderStatus status, string note, DateTime timestamp)
@@ -2458,8 +2465,174 @@ public class ShippingSettlementsController : ControllerBase
         });
     }
 
+    [HttpPost("preview-compensation-excel")]
+    [Authorize(Roles = "Admin,SuperAdmin")]
+    public async Task<IActionResult> PreviewCompensationExcel([FromBody] PreviewCompensationExcelDto dto)
+    {
+        if (dto.Rows == null || !dto.Rows.Any())
+            return BadRequest("شيت التعويضات فارغ.");
 
+        var trackings = dto.Rows
+            .Select(r => r.TrackingNumber?.Trim())
+            .Where(t => !string.IsNullOrEmpty(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var refs = dto.Rows
+            .Select(r => r.OrderRef?.Trim().TrimStart('#'))
+            .Where(r => !string.IsNullOrEmpty(r))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
+        var candidateOrders = await _db.Orders
+            .AsNoTracking()
+            .Include(o => o.Items)
+            .Where(o => !o.OrderNumber.EndsWith("-RTN") &&
+                        ((o.BostaTrackingNumber != null && trackings.Contains(o.BostaTrackingNumber)) ||
+                         (o.ShippingTrackingNumber != null && trackings.Contains(o.ShippingTrackingNumber)) ||
+                         refs.Contains(o.OrderNumber)))
+            .ToListAsync();
+
+        var matched = new List<object>();
+        var unmatched = new List<object>();
+        var seenOrderIds = new HashSet<int>();
+
+        foreach (var row in dto.Rows)
+        {
+            var t = row.TrackingNumber?.Trim() ?? "";
+            var r = row.OrderRef?.Trim().TrimStart('#') ?? "";
+            if (string.IsNullOrEmpty(t) && string.IsNullOrEmpty(r)) continue;
+
+            var order = candidateOrders.FirstOrDefault(o =>
+                (!string.IsNullOrEmpty(t) && (string.Equals(o.BostaTrackingNumber, t, StringComparison.OrdinalIgnoreCase) || string.Equals(o.ShippingTrackingNumber, t, StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(r) && string.Equals(o.OrderNumber, r, StringComparison.OrdinalIgnoreCase)));
+
+            if (order == null)
+            {
+                unmatched.Add(new { trackingNumber = t, orderRef = r, compensationAmount = row.CompensationAmount, reason = row.Reason });
+                continue;
+            }
+
+            if (!seenOrderIds.Add(order.Id)) continue;
+
+            decimal itemsValue = order.TotalAmount > order.DeliveryFee
+                ? order.TotalAmount - order.DeliveryFee
+                : order.Items.Sum(i => Math.Max(0, i.Quantity - i.ReturnedQuantity) * i.UnitPrice);
+            decimal compAmt = Math.Max(0m, row.CompensationAmount);
+            decimal lossAmt = Math.Max(0m, itemsValue - compAmt);
+
+            matched.Add(new
+            {
+                orderId = order.Id,
+                orderNumber = order.OrderNumber,
+                trackingNumber = order.BostaTrackingNumber ?? order.ShippingTrackingNumber ?? t,
+                currentStatus = order.Status.ToString(),
+                itemsValue,
+                compensationAmount = compAmt,
+                lossAmount = lossAmt,
+                reason = string.IsNullOrWhiteSpace(row.Reason) ? "شيت تعويضات بوسطة (بدون إضافة للمخزن)" : row.Reason.Trim(),
+                alreadyCompensated = order.Status == OrderStatus.CourierCompensated
+            });
+        }
+
+        return Ok(new { matched, unmatched });
+    }
+
+    [HttpPost("apply-compensation-excel")]
+    [Authorize(Roles = "Admin,SuperAdmin")]
+    public async Task<IActionResult> ApplyCompensationExcel([FromBody] ApplyCompensationExcelDto dto)
+    {
+        if (dto.Rows == null || !dto.Rows.Any())
+            return BadRequest("لا توجد طلبات محددة للاعتماد.");
+
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "System";
+        int closedCount = 0;
+        decimal totalComp = 0m;
+
+        foreach (var row in dto.Rows)
+        {
+            var note = string.IsNullOrWhiteSpace(dto.SheetReference)
+                ? row.Reason
+                : $"{row.Reason} | مرجع الشيت: {dto.SheetReference}";
+            await _orderService.CloseCourierCompensationAsync(
+                row.OrderId,
+                new CloseCourierCompensationDto(Math.Max(0m, row.CompensationAmount), null, false, note),
+                userId);
+            closedCount++;
+            totalComp += Math.Max(0m, row.CompensationAmount);
+        }
+
+        if (totalComp > 0 && dto.TargetAccountId.HasValue)
+        {
+            try
+            {
+                int? fromAcctId = null;
+                if (dto.ShippingCompanyId.HasValue)
+                {
+                    var comp = await _db.ShippingCompanies.AsNoTracking().FirstOrDefaultAsync(c => c.Id == dto.ShippingCompanyId.Value);
+                    fromAcctId = comp?.AccountId;
+                }
+                if (!fromAcctId.HasValue)
+                {
+                    var fallbackMap = await _db.AccountSystemMappings.AsNoTracking()
+                        .FirstOrDefaultAsync(m => m.Key == "otherIncomeAccountID" || m.Key == "salesReturnAccountID");
+                    fromAcctId = fallbackMap?.AccountId;
+                }
+
+                if (fromAcctId.HasValue)
+                {
+                    var now = TimeHelper.GetEgyptTime();
+                    var voucher = new ReceiptVoucher
+                    {
+                        VoucherNumber = $"RV-COMP-SH-{now:yyyyMMddHHmmss}",
+                        VoucherDate = now,
+                        Amount = totalComp,
+                        CashAccountId = dto.TargetAccountId.Value,
+                        FromAccountId = fromAcctId.Value,
+                        PaymentMethod = VoucherPaymentMethod.BankTransfer,
+                        Reference = string.IsNullOrWhiteSpace(dto.SheetReference) ? $"BOSTA-COMP-{now:yyyyMMdd}" : dto.SheetReference.Trim(),
+                        Description = $"تحصيل شيت تعويضات بوسطة ({closedCount} طلب) بإجمالي {totalComp:N2} ج.م",
+                        CostCenter = OrderSource.Website,
+                        CreatedByUserId = userId,
+                        CreatedAt = now
+                    };
+                    _db.ReceiptVouchers.Add(voucher);
+                    await _db.SaveChangesAsync();
+                    await _accounting.PostReceiptVoucherAsync(voucher);
+                }
+            }
+            catch { }
+        }
+
+        return Ok(new { success = true, closedCount, totalComp });
+    }
+}
+
+public class PreviewCompensationExcelDto
+{
+    public List<CompensationExcelRowDto> Rows { get; set; } = new();
+}
+
+public class CompensationExcelRowDto
+{
+    public string? TrackingNumber { get; set; }
+    public string? OrderRef { get; set; }
+    public decimal CompensationAmount { get; set; }
+    public string? Reason { get; set; }
+}
+
+public class ApplyCompensationExcelDto
+{
+    public int? ShippingCompanyId { get; set; }
+    public int? TargetAccountId { get; set; }
+    public string? SheetReference { get; set; }
+    public List<ApplyCompensationRowDto> Rows { get; set; } = new();
+}
+
+public class ApplyCompensationRowDto
+{
+    public int OrderId { get; set; }
+    public decimal CompensationAmount { get; set; }
+    public string? Reason { get; set; }
 }
 
 public class ImportAsExcelDto
