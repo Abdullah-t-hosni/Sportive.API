@@ -1551,6 +1551,9 @@ public class OrdersController : ControllerBase
         var accountingCore = HttpContext.RequestServices.GetRequiredService<AccountingCoreService>();
 
         var oldPaidAmount = order.PaidAmount;
+        var oldPaymentSummary = order.Payments.Any()
+            ? string.Join(" + ", order.Payments.Select(p => $"{p.Method}: {p.Amount:N2}"))
+            : $"{order.PaymentMethod}: {oldPaidAmount:N2}";
 
         // ── تحديث OrderPayments ──
         _db.OrderPayments.RemoveRange(order.Payments);
@@ -1727,7 +1730,7 @@ public class OrdersController : ControllerBase
         {
             OrderId = order.Id,
             Status = order.Status,
-            Note = $"[إعادة توزيع الدفعات]: {paymentSummary} | المدفوع: {oldPaidAmount:N2} ← {order.PaidAmount:N2} ج.م",
+            Note = $"[إعادة توزيع الدفعات]: {oldPaymentSummary} ← {paymentSummary} | المدفوع: {oldPaidAmount:N2} ← {order.PaidAmount:N2} ج.م",
             ChangedByUserId = redistributorId,
             ChangedByName = redistributorName,
             CreatedAt = TimeHelper.GetEgyptTime()
