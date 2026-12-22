@@ -717,7 +717,11 @@ public class ReturnExchangeRequestsController : ControllerBase
             }
         }
 
-        if (!string.IsNullOrEmpty(filter.Status) && filter.Status != "all")
+        if (filter.ActiveOnly)
+        {
+            query = query.Where(r => r.Status == ReturnExchangeStatus.Pending || r.Status == ReturnExchangeStatus.Approved);
+        }
+        else if (!string.IsNullOrEmpty(filter.Status) && filter.Status != "all")
         {
             if (Enum.TryParse<ReturnExchangeStatus>(filter.Status, true, out var parsedStatus))
             {
@@ -742,16 +746,26 @@ public class ReturnExchangeRequestsController : ControllerBase
                 r.Id.ToString() == s);
         }
 
-        var allList = await query.OrderByDescending(r => r.CreatedAt).ToListAsync();
-
-        // Calculate summary stats
         var summary = new ReturnExchangeRequestSummaryDto
         {
-            Total = allList.Count,
-            Pending = allList.Count(r => r.Status == ReturnExchangeStatus.Pending),
-            Exchanges = allList.Count(r => r.Type == ReturnExchangeType.Exchange),
-            Returns = allList.Count(r => r.Type == ReturnExchangeType.Return)
+            Total = await query.CountAsync(),
+            Pending = await query.CountAsync(r => r.Status == ReturnExchangeStatus.Pending),
+            Exchanges = await query.CountAsync(r => r.Type == ReturnExchangeType.Exchange),
+            Returns = await query.CountAsync(r => r.Type == ReturnExchangeType.Return)
         };
+
+        var orderedQuery = query.OrderByDescending(r => r.CreatedAt);
+        List<ReturnExchangeRequest> allList;
+        if (filter.PageSize.HasValue && filter.PageSize.Value > 0)
+        {
+            int pageSize = Math.Clamp(filter.PageSize.Value, 1, 2000);
+            int page = Math.Max(1, filter.Page ?? 1);
+            allList = await orderedQuery.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync();
+        }
+        else
+        {
+            allList = await orderedQuery.ToListAsync();
+        }
 
         var responseItems = allList.Select(MapToResponseDto).ToList();
 

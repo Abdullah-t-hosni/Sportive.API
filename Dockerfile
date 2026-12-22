@@ -14,6 +14,10 @@ COPY --from=build /app/out .
 # Install mysql-client and font rendering libraries for SkiaSharp support
 RUN apt-get update && apt-get install -y default-mysql-client libfontconfig1 libfreetype6 libharfbuzz0b && rm -rf /var/lib/apt/lists/*
 
+# Tune .NET GC for container memory billing (Workstation GC + aggressive memory return)
+ENV DOTNET_gcServer=0
+ENV DOTNET_GCConserveMemory=9
+ENV DOTNET_GCHeapHardLimitPercent=75
 ENV ASPNETCORE_URLS=http://0.0.0.0:8080
 EXPOSE 8080
 

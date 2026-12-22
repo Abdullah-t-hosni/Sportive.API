@@ -66,7 +66,7 @@ public class MemoryCacheService : ICacheService
         var tenantKey = GetTenantKey(key);
         var options = expiry.HasValue
             ? new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = expiry }
-            : DefaultOptions;
+            : new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = DefaultOptions.AbsoluteExpirationRelativeToNow, SlidingExpiration = DefaultOptions.SlidingExpiration }; options.RegisterPostEvictionCallback((evictedKey, _, _, _) => { if (evictedKey is string k) _keys.TryRemove(k, out _); });
 
         _cache.Set(tenantKey, value, options);
         _keys.TryAdd(tenantKey, 0);

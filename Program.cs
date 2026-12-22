@@ -146,11 +146,18 @@ if (otelEnabled)
             .AddOtlpExporter(opt => opt.Endpoint = new Uri(otelEndpoint!)));
 }
 
-// ── HANGFIRE (Background Jobs) ── minimal in-memory for schema extraction ──
+// ── HANGFIRE (Background Jobs) ── minimal in-memory with capped workers ──
 builder.Services.AddHangfire((provider, config) => config
-    .UseInMemoryStorage()
+    .UseInMemoryStorage(new Hangfire.InMemory.InMemoryStorageOptions
+    {
+        MaxExpirationTime = TimeSpan.FromHours(1)
+    })
     .UseFilter(new TenantJobFilter(provider)));
-builder.Services.AddHangfireServer();
+builder.Services.AddHangfireServer(options =>
+{
+    options.WorkerCount = 2;
+    options.Queues = new[] { "default", "stats" };
+});
 
 // ── RESPONSE COMPRESSION ──────────────────────────────
 builder.Services.AddResponseCompression(options =>
@@ -161,6 +168,8 @@ builder.Services.AddResponseCompression(options =>
 });
 builder.Services.Configure<Microsoft.AspNetCore.ResponseCompression.BrotliCompressionProviderOptions>(
     options => options.Level = System.IO.Compression.CompressionLevel.Fastest);
+builder.Services.Configure<Microsoft.AspNetCore.ResponseCompression.GzipCompressionProviderOptions>(
+    options => options.Level = System.IO.Compression.CompressionLevel.Optimal);
 
 // ── HEALTH CHECKS ─────────────────────────────────────
 builder.Services.AddHealthChecks();
@@ -371,7 +380,11 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(uploadsPath),
     RequestPath = "/uploads",
     ContentTypeProvider = contentTypeProvider,
-    ServeUnknownFileTypes = true
+    ServeUnknownFileTypes = true,
+    OnPrepareResponse = ctx =>
+    {
+        ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=604800, immutable";
+    }
 });
 
 app.UseMiddleware<Sportive.API.Middleware.TenantValidationMiddleware>();
@@ -405,7 +418,7 @@ try
     backgroundJobs.AddOrUpdate<IOutboxProcessor>(
         "ProcessOutbox",
         processor => processor.ProcessMessagesAsync(),
-        "*/5 * * * *");
+        "*/15 * * * *");
 
     // ✅ Daily stats refresh — keeps dashboard KPIs current.
     //    Runs every 15 min (4/hour) which is safe on Hostinger.
@@ -414,11 +427,9 @@ try
         service => service.UpdateDailyStatsAsync(TimeHelper.GetEgyptTime()),
         "*/15 * * * *");
 
-    // ✅ Daily Database Backup — runs every night at 2:00 AM Egypt Time (23:00 UTC)
-    backgroundJobs.AddOrUpdate<IBackupService>(
-        "DailyDatabaseBackup",
-        service => service.RunBackupAsync("Scheduled", System.Threading.CancellationToken.None),
-        "0 23 * * *");
+    // ✅ Daily Database Backup is handled exclusively by BackupHostedService
+    //    (removed duplicate Hangfire "DailyDatabaseBackup" job to prevent double DB pulls & RAM spikes).
+    backgroundJobs.RemoveIfExists("DailyDatabaseBackup");
 
     // ── Nightly jobs (commented out — heavy DB load, re-enable on dedicated server) ──
     //     backgroundJobs.AddOrUpdate<IOrderService>(

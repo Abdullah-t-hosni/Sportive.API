@@ -48,6 +48,9 @@ public class ReturnExchangeRequestListFilterDto
     public string? Type { get; set; }
     public string? Status { get; set; }
     public string? Search { get; set; }
+    public bool ActiveOnly { get; set; } = false;
+    public int? Page { get; set; }
+    public int? PageSize { get; set; }
 }
 
 public class ReturnExchangeRequestSummaryDto
