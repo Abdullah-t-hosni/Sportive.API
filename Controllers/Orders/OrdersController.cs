@@ -1915,6 +1915,33 @@ public class OrdersController : ControllerBase
         return Ok(new { message = _translator.Get("Orders.Unarchived") });
     }
 
+    [HttpPost("{id}/close-courier-compensation")]
+    [RequirePermission(ModuleKeys.Orders, requireEdit: true)]
+    public async Task<IActionResult> CloseCourierCompensation(int id, [FromBody] CloseCourierCompensationDto dto)
+    {
+        try
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "System";
+            var updated = await _orderService.CloseCourierCompensationAsync(id, dto, userId);
+            try
+            {
+                await _audit.LogAsync("CloseCourierCompensation", "Order", id.ToString(),
+                    $"Closed order #{updated.OrderNumber} as CourierCompensated (Comp={dto.CompensationAmount}, InSettlement={dto.IsInSettlement})",
+                    userId, User.FindFirstValue(ClaimTypes.Name));
+            }
+            catch { }
+            return Ok(updated);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
     [HttpPost("archive-batch")]
     [RequirePermission(ModuleKeys.Orders, requireEdit: true)]
     public async Task<IActionResult> ArchiveBatch([FromBody] ArchiveBatchDto dto)

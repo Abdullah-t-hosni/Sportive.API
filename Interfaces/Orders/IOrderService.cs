@@ -22,4 +22,5 @@ public interface IOrderService
     Task SyncAllOrderAccountingAsync(int? daysLimit = null);
     Task UpdateSalesReturnAsync(string reference, UpdateSalesReturnDto dto, string updatedByUserId);
     Task<bool> MarkReviewRequestedAsync(int orderId, int itemId);
+    Task<OrderDetailDto> CloseCourierCompensationAsync(int orderId, CloseCourierCompensationDto dto, string updatedByUserId);
 }

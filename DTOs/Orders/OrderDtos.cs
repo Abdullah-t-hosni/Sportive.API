@@ -204,7 +204,10 @@ public record OrderSummaryDto(
     decimal SubTotal = 0,
     decimal? PrepaidDiscount = 0,
     string? CustomerSecondaryPhone = null,
-    string? ShareHash = null
+    string? ShareHash = null,
+    decimal? CourierCompensationAmount = null,
+    decimal? CourierLossAmount = null,
+    bool? CourierCompensationInSettlement = null
 );
 
 public record StorePickupItemDto(
@@ -289,7 +292,17 @@ public record OrderDetailDto(
     int? ParentOrderId = null,
     string? ParentOrderNumber = null,
     bool IsExchangeOrder = false,
-    string? ExchangeReturnDescription = null
+    string? ExchangeReturnDescription = null,
+    decimal? CourierCompensationAmount = null,
+    decimal? CourierLossAmount = null,
+    bool? CourierCompensationInSettlement = null
+);
+
+public record CloseCourierCompensationDto(
+    decimal CompensationAmount,
+    int? CompensationAccountId = null,
+    bool IsInSettlement = false,
+    string? Reason = null
 );
 
 public record UpdateBostaShipmentDto(

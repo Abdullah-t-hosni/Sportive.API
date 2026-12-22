@@ -83,6 +83,7 @@ public class ExportController : ControllerBase
             OrderStatus.Returned => "مرتجع كامل",
             OrderStatus.PartiallyReturned => "مرتجع جزئي",
             OrderStatus.ReturnInShipping => "مرتجع لدى الشحن",
+            OrderStatus.CourierCompensated => "تعويض / مشكلة شحن",
             _ => s.ToString()
         };
 

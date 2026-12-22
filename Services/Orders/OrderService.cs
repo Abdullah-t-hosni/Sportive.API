@@ -215,7 +215,10 @@ public class OrderService : IOrderService
             o.SubTotal,
             o.PrepaidDiscount,
             o.Customer != null ? o.Customer.SecondaryPhone : null,
-            null
+            null,
+            o.CourierCompensationAmount,
+            o.CourierLossAmount,
+            o.CourierCompensationInSettlement
         ));
     }
 
@@ -454,7 +457,10 @@ public class OrderService : IOrderService
             o.ParentOrderId,
             o.ParentOrderNumber,
             o.IsExchangeOrder,
-            o.ExchangeReturnDescription
+            o.ExchangeReturnDescription,
+            o.CourierCompensationAmount,
+            o.CourierLossAmount,
+            o.CourierCompensationInSettlement
         );
     }
 
@@ -5625,6 +5631,127 @@ public class OrderService : IOrderService
         if (!string.IsNullOrEmpty(canR)) return canR;
 
         return "N/A";
+    }
+
+    public async Task<OrderDetailDto> CloseCourierCompensationAsync(int orderId, CloseCourierCompensationDto dto, string updatedByUserId)
+    {
+        var order = await _db.Orders
+            .Include(o => o.Items)
+            .Include(o => o.StatusHistory)
+            .Include(o => o.ShippingCompany)
+            .FirstOrDefaultAsync(o => o.Id == orderId);
+
+        if (order == null)
+            throw new KeyNotFoundException("الطلب غير موجود");
+
+        decimal itemsValue = order.TotalAmount > order.DeliveryFee
+            ? order.TotalAmount - order.DeliveryFee
+            : order.Items.Sum(i => Math.Max(0, i.Quantity - i.ReturnedQuantity) * i.UnitPrice);
+
+        decimal compAmt = Math.Max(0m, dto.CompensationAmount);
+        decimal lossAmt = Math.Max(0m, itemsValue - compAmt);
+
+        string settlementTag = dto.IsInSettlement
+            ? "ضمن تسوية الشحن"
+            : (dto.CompensationAccountId.HasValue ? "شيت تعويضات منفصل (تم التحصيل بالخزنة/البنك)" : "شيت تعويضات منفصل");
+        string compText = compAmt > 0 ? $"تعويض: {compAmt:N0} ج.م ({settlementTag})" : "بدون تعويض";
+        string lossText = lossAmt > 0 ? $"خسارة شحن: {lossAmt:N0} ج.م" : "تعويض كامل";
+        string reasonText = string.IsNullOrWhiteSpace(dto.Reason)
+            ? "رفض استلام الطرد / مشكلة شحن (بدون إضافة للمخزن)"
+            : dto.Reason.Trim();
+        string fullNote = $"[تعويض/مشكلة شحن] {compText} | {lossText} | {reasonText}";
+
+        var now = TimeHelper.GetEgyptTime();
+        order.Status = OrderStatus.CourierCompensated;
+        order.CourierCompensationAmount = compAmt;
+        order.CourierLossAmount = lossAmt;
+        order.CourierCompensationInSettlement = dto.IsInSettlement;
+        order.UpdatedAt = now;
+        order.AdminNotes = string.IsNullOrWhiteSpace(order.AdminNotes)
+            ? fullNote
+            : $"{order.AdminNotes} | {fullNote}";
+
+        string? changedByName = null;
+        if (!string.IsNullOrEmpty(updatedByUserId))
+        {
+            var u = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == updatedByUserId);
+            changedByName = u?.FullName ?? u?.UserName ?? updatedByUserId;
+        }
+
+        _db.OrderStatusHistories.Add(new OrderStatusHistory
+        {
+            OrderId = order.Id,
+            Status = OrderStatus.CourierCompensated,
+            Note = fullNote,
+            ChangedByUserId = updatedByUserId,
+            ChangedByName = changedByName,
+            CreatedAt = now
+        });
+
+        // Close any open return/exchange requests on this order without restocking
+        var openRequests = await _db.ReturnExchangeRequests
+            .Where(r => r.OrderId == order.Id && (r.Status == ReturnExchangeStatus.Pending || r.Status == ReturnExchangeStatus.Approved))
+            .ToListAsync();
+        foreach (var req in openRequests)
+        {
+            req.Status = ReturnExchangeStatus.Completed;
+            req.AdminNotes = string.IsNullOrWhiteSpace(req.AdminNotes) ? fullNote : $"{req.AdminNotes} | {fullNote}";
+            req.UpdatedAt = now;
+        }
+
+        await _db.SaveChangesAsync();
+
+        // Optional separate receipt voucher when compensation was received outside settlement
+        if (compAmt > 0 && !dto.IsInSettlement && dto.CompensationAccountId.HasValue)
+        {
+            try
+            {
+                int? fromAcctId = order.ShippingCompany?.AccountId;
+                if (!fromAcctId.HasValue)
+                {
+                    var fallbackMap = await _db.AccountSystemMappings.AsNoTracking()
+                        .FirstOrDefaultAsync(m => m.Key == "otherIncomeAccountID" || m.Key == "salesReturnAccountID");
+                    fromAcctId = fallbackMap?.AccountId;
+                }
+
+                if (fromAcctId.HasValue)
+                {
+                    var voucher = new ReceiptVoucher
+                    {
+                        VoucherNumber = $"RV-COMP-{order.Id}-{now:HHmmss}",
+                        VoucherDate = now,
+                        Amount = compAmt,
+                        CashAccountId = dto.CompensationAccountId.Value,
+                        FromAccountId = fromAcctId.Value,
+                        CustomerId = order.CustomerId,
+                        PaymentMethod = VoucherPaymentMethod.BankTransfer,
+                        Reference = $"{order.OrderNumber}-COMP",
+                        Description = fullNote,
+                        CostCenter = order.Source,
+                        BranchId = order.BranchId,
+                        CreatedByUserId = updatedByUserId,
+                        CreatedAt = now,
+                        OrderId = order.Id
+                    };
+                    _db.ReceiptVouchers.Add(voucher);
+                    await _db.SaveChangesAsync();
+                    await _accounting.PostReceiptVoucherAsync(voucher, order.Id);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to post separate compensation ReceiptVoucher for Order {OrderNumber}", order.OrderNumber);
+            }
+        }
+
+        try
+        {
+            _dashboardEvents.NotifyTransactionOccurred(order.CreatedAt);
+            _dashboardEvents.TriggerImmediateProcessing();
+        }
+        catch { }
+
+        return (await GetOrderByIdAsync(order.Id))!;
     }
 }
 

@@ -12,6 +12,7 @@ public enum OrderStatus
     Returned = 8,       // مرتجع كامل
     PartiallyReturned = 9, // مرتجع جزئي
     ReturnInShipping = 10, // مرتجع لدى شركة الشحن 🚚
+    CourierCompensated = 11, // تعويض / مشكلة شحن (بدون استلام مخزني)
 }
 
 public enum FulfillmentType
@@ -147,6 +148,11 @@ public class Order : BaseEntity
     public DateTime? ReturnCourierSettlementDate { get; set; }
     public string? ReturnCourierSettlementReference { get; set; }
     public decimal? ReturnActualDeliveryCost { get; set; }
+
+    // Courier Compensation / Loss Tracking (رفض طرد / تعويض شحن بدون استلام مخزني)
+    public decimal? CourierCompensationAmount { get; set; }
+    public decimal? CourierLossAmount { get; set; }
+    public bool? CourierCompensationInSettlement { get; set; }
 
     // Exchange Order Linking (ربط طلب الاستبدال بالطلب الأصلي)
     public int? ParentOrderId { get; set; }
