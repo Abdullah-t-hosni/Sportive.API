@@ -62,7 +62,7 @@ public class BackupController : ControllerBase
             sizeMb      = Math.Round((double)r.FileSizeBytes / 1024 / 1024, 2),
             r.DurationMs, r.Success,
             r.EmailSent, r.EmailError, r.Error,
-            r.TriggerType, r.CreatedAt,
+            r.TriggerType, CreatedAt = DateTime.SpecifyKind(r.CreatedAt, DateTimeKind.Utc),
         }));
     }
 
