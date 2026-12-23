@@ -30,6 +30,7 @@ namespace Sportive.API.Controllers.HR
         {
             public double? Latitude { get; set; }
             public double? Longitude { get; set; }
+            public double? Accuracy { get; set; }
         }
 
         private static double GetDistanceMeters(double lat1, double lon1, double lat2, double lon2)
@@ -84,9 +85,18 @@ namespace Sportive.API.Controllers.HR
                         request.Latitude.Value, request.Longitude.Value,
                         branch.Latitude.Value, branch.Longitude.Value);
 
-                    if (distance > branch.AllowedPunchRadiusMeters)
+                    // Account for indoor GPS/Wi-Fi accuracy uncertainty (capped at 100m to prevent spoofing/remote punches)
+                    var accuracyBuffer = request.Accuracy.HasValue && request.Accuracy.Value > 0
+                        ? Math.Min(request.Accuracy.Value, 100.0)
+                        : 0.0;
+                    var effectiveDistance = Math.Max(0.0, distance - accuracyBuffer);
+
+                    if (effectiveDistance > branch.AllowedPunchRadiusMeters)
                     {
-                        return BadRequest(new { message = $"أنت بعيد عن مقر الفرع. مسموح بتسجيل البصمة داخل نطاق {branch.AllowedPunchRadiusMeters} متراً، ولكنك تبعد حالياً {Math.Round(distance)} متراً." });
+                        var accuracyNote = request.Accuracy.HasValue && request.Accuracy.Value > 50
+                            ? $" (دقة تحديد الموقع الحالية ±{Math.Round(request.Accuracy.Value)} متراً)"
+                            : "";
+                        return BadRequest(new { message = $"أنت بعيد عن مقر الفرع. مسموح بتسجيل البصمة داخل نطاق {branch.AllowedPunchRadiusMeters} متراً، ولكنك تبعد حالياً {Math.Round(distance)} متراً{accuracyNote}." });
                     }
                 }
             }
