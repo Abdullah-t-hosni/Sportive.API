@@ -68,6 +68,11 @@ public class CustomersController : ControllerBase
         [FromQuery] DateTime? toDate = null) =>
         Ok(await _customers.GetRfmDataAsync(branchId, categoryId, source, fromDate, toDate));
 
+    [RequirePermission(ModuleKeys.Customers + "," + ModuleKeys.Pos + "," + ModuleKeys.Orders)]
+    [HttpGet("tab-counts")]
+    public async Task<IActionResult> GetTabCounts([FromQuery] string? source = null) =>
+        Ok(await _customers.GetTabCountsAsync(source));
+
     [RequirePermission(ModuleKeys.Customers)]
     [HttpGet("insights")]
     public async Task<IActionResult> GetInsights() =>

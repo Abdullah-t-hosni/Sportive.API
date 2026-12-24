@@ -1310,6 +1310,63 @@ public class CustomerService : ICustomerService
 
     public record CachedCustomerPhone(int CustomerId, string CleanPhone);
 
+    public async Task<CustomerTabCountsDto> GetTabCountsAsync(string? source = null)
+    {
+        var staffRoleIds = await _db.Roles
+            .Where(r => r.Name != null && AppRoles.StaffRoles.Contains(r.Name))
+            .Select(r => r.Id)
+            .ToListAsync();
+
+        var staffUserIds = await _db.UserRoles
+            .Where(ur => staffRoleIds.Contains(ur.RoleId))
+            .Select(ur => ur.UserId)
+            .ToListAsync();
+
+        var query = _db.Customers
+            .AsNoTracking()
+            .Where(c => c.AppUserId == null || !staffUserIds.Contains(c.AppUserId))
+            .AsQueryable();
+
+        if (!string.IsNullOrEmpty(source) && !source.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            if (source.Equals("Website", StringComparison.OrdinalIgnoreCase))
+                query = query.Where(c => c.AppUserId != null || c.Orders.Any(o => o.Source == OrderSource.Website));
+            else if (source.Equals("POS", StringComparison.OrdinalIgnoreCase))
+                query = query.Where(c => c.AppUserId == null && !c.Orders.Any(o => o.Source == OrderSource.Website));
+        }
+
+        var accountSets = await PartnerLedgerHelper.ResolvePartnerAccountSetsAsync(_db);
+        var custAccIds = accountSets.CustomerAccountIds.ToList();
+        var cashAccIds = accountSets.CashAndWalletAccountIds.ToList();
+
+        var projected = query.Select(c => new
+        {
+            Balance = ((c.MainAccount != null && c.MainAccount.Code != "1107" && c.MainAccountId != accountSets.CustomerControlAccountId && (c.MainAccount.Code != null && c.MainAccount.Code.Length > 4)) ? c.MainAccount.OpeningBalance : 0)
+                + (_db.JournalLines
+                    .Where(l => l.CustomerId == c.Id
+                             && l.JournalEntry.Status == JournalEntryStatus.Posted
+                             && l.JournalEntry.ReversalOfId == null)
+                    .Where(l => custAccIds.Contains(l.AccountId) || (c.MainAccountId.HasValue && !cashAccIds.Contains(c.MainAccountId.Value) && l.AccountId == c.MainAccountId.Value))
+                    .Sum(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0),
+            OrderTotal = c.Orders.Where(o => o.Status != OrderStatus.Cancelled).Sum(o => (decimal?)o.TotalAmount) ?? 0
+        });
+
+        var agg = await projected
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                All = g.Count(),
+                Debtors = g.Count(x => x.Balance > 0),
+                Creditors = g.Count(x => x.Balance < 0),
+                Vip = g.Count(x => x.OrderTotal >= 5000m)
+            })
+            .FirstOrDefaultAsync();
+
+        return agg == null
+            ? new CustomerTabCountsDto(0, 0, 0, 0)
+            : new CustomerTabCountsDto(agg.All, agg.Debtors, agg.Creditors, agg.Vip);
+    }
+
     public async Task<int> BulkUpdateCategoryAsync(List<int> customerIds, int categoryId)
     {
         if (customerIds == null || customerIds.Count == 0)

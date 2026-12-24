@@ -37,4 +37,7 @@ public interface ICustomerService
     Task EvaluateCustomerCategoryAsync(int customerId);
     Task<int> BulkUpdateCategoryAsync(List<int> customerIds, int categoryId);
     Task<CustomerInsightsDto> GetInsightsAsync();
+    Task<CustomerTabCountsDto> GetTabCountsAsync(string? source = null);
 }
+
+public record CustomerTabCountsDto(int All, int Debtors, int Creditors, int Vip);
