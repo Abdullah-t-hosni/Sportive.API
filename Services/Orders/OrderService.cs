@@ -3483,13 +3483,49 @@ public class OrderService : IOrderService
             _ = PostOrderPaymentWithRetryAsync(orderId);
         }
 
-        if (dto.Status == OrderStatus.Returned && oldStatus != OrderStatus.Returned)
+        if (dto.Status == OrderStatus.ReturnInShipping &&
+            oldStatus != OrderStatus.ReturnInShipping &&
+            oldStatus != OrderStatus.Returned &&
+            oldStatus != OrderStatus.PartiallyReturned)
         {
-            bool isReturnedFromCourier = order.Source != OrderSource.POS && oldStatus >= OrderStatus.OutForDelivery;
-            bool isManufacturingDefect = dto.IsManufacturingDefect || dto.Note?.Contains("عيب تصنيع") == true || dto.Note?.Contains("صنف خطأ") == true || dto.Note?.Contains("Manufacturing") == true || dto.Note?.Contains("Wrong Item") == true;
-            bool chargeReturnShipping = isReturnedFromCourier && !isManufacturingDefect;
-            decimal returnShippingFee = chargeReturnShipping ? order.DeliveryFee : 0;
-            _ = PostSalesReturnWithRetryAsync(orderId, dto.RefundAccountId, false, chargeReturnShipping, returnShippingFee, isReturnedFromCourier);
+            bool hasActiveReturnEntry = await _db.JournalEntries.AnyAsync(e =>
+                e.Type == JournalEntryType.SalesReturn &&
+                e.Status != JournalEntryStatus.Reversed &&
+                (e.OrderId == orderId || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-RTN"))));
+
+            if (!hasActiveReturnEntry)
+            {
+                _ = PostSalesReturnWithRetryAsync(orderId, null, false, false, 0, isReturnedFromCourier: true);
+            }
+        }
+        else if (dto.Status == OrderStatus.Returned && oldStatus != OrderStatus.Returned)
+        {
+            bool hasActiveReturnEntry = await _db.JournalEntries.AnyAsync(e =>
+                e.Type == JournalEntryType.SalesReturn &&
+                e.Status != JournalEntryStatus.Reversed &&
+                (e.OrderId == orderId || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-RTN"))));
+
+            if (hasActiveReturnEntry)
+            {
+                bool hasWarehouseTransfer = await _db.JournalEntries.AnyAsync(e =>
+                    e.Status != JournalEntryStatus.Reversed &&
+                    (e.OrderId == orderId || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-WH-RTN-"))) &&
+                    e.Reference != null && e.Reference.Contains("-WH-RTN-"));
+
+                if (!hasWarehouseTransfer)
+                {
+                    _ = PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
+                }
+            }
+            else
+            {
+                bool isDeliveryOrder = order.Source != OrderSource.POS && oldStatus >= OrderStatus.OutForDelivery;
+                bool isManufacturingDefect = dto.IsManufacturingDefect || dto.Note?.Contains("عيب تصنيع") == true || dto.Note?.Contains("صنف خطأ") == true || dto.Note?.Contains("Manufacturing") == true || dto.Note?.Contains("Wrong Item") == true;
+                bool chargeReturnShipping = isDeliveryOrder && !isManufacturingDefect;
+                decimal returnShippingFee = chargeReturnShipping ? order.DeliveryFee : 0;
+                // Since the order is now Returned (confirmed at warehouse), inventory goes directly to main Inventory
+                _ = PostSalesReturnWithRetryAsync(orderId, dto.RefundAccountId, false, chargeReturnShipping, returnShippingFee, isReturnedFromCourier: false);
+            }
 
             // ✅ REVERSE LOYALTY POINTS ON FULL RETURN
             if (order.CustomerId > 0)
@@ -3502,6 +3538,18 @@ public class OrderService : IOrderService
                 {
                     _logger.LogError(ex, "Error reversing loyalty points for status Returned on order {OrderId}", orderId);
                 }
+            }
+        }
+        else if (dto.Status == OrderStatus.PartiallyReturned && oldStatus == OrderStatus.ReturnInShipping)
+        {
+            bool hasWarehouseTransfer = await _db.JournalEntries.AnyAsync(e =>
+                e.Status != JournalEntryStatus.Reversed &&
+                (e.OrderId == orderId || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-WH-RTN-"))) &&
+                e.Reference != null && e.Reference.Contains("-WH-RTN-"));
+
+            if (!hasWarehouseTransfer)
+            {
+                _ = PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
             }
         }
         else if (dto.Status == OrderStatus.Cancelled && oldStatus != OrderStatus.Cancelled)
@@ -3929,6 +3977,45 @@ public class OrderService : IOrderService
                     $"Automated payment collection failed for order ID:{orderId}. Reason: {ex.Message}",
                     "Alert"
                 );
+            }
+        }
+    }
+
+    private async Task PostWarehouseReceiptFromCourierWithRetryAsync(int orderId)
+    {
+        const int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var accounting = scope.ServiceProvider.GetRequiredService<IAccountingService>();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var order = await db.Orders
+                    .Include(o => o.Items).ThenInclude(i => i.Product)
+                    .FirstAsync(o => o.Id == orderId);
+
+                var returnedItems = order.Items.Any(i => i.ReturnedQuantity > 0)
+                    ? order.Items.Where(i => i.ReturnedQuantity > 0).Select(i => new OrderItem
+                    {
+                        ProductId = i.ProductId,
+                        ProductVariantId = i.ProductVariantId,
+                        Quantity = i.ReturnedQuantity,
+                        Product = i.Product
+                    }).ToList()
+                    : null;
+
+                await accounting.PostWarehouseReceiptFromCourierAsync(order, 0, returnedItems);
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts)
+            {
+                _logger.LogWarning(ex, "[Accounting] PostWarehouseReceiptFromCourier attempt {Attempt}/{Max} failed for order {OrderId}. Retrying...", attempt, maxAttempts, orderId);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[Accounting] PostWarehouseReceiptFromCourier permanently failed for order {OrderId} after {Max} attempts.", orderId, maxAttempts);
             }
         }
     }

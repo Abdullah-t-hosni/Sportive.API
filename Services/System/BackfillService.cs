@@ -158,7 +158,7 @@ public class BackfillService : IBackfillService
             .Include(o => o.Customer)
             .Include(o => o.Payments)
             .Include(o => o.StatusHistory)
-            .Where(o => o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.Returned || o.Items.Any(i => i.ReturnedQuantity > 0))
+            .Where(o => o.Status == OrderStatus.PartiallyReturned || o.Status == OrderStatus.Returned || o.Status == OrderStatus.ReturnInShipping || o.Items.Any(i => i.ReturnedQuantity > 0))
             .Where(o => !_db.JournalEntries.Any(e => e.OrderId == o.Id && e.Type == JournalEntryType.SalesReturn && e.Status != JournalEntryStatus.Reversed))
             .ToListAsync();
 
@@ -173,17 +173,20 @@ public class BackfillService : IBackfillService
             try
             {
                 var returnedItems = order.Items.Where(i => i.ReturnedQuantity > 0).ToList();
-                bool isFullReturn = order.Status == OrderStatus.Returned || (order.Items.Any() && order.Items.All(i => i.Quantity == i.ReturnedQuantity));
+                bool isReturnedFromCourier = order.Status == OrderStatus.ReturnInShipping;
+                bool isFullReturn = order.Status == OrderStatus.Returned ||
+                                    (isReturnedFromCourier && !returnedItems.Any()) ||
+                                    (order.Items.Any() && order.Items.All(i => i.Quantity == i.ReturnedQuantity));
 
                 var returnDate = order.StatusHistory
-                    .Where(h => h.Status == OrderStatus.PartiallyReturned || h.Status == OrderStatus.Returned)
+                    .Where(h => h.Status == OrderStatus.PartiallyReturned || h.Status == OrderStatus.Returned || h.Status == OrderStatus.ReturnInShipping)
                     .OrderByDescending(h => h.CreatedAt)
                     .Select(h => (DateTime?)h.CreatedAt)
                     .FirstOrDefault() ?? order.UpdatedAt ?? order.CreatedAt;
 
                 if (isFullReturn)
                 {
-                    await _accounting.PostSalesReturnAsync(order, overrideDate: returnDate);
+                    await _accounting.PostSalesReturnAsync(order, isReturnedFromCourier: isReturnedFromCourier, overrideDate: returnDate);
                     successCount++;
                 }
                 else if (returnedItems.Any())

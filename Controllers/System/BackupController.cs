@@ -66,6 +66,44 @@ public class BackupController : ControllerBase
         }));
     }
 
+    // ── POST /api/backup/download-ticket/{id} ─────────
+    // إصدار تذكرة تحميل مؤقتة لبدء التحميل المباشر من المتصفح بدون تحميل الملف في الذاكرة
+    [HttpPost("download-ticket/{id}")]
+    public async Task<IActionResult> CreateDownloadTicket(int id)
+    {
+        var record = await _backup.GetByIdAsync(id);
+        if (record == null) return NotFound(new { message = _t.Get("Backup.NotFound") });
+        if (string.IsNullOrEmpty(record.FilePath))
+            return NotFound(new { message = _t.Get("Backup.FilePathNotSet") });
+        if (!System.IO.File.Exists(record.FilePath))
+            return NotFound(new { message = _t.Get("Backup.FileDeleted") });
+
+        var ticket = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
+        _cache.Set($"BackupDownloadTicket_{ticket}", id, TimeSpan.FromMinutes(3));
+
+        return Ok(new { ticket, fileName = record.FileName });
+    }
+
+    // ── GET /api/backup/stream/{id}?ticket=... ────────
+    [HttpGet("stream/{id}")]
+    [AllowAnonymous]
+    public async Task<IActionResult> StreamWithTicket(int id, [FromQuery] string? ticket)
+    {
+        if (string.IsNullOrWhiteSpace(ticket) ||
+            !_cache.TryGetValue($"BackupDownloadTicket_{ticket}", out int allowedId) ||
+            allowedId != id)
+        {
+            return Unauthorized(new { message = "رابط التحميل غير صالح أو انتهت صلاحيته." });
+        }
+
+        var record = await _backup.GetByIdAsync(id);
+        if (record == null || string.IsNullOrEmpty(record.FilePath) || !System.IO.File.Exists(record.FilePath))
+            return NotFound(new { message = _t.Get("Backup.FileDeleted") });
+
+        var stream = new FileStream(record.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        return File(stream, "application/gzip", record.FileName, enableRangeProcessing: true);
+    }
+
     // ── GET /api/backup/download/{id} ─────────────────
     // تحميل ملف النسخة مباشرة (لو موجود محلياً)
     [HttpGet("download/{id}")]
@@ -80,8 +118,8 @@ public class BackupController : ControllerBase
             return NotFound(new { message = _t.Get("Backup.FileDeleted") });
 
         // 🛡️ Safe streaming for large files
-        var stream = new FileStream(record.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
-        return File(stream, "application/gzip", record.FileName);
+        var stream = new FileStream(record.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        return File(stream, "application/gzip", record.FileName, enableRangeProcessing: true);
     }
 
     [HttpPost("restore/request-otp")]
