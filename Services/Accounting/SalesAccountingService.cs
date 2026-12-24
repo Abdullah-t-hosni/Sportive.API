@@ -1037,19 +1037,20 @@ public class SalesAccountingService
     {
         if (order == null || order.Source == OrderSource.POS) return;
 
-        // Digital payments (Vodafone, InstaPay, CreditCard, Bank) were already settled at order confirmation
-        // UNLESS only a partial deposit was paid (PaidAmount < TotalAmount and PaymentStatus != Paid)
-        bool isDigitalPrepaid = order.PaymentMethod == PaymentMethod.Vodafone ||
-                                order.PaymentMethod == PaymentMethod.InstaPay ||
-                                order.PaymentMethod == PaymentMethod.CreditCard ||
-                                order.PaymentMethod == PaymentMethod.Bank;
+        // Digital payments & CustomerBalance (exchanges paid from credit) were already settled at order confirmation/creation
+        // UNLESS only a partial amount was paid (PaidAmount < TotalAmount and PaymentStatus != Paid)
+        bool isPrepaidOrBalance = order.PaymentMethod == PaymentMethod.Vodafone ||
+                                  order.PaymentMethod == PaymentMethod.InstaPay ||
+                                  order.PaymentMethod == PaymentMethod.CreditCard ||
+                                  order.PaymentMethod == PaymentMethod.Bank ||
+                                  order.PaymentMethod == PaymentMethod.CustomerBalance;
 
-        if (isDigitalPrepaid && (order.PaymentStatus == PaymentStatus.Paid || order.PaidAmount >= order.TotalAmount))
+        if (isPrepaidOrBalance && (order.PaymentStatus == PaymentStatus.Paid || order.PaidAmount >= order.TotalAmount))
             return;
 
         decimal amountToCollect = (order.PaidAmount > 0 && order.PaidAmount < order.TotalAmount)
             ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2))
-            : (isDigitalPrepaid ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2)) : order.TotalAmount);
+            : (isPrepaidOrBalance ? Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2)) : order.TotalAmount);
         if (amountToCollect <= 0) return;
 
         // 1. Find Shipping Company strictly from Order
