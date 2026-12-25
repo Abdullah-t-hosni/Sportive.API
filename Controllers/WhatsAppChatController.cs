@@ -2078,6 +2078,12 @@ public class WhatsAppChatController : ControllerBase
             return BadRequest(new { success = false, error = "Phone and message are required" });
 
         var cleanSession = string.Equals(request.Session, "pos", StringComparison.OrdinalIgnoreCase) ? "pos" : "store";
+        if (cleanSession == "pos")
+        {
+            var settings = await _db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
+            if (WhatsAppSecretHelper.IsPosSharingStoreSession(settings))
+                cleanSession = "store";
+        }
         var targetBase = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, cleanSession, request.GatewayUrl);
         var secret = WhatsAppSecretHelper.ResolveApiSecret(_config);
         var (_, intlPhone, _) = WhatsAppSecretHelper.NormalizeEgyptianPhoneVariants(request.Phone);

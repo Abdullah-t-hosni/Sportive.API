@@ -60,67 +60,74 @@ public class WhatsAppApiService : IWhatsAppApiService
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Sportive.API.Data.AppDbContext>();
-            var storeSettings = await db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
-
-            var serviceUrl = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(db, _config, isPos ? "pos" : "store");
-
-            var targetUri = $"{serviceUrl.TrimEnd('/')}/send";
+            var settings = await db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
             var apiSecret = WhatsAppSecretHelper.ResolveApiSecret(_config);
 
-            // 🔄 Retry loop: 2 attempts with 2s delay and bounded 20s timeout per attempt
-            for (int attempt = 1; attempt <= 2; attempt++)
-            {
-                try
-                {
-                    var targetSession = isPos ? "pos" : "store";
-                    var payload = new
-                    {
-                        phone = formattedPhone,
-                        message = messageText,
-                        session = targetSession,
-                        secret = apiSecret
-                    };
+            var useStoreSession = !isPos || WhatsAppSecretHelper.IsPosSharingStoreSession(settings);
+            var targetSession = useStoreSession ? "store" : "pos";
+            var serviceUrl = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(db, _config, targetSession);
 
-                    _logger.LogInformation("[WhatsApp Attempt {Attempt}/2] Sending message via Gateway {Url} ({Session}) to {Phone}", attempt, targetUri, targetSession, formattedPhone);
-
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                    using var request = new HttpRequestMessage(HttpMethod.Post, targetUri);
-                    request.Headers.Add("x-session-id", targetSession);
-                    request.Headers.Add("x-whatsapp-secret", apiSecret);
-                    request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-
-                    var response = await _httpClient.SendAsync(request, cts.Token);
-                    if (response.IsSuccessStatusCode)
-                    {
-                        _logger.LogInformation("[WhatsApp] Message successfully sent via Gateway to {Phone}", formattedPhone);
-                        return true;
-                    }
-
-                    var errorResponse = await response.Content.ReadAsStringAsync();
-                    _logger.LogWarning("[WhatsApp Attempt {Attempt}/2] Gateway API Error ({StatusCode}): {Error}", attempt, response.StatusCode, errorResponse);
-                    if (response.StatusCode == System.Net.HttpStatusCode.BadRequest ||
-                        response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
-                    {
-                        return false;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "[WhatsApp Attempt {Attempt}/2] Exception sending to Gateway for {Phone}", attempt, formattedPhone);
-                }
-
-                if (attempt < 2)
-                {
-                    await Task.Delay(2000);
-                }
-            }
-
-            return false;
+            return await TrySendViaGatewayAsync(serviceUrl, targetSession, formattedPhone, messageText, apiSecret);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to send message via WhatsApp Gateway for {Phone}", phoneNumber);
             return false;
         }
+    }
+
+    private async Task<bool> TrySendViaGatewayAsync(string serviceUrl, string targetSession, string formattedPhone, string messageText, string apiSecret)
+    {
+        var targetUri = $"{serviceUrl.TrimEnd('/')}/send";
+
+        // 🔄 Retry loop: 2 attempts with 2s delay and bounded 20s timeout per attempt
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            try
+            {
+                var payload = new
+                {
+                    phone = formattedPhone,
+                    message = messageText,
+                    session = targetSession,
+                    secret = apiSecret
+                };
+
+                _logger.LogInformation("[WhatsApp Attempt {Attempt}/2] Sending message via Gateway {Url} ({Session}) to {Phone}", attempt, targetUri, targetSession, formattedPhone);
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var request = new HttpRequestMessage(HttpMethod.Post, targetUri);
+                request.Headers.Add("x-session-id", targetSession);
+                request.Headers.Add("x-whatsapp-secret", apiSecret);
+                request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+                var response = await _httpClient.SendAsync(request, cts.Token);
+                if (response.IsSuccessStatusCode)
+                {
+                    _logger.LogInformation("[WhatsApp] Message successfully sent via Gateway ({Session}) to {Phone}", targetSession, formattedPhone);
+                    return true;
+                }
+
+                var errorResponse = await response.Content.ReadAsStringAsync();
+                _logger.LogWarning("[WhatsApp Attempt {Attempt}/2] Gateway API Error ({StatusCode}) for {Session}: {Error}", attempt, response.StatusCode, targetSession, errorResponse);
+                if (response.StatusCode == System.Net.HttpStatusCode.BadRequest ||
+                    response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
+                    response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[WhatsApp Attempt {Attempt}/2] Exception sending to Gateway ({Session}) for {Phone}", attempt, targetSession, formattedPhone);
+            }
+
+            if (attempt < 2)
+            {
+                await Task.Delay(2000);
+            }
+        }
+
+        return false;
     }
 }

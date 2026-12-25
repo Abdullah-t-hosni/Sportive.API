@@ -199,13 +199,17 @@ public static class WhatsAppSecretHelper
         return (local, intl, digits);
     }
 
+    public static bool IsPosSharingStoreSession(StoreInfo? settings)
+        => string.Equals(settings?.WhatsAppPosGatewayUrl?.Trim(), "same-as-store", StringComparison.OrdinalIgnoreCase);
+
     public static async Task<string> ResolveGatewayUrlAsync(AppDbContext db, IConfiguration? config, string sessionType, string? requestedOverride = null)
     {
         var isPos = string.Equals(sessionType, "pos", StringComparison.OrdinalIgnoreCase);
-        var defaultUrl = isPos ? DefaultPosGatewayUrl : DefaultStoreGatewayUrl;
 
         var settings = await db.StoreInfo.AsNoTracking().OrderBy(s => s.StoreConfigId).FirstOrDefaultAsync();
-        var configuredUrl = isPos ? settings?.WhatsAppPosGatewayUrl : settings?.WhatsAppStoreGatewayUrl;
+        var configuredUrl = isPos
+            ? (IsPosSharingStoreSession(settings) ? null : settings?.WhatsAppPosGatewayUrl)
+            : settings?.WhatsAppStoreGatewayUrl;
 
         if (!string.IsNullOrWhiteSpace(requestedOverride) && IsAllowedGatewayUrl(requestedOverride, configuredUrl))
             return requestedOverride.Trim().TrimEnd('/');
@@ -213,11 +217,15 @@ public static class WhatsAppSecretHelper
         if (!string.IsNullOrWhiteSpace(configuredUrl) && Uri.TryCreate(configuredUrl.Trim(), UriKind.Absolute, out _))
             return configuredUrl.Trim().TrimEnd('/');
 
+        // When POS gateway URL is not set separately, reuse the Store gateway URL (multi-session WA-WEB)
+        if (isPos && !string.IsNullOrWhiteSpace(settings?.WhatsAppStoreGatewayUrl) && Uri.TryCreate(settings.WhatsAppStoreGatewayUrl.Trim(), UriKind.Absolute, out _))
+            return settings.WhatsAppStoreGatewayUrl.Trim().TrimEnd('/');
+
         var appSettingUrl = isPos ? config?["WhatsApp:PosServiceUrl"] : config?["WhatsApp:ServiceUrl"];
         if (!string.IsNullOrWhiteSpace(appSettingUrl))
             return appSettingUrl.Trim().TrimEnd('/');
 
-        return defaultUrl;
+        return DefaultStoreGatewayUrl;
     }
 
     public static string ResolveAbsoluteMediaUrl(string? mediaUrl, string gatewayBaseUrl)
