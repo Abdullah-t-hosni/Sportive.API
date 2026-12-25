@@ -242,6 +242,11 @@ public static class WhatsAppSecretHelper
         if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri))
             return false;
 
+        bool isRailwayInternal = uri.Host.EndsWith(".railway.internal", StringComparison.OrdinalIgnoreCase);
+
+        if (isRailwayInternal && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return true;
+
         if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             return false;
 
