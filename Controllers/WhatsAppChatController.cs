@@ -99,7 +99,7 @@ public class WhatsAppChatController : ControllerBase
     {
         await WhatsAppSecretHelper.EnsureWhatsAppMessageQuoteColumnsAsync(_db);
 
-        var dbName = (_db.Database.GetDbConnection().Database ?? "default") + "_v2";
+        var dbName = (_db.Database.GetDbConnection().Database ?? "default") + "_v3";
         if (SchemaInitializedDbs.ContainsKey(dbName))
             return;
 
@@ -135,6 +135,8 @@ public class WhatsAppChatController : ControllerBase
                         StatusTag VARCHAR(40) NULL,
                         AssignedToUserId VARCHAR(64) NULL,
                         AssignedToName VARCHAR(150) NULL,
+                        FollowUpAt DATETIME NULL,
+                        FollowUpNote VARCHAR(250) NULL,
                         UpdatedBy VARCHAR(150) NULL,
                         UpdatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );";
@@ -145,7 +147,9 @@ public class WhatsAppChatController : ControllerBase
             {
                 ("StatusTag", "VARCHAR(40) NULL"),
                 ("AssignedToUserId", "VARCHAR(64) NULL"),
-                ("AssignedToName", "VARCHAR(150) NULL")
+                ("AssignedToName", "VARCHAR(150) NULL"),
+                ("FollowUpAt", "DATETIME NULL"),
+                ("FollowUpNote", "VARCHAR(250) NULL")
             })
             {
                 using var colCheck = conn.CreateCommand();
@@ -349,6 +353,8 @@ public class WhatsAppChatController : ControllerBase
         public string? StatusTag { get; set; }
         public string? AssignedToUserId { get; set; }
         public string? AssignedToName { get; set; }
+        public DateTime? FollowUpAt { get; set; }
+        public string? FollowUpNote { get; set; }
     }
 
     private async Task<Dictionary<string, ChatMetaRow>> LoadAllChatMetaAsync()
@@ -361,7 +367,7 @@ public class WhatsAppChatController : ControllerBase
                 await conn.OpenAsync();
 
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName FROM WhatsAppChatNotes";
+            cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName, FollowUpAt, FollowUpNote FROM WhatsAppChatNotes";
             using var reader = await cmd.ExecuteReaderAsync();
             while (await reader.ReadAsync())
             {
@@ -373,7 +379,9 @@ public class WhatsAppChatController : ControllerBase
                     Notes = reader.IsDBNull(1) ? null : reader.GetString(1),
                     StatusTag = reader.IsDBNull(2) ? null : reader.GetString(2),
                     AssignedToUserId = reader.IsDBNull(3) ? null : reader.GetString(3),
-                    AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4)
+                    AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    FollowUpAt = reader.IsDBNull(5) ? null : DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc),
+                    FollowUpNote = reader.IsDBNull(6) ? null : reader.GetString(6)
                 };
             }
         }
@@ -435,7 +443,7 @@ public class WhatsAppChatController : ControllerBase
                 if (conn.State != ConnectionState.Open)
                     await conn.OpenAsync();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName FROM WhatsAppChatNotes WHERE PhoneKey = @p LIMIT 1";
+                cmd.CommandText = "SELECT PhoneKey, Notes, StatusTag, AssignedToUserId, AssignedToName, FollowUpAt, FollowUpNote FROM WhatsAppChatNotes WHERE PhoneKey = @p LIMIT 1";
                 var param = cmd.CreateParameter();
                 param.ParameterName = "@p";
                 param.Value = localPhone;
@@ -449,7 +457,9 @@ public class WhatsAppChatController : ControllerBase
                         Notes = reader.IsDBNull(1) ? null : reader.GetString(1),
                         StatusTag = reader.IsDBNull(2) ? null : reader.GetString(2),
                         AssignedToUserId = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4)
+                        AssignedToName = reader.IsDBNull(4) ? null : reader.GetString(4),
+                        FollowUpAt = reader.IsDBNull(5) ? null : DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc),
+                        FollowUpNote = reader.IsDBNull(6) ? null : reader.GetString(6)
                     };
                 }
             }
@@ -629,6 +639,9 @@ public class WhatsAppChatController : ControllerBase
         int unreadMessagesCount = allBuckets.Sum(b => b.UnreadCount);
         int needsReplyCount = allBuckets.Count(b => b.NeedsReply);
         int withOrdersCount = allBuckets.Count(b => (ResolveCustomer(b.Phone)?.OrdersCount ?? 0) > 0);
+        var nowUtc = DateTime.UtcNow;
+        int followUpCount = allBuckets.Count(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.FollowUpAt.HasValue);
+        int dueFollowUpCount = allBuckets.Count(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.FollowUpAt.HasValue && m.FollowUpAt.Value <= nowUtc);
         int assignedToMeCount = string.IsNullOrEmpty(currentUserId)
             ? 0
             : allBuckets.Count(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
@@ -683,6 +696,10 @@ public class WhatsAppChatController : ControllerBase
             filteredBuckets = filteredBuckets.Where(b => (ResolveCustomer(b.Phone)?.OrdersCount ?? 0) > 0);
         else if (string.Equals(filter, "mine", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(currentUserId))
             filteredBuckets = filteredBuckets.Where(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.AssignedToUserId == currentUserId);
+        else if (string.Equals(filter, "followup", StringComparison.OrdinalIgnoreCase))
+            filteredBuckets = filteredBuckets
+                .Where(b => metaByPhone.TryGetValue(b.Phone, out var m) && m.FollowUpAt.HasValue)
+                .OrderBy(b => metaByPhone[b.Phone].FollowUpAt!.Value);
         else if (!string.IsNullOrWhiteSpace(filter) &&
             (filter.StartsWith("status:", StringComparison.OrdinalIgnoreCase) || filter.StartsWith("status_", StringComparison.OrdinalIgnoreCase)))
         {
@@ -788,6 +805,8 @@ public class WhatsAppChatController : ControllerBase
                 statusTag = metaRow?.StatusTag,
                 assignedToUserId = metaRow?.AssignedToUserId,
                 assignedToName = metaRow?.AssignedToName,
+                followUpAt = metaRow?.FollowUpAt,
+                followUpNote = metaRow?.FollowUpNote,
                 totalMessages = b.TotalMessages,
                 lastActivity = b.LastTimestamp,
                 lastMessage = latestMsg == null ? null : new
@@ -826,6 +845,8 @@ public class WhatsAppChatController : ControllerBase
                 needsReplyCount,
                 withOrdersCount,
                 assignedToMeCount,
+                followUpCount,
+                dueFollowUpCount,
                 statusTagCounts,
                 filteredCount = filteredList.Count,
                 page,
@@ -1139,6 +1160,124 @@ public class WhatsAppChatController : ControllerBase
             statusTag = newStatus,
             assignedToUserId = newAssignedId,
             assignedToName = newAssignedName
+        });
+    }
+
+    public sealed class SetFollowUpRequest
+    {
+        public int? MinutesFromNow { get; set; }
+        public DateTime? FollowUpAt { get; set; }
+        public string? Note { get; set; }
+        public bool Clear { get; set; }
+    }
+
+    [HttpPost("{phone}/followup")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> SetFollowUp(string phone, [FromBody] SetFollowUpRequest request)
+    {
+        await EnsureSchemaAndIndexesAsync();
+        var (_, _, localPhone) = await ResolveCustomerAndNoteAsync(phone);
+        if (string.IsNullOrEmpty(localPhone))
+            return BadRequest("Invalid phone");
+
+        var staffName = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("fullName") ?? "Staff";
+        DateTime? targetUtc = null;
+        string? note = null;
+
+        if (!request.Clear)
+        {
+            if (request.MinutesFromNow.HasValue && request.MinutesFromNow.Value > 0)
+                targetUtc = DateTime.UtcNow.AddMinutes(request.MinutesFromNow.Value);
+            else if (request.FollowUpAt.HasValue)
+                targetUtc = request.FollowUpAt.Value.Kind == DateTimeKind.Utc ? request.FollowUpAt.Value : request.FollowUpAt.Value.ToUniversalTime();
+            note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
+            if (note != null && note.Length > 250) note = note[..250];
+        }
+
+        var conn = _db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            INSERT INTO WhatsAppChatNotes (PhoneKey, FollowUpAt, FollowUpNote, UpdatedBy, UpdatedAt)
+            VALUES (@p, @fa, @fn, @ub, UTC_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE
+                FollowUpAt = @fa,
+                FollowUpNote = @fn,
+                UpdatedBy = @ub,
+                UpdatedAt = UTC_TIMESTAMP();";
+
+        var p1 = cmd.CreateParameter(); p1.ParameterName = "@p"; p1.Value = localPhone; cmd.Parameters.Add(p1);
+        var p2 = cmd.CreateParameter(); p2.ParameterName = "@fa"; p2.Value = (object?)targetUtc ?? DBNull.Value; cmd.Parameters.Add(p2);
+        var p3 = cmd.CreateParameter(); p3.ParameterName = "@fn"; p3.Value = (object?)note ?? DBNull.Value; cmd.Parameters.Add(p3);
+        var p4 = cmd.CreateParameter(); p4.ParameterName = "@ub"; p4.Value = staffName; cmd.Parameters.Add(p4);
+        await cmd.ExecuteNonQueryAsync();
+
+        return Ok(new
+        {
+            success = true,
+            phone = localPhone,
+            followUpAt = targetUtc.HasValue ? DateTime.SpecifyKind(targetUtc.Value, DateTimeKind.Utc) : (DateTime?)null,
+            followUpNote = note
+        });
+    }
+
+    public sealed class QuickCouponRequest
+    {
+        public string DiscountType { get; set; } = "percentage"; // "percentage" | "fixed"
+        public decimal DiscountValue { get; set; } = 10;
+        public int ValidHours { get; set; } = 24;
+        public decimal? MinOrderAmount { get; set; }
+    }
+
+    [HttpPost("{phone}/quick-coupon")]
+    [RequirePermission(GatewaySendModules)]
+    public async Task<IActionResult> CreateQuickCoupon(string phone, [FromBody] QuickCouponRequest request)
+    {
+        if (request.DiscountValue <= 0)
+            return BadRequest(new { error = "DiscountValue must be positive" });
+
+        var isPct = !string.Equals(request.DiscountType, "fixed", StringComparison.OrdinalIgnoreCase);
+        var val = isPct ? Math.Clamp(request.DiscountValue, 1, 80) : Math.Clamp(request.DiscountValue, 1, 5000);
+        var hours = Math.Clamp(request.ValidHours <= 0 ? 24 : request.ValidHours, 1, 168);
+
+        var code = $"WA-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}";
+        var expiresAt = DateTime.UtcNow.AddHours(hours);
+        var discountLabel = isPct ? $"{val:0.##}%" : $"{val:0.##} ج.م";
+
+        var coupon = new Coupon
+        {
+            Code = code,
+            DescriptionAr = $"كوبون واتساب سريع ({discountLabel}) للعميل {phone}",
+            DescriptionEn = $"WhatsApp Quick Coupon ({discountLabel}) for {phone}",
+            DiscountType = isPct ? DiscountType.Percentage : DiscountType.FixedAmount,
+            DiscountValue = val,
+            MinOrderAmount = request.MinOrderAmount > 0 ? request.MinOrderAmount : null,
+            MaxUsageCount = 1,
+            CurrentUsageCount = 0,
+            ExpiresAt = expiresAt,
+            IsActive = true
+        };
+
+        _db.Coupons.Add(coupon);
+        await _db.SaveChangesAsync();
+
+        var suggestedMessage =
+            $"🎁 هدية خاصة لك من Sportive!\n" +
+            $"تقدر تستخدم كود الخصم *{code}* للحصول على خصم *{discountLabel}* على طلبك.\n" +
+            $"⏳ الكود صالح لمدة {hours} ساعة فقط.";
+
+        return Ok(new
+        {
+            success = true,
+            id = coupon.Id,
+            code,
+            discountType = isPct ? "percentage" : "fixed",
+            discountValue = val,
+            discountLabel,
+            expiresAt = DateTime.SpecifyKind(expiresAt, DateTimeKind.Utc),
+            suggestedMessage
         });
     }
 
