@@ -415,7 +415,7 @@ public class ShippingSettlementsController : ControllerBase
             }
             else if (!string.IsNullOrWhiteSpace(matchingRow.SheetStatus))
             {
-                if (order.Status != OrderStatus.Delivered && order.Status != OrderStatus.Returned && order.Status != OrderStatus.PartiallyReturned)
+                if (order.Status != OrderStatus.Delivered && order.Status != OrderStatus.Returned && order.Status != OrderStatus.PartiallyReturned && order.Status != OrderStatus.ReturnInShipping)
                 {
                     order.Status = OrderStatus.Delivered;
                     order.ActualDeliveryDate ??= egyptNow;
@@ -2252,7 +2252,7 @@ public class ShippingSettlementsController : ControllerBase
 
                     if (row.SigningStatus?.Equals("Normal Sign", StringComparison.OrdinalIgnoreCase) == true)
                     {
-                        if (matchedOrder.Status != OrderStatus.Delivered)
+                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping)
                         {
                             matchedOrder.Status = OrderStatus.Delivered;
                             matchedOrder.ActualDeliveryDate ??= now;
@@ -2438,7 +2438,7 @@ public class ShippingSettlementsController : ControllerBase
                     // Update Status from Bosta Delivery State
                     if (stateLower.Contains("delivered"))
                     {
-                        if (matchedOrder.Status != OrderStatus.Delivered)
+                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping)
                         {
                             matchedOrder.Status = OrderStatus.Delivered;
                             matchedOrder.ActualDeliveryDate ??= now;
