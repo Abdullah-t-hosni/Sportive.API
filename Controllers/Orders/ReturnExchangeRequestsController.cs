@@ -159,10 +159,14 @@ public class ReturnExchangeRequestsController : ControllerBase
 
         if (isDelete || isAdd)
         {
-            var disallowedStatuses = new[] { OrderStatus.OutForDelivery, OrderStatus.Delivered, OrderStatus.Cancelled, OrderStatus.Returned };
+            var disallowedStatuses = new[] { OrderStatus.OutForDelivery, OrderStatus.Delivered, OrderStatus.Cancelled, OrderStatus.Returned, OrderStatus.ReturnInShipping, OrderStatus.CourierCompensated };
             if (disallowedStatuses.Contains(order.Status))
             {
                 return BadRequest("لا يمكن حذف أو إضافة أصناف مباشرة للفاتورة بعد شحن الطلب أو تسليمه.");
+            }
+            if (order.PaymentStatus == PaymentStatus.Paid || order.PaymentStatus == PaymentStatus.PartiallyPaid || order.PaidAmount > 0.01m)
+            {
+                return BadRequest("لا يمكن تعديل أصناف طلب مدفوع أو مدفوع جزئياً مباشرةً. يرجى التواصل مع خدمة العملاء لتعديل الفاتورة.");
             }
         }
         else if (isExchange || string.Equals(dto.Type, "Return", StringComparison.OrdinalIgnoreCase))
@@ -281,12 +285,26 @@ public class ReturnExchangeRequestsController : ControllerBase
                     userId: User?.FindFirst(ClaimTypes.NameIdentifier)?.Value,
                     unitCost: product.CostPrice ?? 0,
                     costCenter: order.Source,
-                    autoSave: false
+                    autoSave: false,
+                    warehouseId: order.WarehouseId
                 );
 
-                decimal unitPrice = (product.DiscountPrice.HasValue && product.DiscountPrice.Value > 0) ? product.DiscountPrice.Value : product.Price;
-                decimal originalPrice = product.Price;
-                decimal discountAmount = originalPrice > unitPrice ? (originalPrice - unitPrice) : 0m;
+                if (order.Source == OrderSource.Website && variant != null && variant.MaxOnlineStock.HasValue)
+                {
+                    variant.MaxOnlineStock = Math.Max(0, variant.MaxOnlineStock.Value - qtyToAdd);
+                }
+
+                decimal unitPrice = (order.Source == OrderSource.Website && product.OnlineDiscountPrice.HasValue && product.OnlineDiscountPrice.Value > 0)
+                    ? product.OnlineDiscountPrice.Value
+                    : ((product.DiscountPrice.HasValue && product.DiscountPrice.Value > 0) ? product.DiscountPrice.Value : (order.Source == OrderSource.Website && product.OnlinePrice.HasValue && product.OnlinePrice.Value > 0 ? product.OnlinePrice.Value : product.Price));
+                decimal originalPrice = (order.Source == OrderSource.Website && product.OnlinePrice.HasValue && product.OnlinePrice.Value > 0)
+                    ? product.OnlinePrice.Value
+                    : product.Price;
+                if (product.HasTax && !product.IsTaxInclusive && product.VatRate.HasValue && product.VatRate.Value > 0)
+                {
+                    originalPrice = Math.Round(originalPrice * (1 + product.VatRate.Value / 100m), 2);
+                    unitPrice = Math.Round(unitPrice * (1 + product.VatRate.Value / 100m), 2);
+                }
 
                 var existingItem = order.Items.FirstOrDefault(i => 
                     i.ProductId == product.Id && 
@@ -295,25 +313,24 @@ public class ReturnExchangeRequestsController : ControllerBase
                 if (existingItem != null)
                 {
                     existingItem.Quantity += qtyToAdd;
-                    existingItem.TotalPrice = existingItem.Quantity * unitPrice;
+                    existingItem.TotalPrice = Math.Round(existingItem.Quantity * existingItem.UnitPrice, 2);
+                    decimal origPerUnit = existingItem.OriginalUnitPrice > 0 ? existingItem.OriginalUnitPrice : existingItem.UnitPrice;
+                    existingItem.DiscountAmount = Math.Max(0m, Math.Round((origPerUnit - existingItem.UnitPrice) * existingItem.Quantity, 2));
                     if (product.HasTax && product.VatRate.HasValue && product.VatRate.Value > 0)
                     {
                         var rate = product.VatRate.Value / 100m;
-                        existingItem.ItemVatAmount = product.IsTaxInclusive 
-                            ? Math.Round(existingItem.TotalPrice - (existingItem.TotalPrice / (1 + rate)), 2)
-                            : Math.Round(existingItem.TotalPrice * rate, 2);
+                        existingItem.ItemVatAmount = Math.Round(existingItem.TotalPrice - (existingItem.TotalPrice / (1 + rate)), 2);
                     }
                 }
                 else
                 {
-                    var itemTotal = qtyToAdd * unitPrice;
+                    var itemTotal = Math.Round(qtyToAdd * unitPrice, 2);
+                    decimal lineDiscount = Math.Max(0m, Math.Round((originalPrice - unitPrice) * qtyToAdd, 2));
                     decimal itemVat = 0m;
                     if (product.HasTax && product.VatRate.HasValue && product.VatRate.Value > 0)
                     {
                         var rate = product.VatRate.Value / 100m;
-                        itemVat = product.IsTaxInclusive 
-                            ? Math.Round(itemTotal - (itemTotal / (1 + rate)), 2)
-                            : Math.Round(itemTotal * rate, 2);
+                        itemVat = Math.Round(itemTotal - (itemTotal / (1 + rate)), 2);
                     }
 
                     var newItem = new OrderItem
@@ -329,7 +346,7 @@ public class ReturnExchangeRequestsController : ControllerBase
                         Quantity = qtyToAdd,
                         UnitPrice = unitPrice,
                         OriginalUnitPrice = originalPrice,
-                        DiscountAmount = discountAmount,
+                        DiscountAmount = lineDiscount,
                         TotalPrice = itemTotal,
                         HasTax = product.HasTax,
                         VatRateApplied = product.VatRate,
@@ -348,14 +365,15 @@ public class ReturnExchangeRequestsController : ControllerBase
                 return BadRequest("تعذر تحديد المنتج المراد إضافته.");
             }
 
-            // Recalculate order totals
-            decimal subTotal = order.Items.Sum(i => i.UnitPrice * i.Quantity);
+            // Recalculate order totals consistently with OrderService (TotalPrice is VAT-inclusive)
+            decimal subTotalOriginal = order.Items.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
+            decimal itemsActualTotal = order.Items.Sum(i => i.TotalPrice);
             decimal totalVat = order.Items.Sum(i => i.ItemVatAmount);
 
-            order.SubTotal = subTotal;
-            order.TotalVatAmount = totalVat;
-            order.TemporalDiscount = order.Items.Sum(i => i.DiscountAmount * i.Quantity);
-            order.TotalAmount = Math.Max(0, subTotal + order.DeliveryFee - order.DiscountAmount + totalVat);
+            order.SubTotal = Math.Round(subTotalOriginal, 2);
+            order.TotalVatAmount = Math.Round(totalVat, 2);
+            order.TemporalDiscount = Math.Max(0m, Math.Round(subTotalOriginal - itemsActualTotal, 2));
+            order.TotalAmount = Math.Max(0m, Math.Round(itemsActualTotal + order.DeliveryFee - order.DiscountAmount - order.LoyaltyDiscountAmount - order.PrepaidDiscount, 2));
             order.UpdatedAt = TimeHelper.GetEgyptTime();
             order.AdminNotes = (order.AdminNotes ?? "") + $" | [إضافة منتجات بواسطة العميل: {string.Join(", ", addedItemsNotes)} بتاريخ {TimeHelper.GetEgyptTime():yyyy-MM-dd HH:mm}]";
 
@@ -427,8 +445,18 @@ public class ReturnExchangeRequestsController : ControllerBase
                         userId: User?.FindFirst(ClaimTypes.NameIdentifier)?.Value,
                         unitCost: (await _db.Products.FindAsync(orderItem.ProductId))?.CostPrice ?? 0,
                         costCenter: order.Source,
-                        autoSave: false
+                        autoSave: false,
+                        warehouseId: order.WarehouseId
                     );
+
+                    if (order.Source == OrderSource.Website && orderItem.ProductVariantId.HasValue)
+                    {
+                        var delVar = await _db.ProductVariants.FindAsync(orderItem.ProductVariantId.Value);
+                        if (delVar?.MaxOnlineStock != null)
+                        {
+                            delVar.MaxOnlineStock += qtyToRemove;
+                        }
+                    }
 
                     orderItem.Quantity -= qtyToRemove;
                     string itemTitle = !string.IsNullOrWhiteSpace(orderItem.ProductNameAr) ? orderItem.ProductNameAr : orderItem.ProductNameEn;
@@ -438,36 +466,64 @@ public class ReturnExchangeRequestsController : ControllerBase
                     {
                         _db.OrderItems.Remove(orderItem);
                     }
+                    else
+                    {
+                        orderItem.TotalPrice = Math.Round(orderItem.Quantity * orderItem.UnitPrice, 2);
+                        decimal origPerUnit = orderItem.OriginalUnitPrice > 0 ? orderItem.OriginalUnitPrice : orderItem.UnitPrice;
+                        orderItem.DiscountAmount = Math.Max(0m, Math.Round((origPerUnit - orderItem.UnitPrice) * orderItem.Quantity, 2));
+                        if (orderItem.HasTax && orderItem.VatRateApplied.HasValue && orderItem.VatRateApplied.Value > 0)
+                        {
+                            var rate = orderItem.VatRateApplied.Value / 100m;
+                            orderItem.ItemVatAmount = Math.Round(orderItem.TotalPrice - (orderItem.TotalPrice / (1 + rate)), 2);
+                        }
+                    }
                 }
             }
 
-            // Recalculate financial totals accurately
+            // Recalculate financial totals accurately (consistent with OrderService)
             var remainingItems = order.Items.Where(i => _db.Entry(i).State != EntityState.Deleted && i.Quantity > 0).ToList();
-            decimal oldSubtotal = order.SubTotal > 0 ? order.SubTotal : (remainingItems.Sum(i => i.UnitPrice * i.Quantity) + deletedItemsNotes.Count * 100);
-            decimal subTotal = remainingItems.Sum(i => i.UnitPrice * i.Quantity);
+            decimal oldSubtotal = order.SubTotal > 0 ? order.SubTotal : remainingItems.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
+            decimal subTotalOriginal = remainingItems.Sum(i => (i.OriginalUnitPrice > 0 ? i.OriginalUnitPrice : i.UnitPrice) * i.Quantity);
+            decimal itemsActualTotal = remainingItems.Sum(i => i.TotalPrice);
             decimal totalVat = remainingItems.Sum(i => i.ItemVatAmount);
 
             // Proportional discount adjustment
             if (oldSubtotal > 0 && order.DiscountAmount > 0)
             {
-                decimal ratio = Math.Min(1m, subTotal / oldSubtotal);
+                decimal ratio = Math.Min(1m, subTotalOriginal / oldSubtotal);
                 order.DiscountAmount = Math.Round(order.DiscountAmount * ratio, 2);
             }
-            else if (subTotal < order.DiscountAmount)
+            else if (itemsActualTotal < order.DiscountAmount)
             {
-                order.DiscountAmount = subTotal;
+                order.DiscountAmount = itemsActualTotal;
             }
 
-            order.SubTotal = subTotal;
-            order.TotalVatAmount = totalVat;
-            order.TemporalDiscount = remainingItems.Sum(i => i.DiscountAmount * i.Quantity);
-            order.TotalAmount = Math.Max(0, subTotal + order.DeliveryFee - order.DiscountAmount);
+            order.SubTotal = Math.Round(subTotalOriginal, 2);
+            order.TotalVatAmount = Math.Round(totalVat, 2);
+            order.TemporalDiscount = Math.Max(0m, Math.Round(subTotalOriginal - itemsActualTotal, 2));
+            order.TotalAmount = Math.Max(0m, Math.Round(itemsActualTotal + order.DeliveryFee - order.DiscountAmount - order.LoyaltyDiscountAmount - order.PrepaidDiscount, 2));
             order.UpdatedAt = TimeHelper.GetEgyptTime();
 
             if (!remainingItems.Any())
             {
                 order.Status = OrderStatus.Cancelled;
                 order.AdminNotes = (order.AdminNotes ?? "") + $" | [إلغاء الطلب بحذف جميع الأصناف بواسطة العميل بتاريخ {TimeHelper.GetEgyptTime():yyyy-MM-dd HH:mm}]";
+
+                // Restore coupon usage & cancel linked installments on full cancellation
+                if (!string.IsNullOrEmpty(order.CouponCode))
+                {
+                    var coupon = await _db.Coupons.FirstOrDefaultAsync(c => c.Code.ToUpper() == order.CouponCode.ToUpper());
+                    if (coupon != null && coupon.CurrentUsageCount > 0)
+                        coupon.CurrentUsageCount--;
+                }
+                var linkedInstallments = await _db.CustomerInstallments
+                    .Where(i => i.OrderId == order.Id && i.Status != InstallmentStatus.Cancelled)
+                    .ToListAsync();
+                foreach (var inst in linkedInstallments)
+                {
+                    inst.Status = InstallmentStatus.Cancelled;
+                    inst.UpdatedAt = TimeHelper.GetEgyptTime();
+                }
             }
             else
             {
@@ -2001,103 +2057,28 @@ public class ReturnExchangeRequestsController : ControllerBase
                     }
                 }
 
-                // Generate Accounting Entry for Refund Payment to Customer
+                // Generate Accounting Entry for Refund Payment to Customer (strictly via AccountingCoreService)
                 decimal netRefundToPay = totalRefundValue;
                 if (chargeReturnShipping) netRefundToPay -= returnShippingFee;
                 if (dto.RefundShipping == true) netRefundToPay += req.Order.DeliveryFee;
 
                 if (dto.RefundAccountId.HasValue && netRefundToPay > 0)
                 {
-                    var account = await _db.Accounts.FirstOrDefaultAsync(a => a.Id == dto.RefundAccountId.Value);
-                    if (account != null)
-                    {
-                        var entry = new JournalEntry
-                        {
-                            EntryDate = TimeHelper.GetEgyptTime(),
-                            Description = $"رد مبلغ للعميل لمرتجع فاتورة #{req.Order.OrderNumber} - طلب #{req.Id}",
-                            Reference = req.Order.OrderNumber,
-                            Status = JournalEntryStatus.Posted,
-                            CreatedAt = TimeHelper.GetEgyptTime()
-                        };
-
-                        // Credit Cash/Bank
-                        entry.Lines.Add(new JournalLine
-                        {
-                            AccountId = account.Id,
-                            Credit = netRefundToPay,
-                            Debit = 0,
-                            Description = $"خصم لرد مبلغ لعميل - فاتورة #{req.Order.OrderNumber}"
-                        });
-
-                        // Debit Customer A/R
-                        int? customerAcctId = req.Order.Customer?.MainAccountId;
-                        if (!customerAcctId.HasValue)
-                        {
-                            var defaultCustSetting = await _db.AccountSystemMappings.FirstOrDefaultAsync(m => m.Key == Sportive.API.Utils.MappingKeys.Customer);
-                            if (defaultCustSetting != null && defaultCustSetting.AccountId.HasValue)
-                            {
-                                customerAcctId = defaultCustSetting.AccountId.Value;
-                            }
-                        }
-                        
-                        if (customerAcctId.HasValue)
-                        {
-                            entry.Lines.Add(new JournalLine
-                            {
-                                AccountId = customerAcctId.Value,
-                                Debit = netRefundToPay,
-                                Credit = 0,
-                                Description = $"رد مبلغ للعميل - فاتورة #{req.Order.OrderNumber}"
-                            });
-
-                            // If shipping is refunded, we must adjust the A/R and Delivery Revenue since it wasn't done in ApproveReturn
-                            if (dto.RefundShipping == true && req.Order.DeliveryFee > 0)
-                            {
-                                var store = await _db.StoreInfo.FirstOrDefaultAsync(s => s.StoreConfigId == 1);
-                                var mapDict = await _db.AccountSystemMappings.ToDictionaryAsync(m => m.Key, m => m.AccountId);
-                                int? deliveryRevAcctId = null;
-                                if (!string.IsNullOrEmpty(store?.DeliveryRevenueAccountId) && int.TryParse(store.DeliveryRevenueAccountId, out int parsed))
-                                {
-                                    deliveryRevAcctId = parsed;
-                                }
-                                else if (mapDict.ContainsKey(Sportive.API.Utils.MappingKeys.DeliveryRevenue))
-                                {
-                                    deliveryRevAcctId = mapDict[Sportive.API.Utils.MappingKeys.DeliveryRevenue];
-                                }
-                                
-                                if (deliveryRevAcctId.HasValue)
-                                {
-                                    entry.Lines.Add(new JournalLine
-                                    {
-                                        AccountId = deliveryRevAcctId.Value,
-                                        Debit = req.Order.DeliveryFee,
-                                        Credit = 0,
-                                        Description = $"إلغاء إيراد شحن مسترد - فاتورة #{req.Order.OrderNumber}"
-                                    });
-                                    entry.Lines.Add(new JournalLine
-                                    {
-                                        AccountId = customerAcctId.Value,
-                                        Debit = 0,
-                                        Credit = req.Order.DeliveryFee,
-                                        Description = $"إثبات استرداد مصاريف شحن - فاتورة #{req.Order.OrderNumber}"
-                                    });
-                                }
-                            }
-                        }
-
-                        _db.JournalEntries.Add(entry);
-                    }
+                    await _accounting.PostReturnCashRefundAsync(
+                        req.Order,
+                        req.Id,
+                        dto.RefundAccountId.Value,
+                        netRefundToPay,
+                        dto.RefundShipping == true
+                    );
                 }
 
                 // ─────────────────────────────────────────────────────────────
-                // قيد مصاريف الشحن: مدين شركة الشحن / دائن العميل
-                // يتعمل فقط لو الأوردر مربوط بشركة شحن ولها حساب محاسبي
-                // السبب: مصاريف الشحن تظل على العميل حتى لو المنتجات اترجعت
+                // 🛡️ منع ازدواجية مصروف الشحن:
+                // مصاريف شركة الشحن تُثبت من شيت تسوية الشحن (SETTLE-EXP) فقط،
+                // وإلغاء إيراد التوصيل لعدم الاستلام يتم عبر SETTLE-UNCOLLECTED أو refundShipping الصريح.
+                // لذلك تم إيقاف PostCourierReturnShippingFeeAsync هنا لمنع تسجيل المصروف مرتين أو قلب رصيد العميل دائن في الاستبدال والمرتجع الجزئي.
                 // ─────────────────────────────────────────────────────────────
-                if (req.Order.ShippingCompanyId.HasValue && req.Order.DeliveryFee > 0)
-                {
-                    await _accounting.PostCourierReturnShippingFeeAsync(req.Order, req.Id);
-                }
 
 
             } // end if (_accounting != null)
@@ -2176,10 +2157,18 @@ public class ReturnExchangeRequestsController : ControllerBase
                 });
             }
 
+            // 🛡️ Only remove the SalesReturn journal entry belonging to THIS rejected request (never wipe unrelated prior partial returns!)
+            string specificReqRef = $"{req.Order.OrderNumber}-RTN-{req.Id}";
+            string fullReturnRef = $"{req.Order.OrderNumber}-RTN";
+            bool hasOtherConfirmedReturns = await _db.ReturnExchangeRequests
+                .AnyAsync(r => r.Id != req.Id && r.OrderId == req.Order.Id &&
+                               (r.Status == ReturnExchangeStatus.Approved || r.Status == ReturnExchangeStatus.ReceivedAtWarehouse || r.Status == ReturnExchangeStatus.Completed));
+
             var returnEntries = await _db.JournalEntries
                 .Include(e => e.Lines)
                 .Where(e => e.Type == JournalEntryType.SalesReturn &&
-                            (e.OrderId == req.Order.Id || (e.Reference != null && e.Reference.StartsWith(req.Order.OrderNumber))))
+                            e.OrderId == req.Order.Id &&
+                            (e.Reference == specificReqRef || (!hasOtherConfirmedReturns && e.Reference == fullReturnRef)))
                 .ToListAsync();
 
             if (returnEntries.Any())

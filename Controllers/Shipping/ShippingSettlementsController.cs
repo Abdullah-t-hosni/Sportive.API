@@ -92,7 +92,13 @@ public class ShippingSettlementsController : ControllerBase
             OrderStatus.PartiallyReturned, 
             OrderStatus.ReturnInShipping 
         };
-        var returnStatuses = new[] { 
+        // المرتجعات القابلة للتسوية فعلياً: فقط ما وصل المخزن (Returned/PartiallyReturned) أو أُغلق كفقد/تعويض (CourierCompensated = 11)
+        // أما ReturnInShipping فيُعرض كمعلّق بانتظار استلام المخزن (غير قابل للتسوية) حتى لا يظهر خطأً كـ "غير موجود بالسيستم" عند مطابقة الشيت
+        var settleableReturnStatuses = new[] { 
+            OrderStatus.Returned, 
+            OrderStatus.PartiallyReturned 
+        };
+        var allReturnStatuses = new[] { 
             OrderStatus.Returned, 
             OrderStatus.PartiallyReturned, 
             OrderStatus.ReturnInShipping 
@@ -127,13 +133,13 @@ public class ShippingSettlementsController : ControllerBase
                 (o.IsSettledWithCourier == true &&
                  o.IsReturnSettledWithCourier == false &&
                  !o.OrderNumber.EndsWith("-RTN") &&
-                 (returnStatuses.Contains(o.Status) || (int)o.Status == 11) &&
+                 (allReturnStatuses.Contains(o.Status) || (int)o.Status == 11) &&
                  !_db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN")));
         }
         else if (statusFilter == "settled")
         {
             q = q.Where(o => o.IsSettledWithCourier == true && 
-                             (!returnStatuses.Contains(o.Status) && (int)o.Status != 11
+                             (!allReturnStatuses.Contains(o.Status) && (int)o.Status != 11
                               || o.IsReturnSettledWithCourier == true
                               || (!o.OrderNumber.EndsWith("-RTN") && _db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN"))));
         }
@@ -164,19 +170,38 @@ public class ShippingSettlementsController : ControllerBase
                 o.Status,
                 o.PaymentMethod,
                 HasRtnChild = !o.OrderNumber.EndsWith("-RTN") &&
-                              _db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN")
+                              _db.Orders.Any(r => r.Status != OrderStatus.Cancelled && r.OrderNumber == o.OrderNumber + "-RTN"),
+                ParentStatus = o.OrderNumber.EndsWith("-RTN")
+                    ? _db.Orders
+                        .Where(p => p.Status != OrderStatus.Cancelled && p.OrderNumber + "-RTN" == o.OrderNumber)
+                        .Select(p => (OrderStatus?)p.Status)
+                        .FirstOrDefault()
+                    : (OrderStatus?)null,
+                ParentHasWarehouseReceipt = o.OrderNumber.EndsWith("-RTN") &&
+                    _db.ReturnExchangeRequests.Any(r => r.ReceivedAtWarehouseAt != null && r.Order.OrderNumber + "-RTN" == o.OrderNumber)
             })
             .ToListAsync();
 
         var orders = rawOrders.Select(o =>
         {
-            bool isReturnStatus = returnStatuses.Contains(o.Status) || (int)o.Status == 11;
+            bool isReturnStatus = allReturnStatuses.Contains(o.Status) || (int)o.Status == 11;
             bool isPendingReturnSettlement =
                 o.IsSettledWithCourier &&
                 !o.IsReturnSettledWithCourier &&
                 !o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
                 isReturnStatus &&
                 !o.HasRtnChild;
+
+            bool parentConfirmedOrLost = !o.ParentStatus.HasValue ||
+                o.ParentHasWarehouseReceipt ||
+                settleableReturnStatuses.Contains(o.ParentStatus.Value) ||
+                (int)o.ParentStatus.Value == 11;
+
+            bool isUnsettledRow = isPendingReturnSettlement || !o.IsSettledWithCourier;
+            bool awaitingWarehouseReceipt = isUnsettledRow && (
+                o.Status == OrderStatus.ReturnInShipping ||
+                (o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && !parentConfirmedOrLost)
+            );
 
             decimal remainingCod = (o.PaidAmount > 0 && o.PaidAmount < o.TotalAmount)
                 ? Math.Max(0m, Math.Round(o.TotalAmount - o.PaidAmount, 2))
@@ -202,6 +227,8 @@ public class ShippingSettlementsController : ControllerBase
                 o.CourierSettlementDate,
                 o.CourierSettlementReference,
                 IsReturnSettlement = isPendingReturnSettlement || (o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.TotalAmount == 0),
+                AwaitingWarehouseReceipt = awaitingWarehouseReceipt,
+                CanSettle = !awaitingWarehouseReceipt,
                 Status = o.Status.ToString(),
                 PaymentMethod = o.PaymentMethod.ToString()
             };
@@ -287,6 +314,8 @@ public class ShippingSettlementsController : ControllerBase
 
         var egyptNow = TimeHelper.GetEgyptTime();
         int preparedCount = 0;
+        var pendingStatusTransitions = new List<(int OrderId, OrderStatus TargetStatus, string Note)>();
+        var actorUserId = User?.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "CourierExcel";
         var returnStatuses = new[]
         {
             OrderStatus.Returned,
@@ -347,8 +376,18 @@ public class ShippingSettlementsController : ControllerBase
             }
 
             // If order is delivery-settled and sheet reports a return, create/update -RTN child instead of corrupting parent flags
+            // 🛡️ Only mark -RTN as settleable (Returned) if the parent order was actually received at warehouse or marked lost/compensated!
             if (isReturnInSheet && hasDeliverySettlement && !order.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase))
             {
+                bool parentHasWhReceipt = await _db.ReturnExchangeRequests
+                    .AsNoTracking()
+                    .AnyAsync(r => r.OrderId == order.Id && r.ReceivedAtWarehouseAt != null);
+                bool parentConfirmedOrLost = parentHasWhReceipt ||
+                                             order.Status == OrderStatus.Returned ||
+                                             order.Status == OrderStatus.PartiallyReturned ||
+                                             (int)order.Status == 11;
+                var rtnStatus = parentConfirmedOrLost ? OrderStatus.Returned : OrderStatus.ReturnInShipping;
+
                 string rtnNum = $"{order.OrderNumber}-RTN";
                 candidateByNumber.TryGetValue(rtnNum, out var rtnChild);
                 rtnChild ??= await _db.Orders.FirstOrDefaultAsync(o => o.OrderNumber == rtnNum && o.Status != OrderStatus.Cancelled);
@@ -365,7 +404,7 @@ public class ShippingSettlementsController : ControllerBase
                         ShippingType = isBosta ? "Bosta" : (isAs ? "AS" : company.NameAr),
                         ShippingTrackingNumber = !string.IsNullOrWhiteSpace(matchingRow.TrackingNumber) ? matchingRow.TrackingNumber.Trim() : order.ShippingTrackingNumber,
                         BostaTrackingNumber = isBosta && !string.IsNullOrWhiteSpace(matchingRow.TrackingNumber) ? matchingRow.TrackingNumber.Trim() : order.BostaTrackingNumber,
-                        Status = OrderStatus.Returned,
+                        Status = rtnStatus,
                         PaymentMethod = order.PaymentMethod,
                         PaymentStatus = order.PaymentStatus,
                         TotalAmount = matchingRow.CodAmount ?? 0m,
@@ -382,10 +421,18 @@ public class ShippingSettlementsController : ControllerBase
                     candidateByNumber[rtnNum] = rtnChild;
                     preparedCount++;
                 }
-                else if (!rtnChild.IsSettledWithCourier && matchingRow.ShippingCost.HasValue && matchingRow.ShippingCost.Value > 0)
+                else if (!rtnChild.IsSettledWithCourier)
                 {
-                    rtnChild.ActualDeliveryCost = Math.Round(matchingRow.ShippingCost.Value, 2);
-                    preparedCount++;
+                    if (rtnChild.Status != rtnStatus)
+                    {
+                        rtnChild.Status = rtnStatus;
+                        preparedCount++;
+                    }
+                    if (matchingRow.ShippingCost.HasValue && matchingRow.ShippingCost.Value > 0)
+                    {
+                        rtnChild.ActualDeliveryCost = Math.Round(matchingRow.ShippingCost.Value, 2);
+                        preparedCount++;
+                    }
                 }
                 continue;
             }
@@ -406,21 +453,17 @@ public class ShippingSettlementsController : ControllerBase
 
             if (isReturnInSheet)
             {
-                if (!returnStatuses.Contains(order.Status))
+                // 🛡️ Route returns through OrderService -> ReturnInShipping (creates SalesReturn on CourierInventory & awaits physical warehouse receipt!)
+                if (!returnStatuses.Contains(order.Status) && order.Status != OrderStatus.Cancelled && order.Status != OrderStatus.CourierCompensated)
                 {
-                    order.Status = OrderStatus.Returned;
-                    order.UpdatedAt = egyptNow;
-                    RecordOrderStatusHistory(order, OrderStatus.Returned, $"تحديث حالة الطلب إلى مرتجع من شيت ({company.NameAr})", egyptNow);
+                    pendingStatusTransitions.Add((order.Id, OrderStatus.ReturnInShipping, $"تحديث حالة الطلب إلى مرتجع لدى الشحن من شيت ({company.NameAr})"));
                 }
             }
             else if (!string.IsNullOrWhiteSpace(matchingRow.SheetStatus))
             {
-                if (order.Status != OrderStatus.Delivered && order.Status != OrderStatus.Returned && order.Status != OrderStatus.PartiallyReturned && order.Status != OrderStatus.ReturnInShipping)
+                if (order.Status != OrderStatus.Delivered && order.Status != OrderStatus.Returned && order.Status != OrderStatus.PartiallyReturned && order.Status != OrderStatus.ReturnInShipping && order.Status != OrderStatus.Cancelled && order.Status != OrderStatus.CourierCompensated)
                 {
-                    order.Status = OrderStatus.Delivered;
-                    order.ActualDeliveryDate ??= egyptNow;
-                    order.UpdatedAt = egyptNow;
-                    RecordOrderStatusHistory(order, OrderStatus.Delivered, $"تحديث حالة الطلب إلى تم التوصيل من شيت ({company.NameAr})", egyptNow);
+                    pendingStatusTransitions.Add((order.Id, OrderStatus.Delivered, $"تحديث حالة الطلب إلى تم التوصيل من شيت ({company.NameAr})"));
                 }
             }
 
@@ -440,6 +483,19 @@ public class ShippingSettlementsController : ControllerBase
             await _db.SaveChangesAsync();
         }
 
+        // Execute all status transitions through OrderService so accounting entries (SalesReturn / DELV-CUST) & PaymentStatus stay 100% consistent
+        foreach (var tr in pendingStatusTransitions)
+        {
+            try
+            {
+                await _orderService.UpdateOrderStatusAsync(tr.OrderId, new UpdateOrderStatusDto(tr.TargetStatus, tr.Note), actorUserId);
+            }
+            catch (Exception)
+            {
+                // Keep reconciliation resilient if an individual order has a restricted transition
+            }
+        }
+
         return await FetchSettlementOrdersAsync(dto.ShippingCompanyId, "pending");
     }
 
@@ -457,6 +513,54 @@ public class ShippingSettlementsController : ControllerBase
         if (company == null || company.AccountId == null)
             return BadRequest("شركة الشحن غير موجودة أو غير مربوطة بحساب في الدليل المحاسبي.");
 
+        // 🔒 Hard Control: ممنوع تسوية أي مرتجع قبل استلامه فعلياً بالمخزن (Returned / PartiallyReturned) أو إغلاقه كفقد/تعويض شحن (CourierCompensated)
+        var requestedOrderSnapshots = await _db.Orders
+            .AsNoTracking()
+            .Where(o => orderIds.Contains(o.Id))
+            .Select(o => new { o.Id, o.OrderNumber, o.Status })
+            .ToListAsync();
+
+        var blockedUnreceivedReturns = requestedOrderSnapshots
+            .Where(o => o.Status == OrderStatus.ReturnInShipping)
+            .Select(o => o.OrderNumber)
+            .ToList();
+
+        var rtnShadowSnapshots = requestedOrderSnapshots
+            .Where(o => o.Status != OrderStatus.ReturnInShipping && o.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) && o.OrderNumber.Length > 4)
+            .ToList();
+        if (rtnShadowSnapshots.Any())
+        {
+            var rtnParentNums = rtnShadowSnapshots.Select(x => x.OrderNumber[..^4]).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var parentStatuses = await _db.Orders
+                .AsNoTracking()
+                .Where(p => p.Status != OrderStatus.Cancelled && rtnParentNums.Contains(p.OrderNumber))
+                .Select(p => new
+                {
+                    p.OrderNumber,
+                    p.Status,
+                    HasWhReceipt = _db.ReturnExchangeRequests.Any(r => r.OrderId == p.Id && r.ReceivedAtWarehouseAt != null)
+                })
+                .ToListAsync();
+            var parentStatusMap = parentStatuses.ToDictionary(p => p.OrderNumber, p => p, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var r in rtnShadowSnapshots)
+            {
+                if (parentStatusMap.TryGetValue(r.OrderNumber[..^4], out var pInfo) &&
+                    !pInfo.HasWhReceipt &&
+                    pInfo.Status != OrderStatus.Returned &&
+                    pInfo.Status != OrderStatus.PartiallyReturned &&
+                    (int)pInfo.Status != 11)
+                {
+                    blockedUnreceivedReturns.Add(r.OrderNumber);
+                }
+            }
+        }
+
+        if (blockedUnreceivedReturns.Any())
+        {
+            return BadRequest($"لا يمكن تسوية مرتجع قبل تأكيد استلامه فعلياً في المخزن أو إغلاقه كفقد/تعويض شحن. الطلبات المعلّقة لدى الشحن: {string.Join("، ", blockedUnreceivedReturns.Distinct())}");
+        }
+
         // 🔒 Use execution strategy + DB transaction so JEs and order flags commit atomically.
         // Required when MySqlRetryingExecutionStrategy is configured.
         var strategy = _db.Database.CreateExecutionStrategy();
@@ -470,11 +574,13 @@ public class ShippingSettlementsController : ControllerBase
         bool isBostaCompany = company != null && (company.IntegrationType == ShippingIntegrationType.Bosta || company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) || (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase)));
         bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company!.Id);
 
-        var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
+        // فقط المرتجعات المستلمة بالمخزن أو المعوّضة (CourierCompensated = 11) — ممنوع ReturnInShipping
+        var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned };
 
         var orders = await _db.Orders
             .Include(o => o.Customer)
             .Where(o => orderIds.Contains(o.Id) && 
+                        o.Status != OrderStatus.ReturnInShipping &&
                         o.FulfillmentType != FulfillmentType.Pickup &&
                         o.ShippingType != "Pickup" &&
                         (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
@@ -1102,12 +1208,21 @@ public class ShippingSettlementsController : ControllerBase
                               company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) ||
                               (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase));
         bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company.Id);
-        var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
+        var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned };
+
+        var blockedOffsetReturns = await _db.Orders
+            .AsNoTracking()
+            .Where(o => request.OrderIds.Contains(o.Id) && o.Status == OrderStatus.ReturnInShipping)
+            .Select(o => o.OrderNumber)
+            .ToListAsync();
+        if (blockedOffsetReturns.Any())
+            return BadRequest($"لا يمكن عمل مقاصة لمرتجع قبل استلامه بالمخزن أو إغلاقه كفقد/تعويض: {string.Join("، ", blockedOffsetReturns)}");
 
         var orders = await _db.Orders
             .AsNoTracking()
             .Include(o => o.Customer)
             .Where(o => request.OrderIds.Contains(o.Id) &&
+                        o.Status != OrderStatus.ReturnInShipping &&
                         o.FulfillmentType != FulfillmentType.Pickup &&
                         o.ShippingType != "Pickup" &&
                         (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
@@ -1193,11 +1308,20 @@ public class ShippingSettlementsController : ControllerBase
                                       company.NameAr.Contains("بوسطة", StringComparison.OrdinalIgnoreCase) ||
                                       (company.NameEn != null && company.NameEn.Contains("Bosta", StringComparison.OrdinalIgnoreCase));
                 bool canClaimNullCompany = isAsCompany || (isBostaCompany && await GetPrimaryBostaCompanyIdAsync() == company.Id);
-                var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned, OrderStatus.ReturnInShipping };
+                var returnStatuses = new[] { OrderStatus.Returned, OrderStatus.PartiallyReturned };
+
+                var blockedOffsetReturns = await _db.Orders
+                    .AsNoTracking()
+                    .Where(o => request.OrderIds.Contains(o.Id) && o.Status == OrderStatus.ReturnInShipping)
+                    .Select(o => o.OrderNumber)
+                    .ToListAsync();
+                if (blockedOffsetReturns.Any())
+                    return BadRequest($"لا يمكن عمل مقاصة لمرتجع قبل استلامه بالمخزن أو إغلاقه كفقد/تعويض: {string.Join("، ", blockedOffsetReturns)}");
 
                 var orders = await _db.Orders
                     .Include(o => o.Customer)
                     .Where(o => request.OrderIds.Contains(o.Id) &&
+                                o.Status != OrderStatus.ReturnInShipping &&
                                 o.FulfillmentType != FulfillmentType.Pickup &&
                                 o.ShippingType != "Pickup" &&
                                 (o.ShippingCompanyId == request.ShippingCompanyId || (canClaimNullCompany && o.ShippingCompanyId == null)) &&
@@ -1434,6 +1558,7 @@ public class ShippingSettlementsController : ControllerBase
                 var settleUncollectedEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-UNCOLLECTED-"));
                 var settleExpEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-EXP-"));
                 var settleCollectionEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-COLLECTION-"));
+                var settleDeficitEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-DEFICIT-"));
                 var settleOffsetEntry = batchJournalEntries.FirstOrDefault(j => j.Reference != null && j.Reference.StartsWith("SETTLE-OFFSET-"));
 
                 decimal totalUnsettledNet = 0;
@@ -1595,7 +1720,7 @@ public class ShippingSettlementsController : ControllerBase
                     }
                 }
 
-                // 4. Adjust SETTLE-COLLECTION
+                // 4. Adjust SETTLE-COLLECTION or SETTLE-DEFICIT (including sign-flip handling!)
                 if (settleCollectionEntry != null)
                 {
                     var debitLine = settleCollectionEntry.Lines.FirstOrDefault(l => l.Debit > 0);
@@ -1603,13 +1728,13 @@ public class ShippingSettlementsController : ControllerBase
 
                     if (debitLine != null && creditLine != null)
                     {
-                        decimal newNet = debitLine.Debit - totalUnsettledNet;
-                        if (newNet <= 0)
+                        decimal newNet = Math.Round(debitLine.Debit - totalUnsettledNet, 2);
+                        if (Math.Abs(newNet) <= 0.01m)
                         {
                             _db.JournalLines.RemoveRange(settleCollectionEntry.Lines);
                             _db.JournalEntries.Remove(settleCollectionEntry);
                         }
-                        else
+                        else if (newNet > 0)
                         {
                             debitLine.Debit = newNet;
                             creditLine.Credit = newNet;
@@ -1622,6 +1747,68 @@ public class ShippingSettlementsController : ControllerBase
                                     $"{remainingOrdersInGroup.Count} طلبات"
                                 );
                             }
+                        }
+                        else
+                        {
+                            // Flipped from net collection to net deficit: swap Debit/Credit accounts and update type/reference
+                            decimal absDeficit = Math.Abs(newNet);
+                            int cashAccId = debitLine.AccountId;
+                            int courierAccId = creditLine.AccountId;
+                            debitLine.AccountId = courierAccId;
+                            debitLine.Debit = absDeficit;
+                            debitLine.Credit = 0;
+                            creditLine.AccountId = cashAccId;
+                            creditLine.Debit = 0;
+                            creditLine.Credit = absDeficit;
+                            settleCollectionEntry.Type = JournalEntryType.PaymentVoucher;
+                            if (settleCollectionEntry.Reference != null)
+                                settleCollectionEntry.Reference = settleCollectionEntry.Reference.Replace("SETTLE-COLLECTION-", "SETTLE-DEFICIT-");
+                        }
+                    }
+                }
+                else if (settleDeficitEntry != null)
+                {
+                    // In SETTLE-DEFICIT: debitLine = Courier, creditLine = Cash, original batch net = -debitLine.Debit
+                    var debitLine = settleDeficitEntry.Lines.FirstOrDefault(l => l.Debit > 0);
+                    var creditLine = settleDeficitEntry.Lines.FirstOrDefault(l => l.Credit > 0);
+
+                    if (debitLine != null && creditLine != null)
+                    {
+                        decimal newNet = Math.Round((-debitLine.Debit) - totalUnsettledNet, 2);
+                        if (Math.Abs(newNet) <= 0.01m)
+                        {
+                            _db.JournalLines.RemoveRange(settleDeficitEntry.Lines);
+                            _db.JournalEntries.Remove(settleDeficitEntry);
+                        }
+                        else if (newNet < 0)
+                        {
+                            decimal absDeficit = Math.Abs(newNet);
+                            debitLine.Debit = absDeficit;
+                            creditLine.Credit = absDeficit;
+
+                            if (!string.IsNullOrEmpty(creditLine.Description))
+                            {
+                                creditLine.Description = System.Text.RegularExpressions.Regex.Replace(
+                                    creditLine.Description,
+                                    @"\d+\s*طلبات",
+                                    $"{remainingOrdersInGroup.Count} طلبات"
+                                );
+                            }
+                        }
+                        else
+                        {
+                            // Flipped from net deficit to net collection: swap Debit/Credit accounts and update type/reference
+                            int courierAccId = debitLine.AccountId;
+                            int cashAccId = creditLine.AccountId;
+                            debitLine.AccountId = cashAccId;
+                            debitLine.Debit = newNet;
+                            debitLine.Credit = 0;
+                            creditLine.AccountId = courierAccId;
+                            creditLine.Debit = 0;
+                            creditLine.Credit = newNet;
+                            settleDeficitEntry.Type = JournalEntryType.ReceiptVoucher;
+                            if (settleDeficitEntry.Reference != null)
+                                settleDeficitEntry.Reference = settleDeficitEntry.Reference.Replace("SETTLE-DEFICIT-", "SETTLE-COLLECTION-");
                         }
                     }
                 }
@@ -2122,7 +2309,10 @@ public class ShippingSettlementsController : ControllerBase
 
         var unmatchedList = new List<object>();
         var matchedOrderIds = new List<int>();
+        var awaitingWarehouseOrderNumbers = new List<string>();
         var newRtnOrdersAs = new List<Order>();
+        var asStatusTransitions = new List<(int OrderId, OrderStatus TargetStatus, string Note)>();
+        var asActorUserId = User?.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "CourierExcel";
 
         foreach (var row in dto.Rows)
         {
@@ -2159,9 +2349,15 @@ public class ShippingSettlementsController : ControllerBase
                         continue;
 
                     // إذا كان الطلب قد سُوّي توصيله مسبقاً، لا نلغي التسوية الأولى بل ننشئ تسوية مرتجع منفصلة
+                    // 🛡️ لا يصبح سجل -RTN قابلاً للتسوية إلا إذا كان الطلب الأصلي وصل المخزن فعلياً (Returned/PartiallyReturned) أو أُغلق كفقد/تعويض
                     if (!matchedOrder.OrderNumber.EndsWith("-RTN", StringComparison.OrdinalIgnoreCase) &&
                         matchedOrder.IsSettledWithCourier)
                     {
+                        bool parentConfirmedOrLost = matchedOrder.Status == OrderStatus.Returned ||
+                                                     matchedOrder.Status == OrderStatus.PartiallyReturned ||
+                                                     (int)matchedOrder.Status == 11;
+                        var targetRtnStatus = parentConfirmedOrLost ? OrderStatus.Returned : OrderStatus.ReturnInShipping;
+
                         string rtnOrderNumber = $"{matchedOrder.OrderNumber}-RTN";
                         var rtnOrder = allOrders.FirstOrDefault(o => o.OrderNumber.Equals(rtnOrderNumber, StringComparison.OrdinalIgnoreCase));
                         if (rtnOrder == null)
@@ -2175,7 +2371,7 @@ public class ShippingSettlementsController : ControllerBase
                                 ShippingCarrierName = asCompany?.NameAr ?? matchedOrder.ShippingCarrierName,
                                 ShippingType = "AS",
                                 ShippingTrackingNumber = !string.IsNullOrEmpty(waybill) ? waybill : matchedOrder.ShippingTrackingNumber,
-                                Status = OrderStatus.Returned,
+                                Status = targetRtnStatus,
                                 PaymentMethod = matchedOrder.PaymentMethod,
                                 PaymentStatus = matchedOrder.PaymentStatus,
                                 TotalAmount = cod, // COD for return/exchange
@@ -2190,18 +2386,24 @@ public class ShippingSettlementsController : ControllerBase
                             };
                             _db.Orders.Add(rtnOrder);
                             allOrders.Add(rtnOrder);
-                            newRtnOrdersAs.Add(rtnOrder);
+                            if (parentConfirmedOrLost)
+                                newRtnOrdersAs.Add(rtnOrder);
+                            else
+                                awaitingWarehouseOrderNumbers.Add(rtnOrderNumber);
                             updatedStatusCount++;
                             settledCount++;
                             totalFeesRecorded += fees;
                         }
                         else if (!rtnOrder.IsSettledWithCourier)
                         {
-                            rtnOrder.Status = OrderStatus.Returned;
+                            rtnOrder.Status = targetRtnStatus;
                             if (cod > 0) rtnOrder.TotalAmount = cod;
                             if (fees > 0) rtnOrder.ActualDeliveryCost = Math.Round(fees, 2);
                             if (!string.IsNullOrEmpty(waybill)) rtnOrder.ShippingTrackingNumber = waybill;
-                            matchedOrderIds.Add(rtnOrder.Id);
+                            if (parentConfirmedOrLost)
+                                matchedOrderIds.Add(rtnOrder.Id);
+                            else
+                                awaitingWarehouseOrderNumbers.Add(rtnOrder.OrderNumber);
                             updatedStatusCount++;
                             settledCount++;
                             totalFeesRecorded += fees;
@@ -2219,14 +2421,18 @@ public class ShippingSettlementsController : ControllerBase
                             matchedOrder.ShippingTrackingNumber = waybill;
                         }
                         matchedOrder.ActualDeliveryCost = Math.Round(fees, 2);
-                        if (matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned)
+                        bool isReadyToSettleReturn = matchedOrder.Status == OrderStatus.Returned ||
+                                                     matchedOrder.Status == OrderStatus.PartiallyReturned ||
+                                                     (int)matchedOrder.Status == 11;
+                        if (!isReadyToSettleReturn && matchedOrder.Status != OrderStatus.ReturnInShipping)
                         {
-                            matchedOrder.Status = OrderStatus.Returned;
-                            matchedOrder.UpdatedAt = now;
-                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Returned, "تحديث حالة الطلب إلى مرتجع من شيت AS", now);
+                            asStatusTransitions.Add((matchedOrder.Id, OrderStatus.ReturnInShipping, "تحديث حالة الطلب إلى مرتجع لدى الشحن من شيت AS"));
                             updatedStatusCount++;
                         }
-                        matchedOrderIds.Add(matchedOrder.Id);
+                        if (isReadyToSettleReturn)
+                            matchedOrderIds.Add(matchedOrder.Id);
+                        else
+                            awaitingWarehouseOrderNumbers.Add(matchedOrder.OrderNumber);
                         settledCount++;
                         totalFeesRecorded += fees;
                     }
@@ -2252,22 +2458,16 @@ public class ShippingSettlementsController : ControllerBase
 
                     if (row.SigningStatus?.Equals("Normal Sign", StringComparison.OrdinalIgnoreCase) == true)
                     {
-                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping)
+                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping && matchedOrder.Status != OrderStatus.CourierCompensated)
                         {
-                            matchedOrder.Status = OrderStatus.Delivered;
-                            matchedOrder.ActualDeliveryDate ??= now;
-                            matchedOrder.UpdatedAt = now;
-                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت AS", now);
+                            asStatusTransitions.Add((matchedOrder.Id, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت AS"));
                             updatedStatusCount++;
                         }
-                        if (cod > 0 && Math.Abs(matchedOrder.TotalAmount - cod) > 0.01m)
-                        {
-                            matchedOrder.TotalAmount = cod;
-                        }
+                        // 🛡️ NEVER silently overwrite matchedOrder.TotalAmount = cod (breaks SalesInvoice & partial deposit math!)
                     }
 
                     settledCount++;
-                    totalCodSettled += matchedOrder.Status == OrderStatus.Delivered ? matchedOrder.TotalAmount : 0;
+                    totalCodSettled += cod > 0 ? cod : Math.Max(0m, matchedOrder.TotalAmount - matchedOrder.PaidAmount);
                     totalFeesRecorded += fees;
                 }
             }
@@ -2287,6 +2487,15 @@ public class ShippingSettlementsController : ControllerBase
             }
         }
 
+        foreach (var tr in asStatusTransitions)
+        {
+            try
+            {
+                await _orderService.UpdateOrderStatusAsync(tr.OrderId, new UpdateOrderStatusDto(tr.TargetStatus, tr.Note), asActorUserId);
+            }
+            catch { }
+        }
+
         return Ok(new {
             success = true,
             totalInExcel = dto.Rows.Count,
@@ -2297,7 +2506,11 @@ public class ShippingSettlementsController : ControllerBase
             unmatchedCount = unmatchedList.Count,
             unmatchedList,
             matchedOrderIds,
-            message = $"تم بنجاح مطابقة وتحديث حالة {matchedOrderIds.Count} طلب من شيت AS بدون تسوية محاسبية. يرجى المراجعة والضغط على تسوية."
+            awaitingWarehouseCount = awaitingWarehouseOrderNumbers.Count,
+            awaitingWarehouseOrderNumbers,
+            message = awaitingWarehouseOrderNumbers.Count > 0
+                ? $"تمت مطابقة {matchedOrderIds.Count} طلب جاهز للتسوية، وهناك {awaitingWarehouseOrderNumbers.Count} مرتجع معلّق لدى الشحن بانتظار استلام المخزن أو إثبات الفقد قبل التسوية."
+                : $"تم بنجاح مطابقة وتحديث حالة {matchedOrderIds.Count} طلب من شيت AS بدون تسوية محاسبية. يرجى المراجعة والضغط على تسوية."
         });
     }
 
@@ -2333,7 +2546,10 @@ public class ShippingSettlementsController : ControllerBase
 
         var unmatchedList = new List<object>();
         var matchedOrderIds = new List<int>();
+        var awaitingWarehouseOrderNumbers = new List<string>();
         var newRtnOrdersBosta = new List<Order>();
+        var bostaStatusTransitions = new List<(int OrderId, OrderStatus TargetStatus, string Note)>();
+        var bostaActorUserId = User?.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "CourierExcel";
 
         foreach (var row in dto.Rows)
         {
@@ -2371,7 +2587,12 @@ public class ShippingSettlementsController : ControllerBase
                         continue;
 
                     // إذا كان الطلب تم تسليمه أو تسويته مسبقاً كتوصيل، لا نلغي التسوية الأولى
-                    // بل ننشئ/نحدّث فاتورة تسوية مرتجع منفصلة برقم (SPT-xxxx-RTN) لتبقى التسوية الأولى كما هي
+                    // 🛡️ لا يصبح سجل -RTN قابلاً للتسوية إلا إذا وصل الطلب الأصلي للمخزن أو أُغلق كفقد/تعويض
+                    bool parentConfirmedOrLost = matchedOrder.Status == OrderStatus.Returned ||
+                                                 matchedOrder.Status == OrderStatus.PartiallyReturned ||
+                                                 (int)matchedOrder.Status == 11;
+                    var targetRtnStatus = parentConfirmedOrLost ? OrderStatus.Returned : OrderStatus.ReturnInShipping;
+
                     string rtnOrderNumber = $"{matchedOrder.OrderNumber}-RTN";
                     var rtnOrder = allOrders.FirstOrDefault(o => o.OrderNumber.Equals(rtnOrderNumber, StringComparison.OrdinalIgnoreCase));
                     if (rtnOrder == null)
@@ -2386,7 +2607,7 @@ public class ShippingSettlementsController : ControllerBase
                             ShippingType = "Bosta",
                             ShippingTrackingNumber = !string.IsNullOrEmpty(tracking) ? tracking : matchedOrder.ShippingTrackingNumber,
                             BostaTrackingNumber = !string.IsNullOrEmpty(tracking) ? tracking : matchedOrder.BostaTrackingNumber,
-                            Status = OrderStatus.Returned,
+                            Status = targetRtnStatus,
                             PaymentMethod = matchedOrder.PaymentMethod,
                             PaymentStatus = matchedOrder.PaymentStatus,
                             TotalAmount = cod, // التحصيل في شحنة المرتجع/الاستبدال (مثلاً 170 أو 0)
@@ -2401,19 +2622,25 @@ public class ShippingSettlementsController : ControllerBase
                         };
                         _db.Orders.Add(rtnOrder);
                         allOrders.Add(rtnOrder);
-                        newRtnOrdersBosta.Add(rtnOrder);
+                        if (parentConfirmedOrLost)
+                            newRtnOrdersBosta.Add(rtnOrder);
+                        else
+                            awaitingWarehouseOrderNumbers.Add(rtnOrderNumber);
                         updatedStatusCount++;
                     }
                     else if (!rtnOrder.IsSettledWithCourier)
                     {
-                        rtnOrder.Status = OrderStatus.Returned;
+                        rtnOrder.Status = targetRtnStatus;
                         if (cod > 0) rtnOrder.TotalAmount = cod;
                         if (!string.IsNullOrEmpty(tracking))
                         {
                             rtnOrder.ShippingTrackingNumber = tracking;
                             rtnOrder.BostaTrackingNumber = tracking;
                         }
-                        matchedOrderIds.Add(rtnOrder.Id);
+                        if (parentConfirmedOrLost)
+                            matchedOrderIds.Add(rtnOrder.Id);
+                        else
+                            awaitingWarehouseOrderNumbers.Add(rtnOrder.OrderNumber);
                         updatedStatusCount++;
                     }
                 }
@@ -2435,37 +2662,34 @@ public class ShippingSettlementsController : ControllerBase
                         matchedOrder.BostaTrackingNumber = tracking;
                     }
 
-                    // Update Status from Bosta Delivery State
+                    // Update Status from Bosta Delivery State via OrderService (preserves accounting & stock integrity!)
                     if (stateLower.Contains("delivered"))
                     {
-                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping)
+                        if (matchedOrder.Status != OrderStatus.Delivered && matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned && matchedOrder.Status != OrderStatus.ReturnInShipping && matchedOrder.Status != OrderStatus.CourierCompensated)
                         {
-                            matchedOrder.Status = OrderStatus.Delivered;
-                            matchedOrder.ActualDeliveryDate ??= now;
-                            matchedOrder.UpdatedAt = now;
-                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت بوسطة", now);
+                            bostaStatusTransitions.Add((matchedOrder.Id, OrderStatus.Delivered, "تحديث حالة الطلب إلى تم التوصيل من شيت بوسطة"));
                             updatedStatusCount++;
                         }
                         // DO NOT MARK AS SETTLED YET!
                         matchedOrderIds.Add(matchedOrder.Id);
-                        
-                        if (cod > 0 && Math.Abs(matchedOrder.TotalAmount - cod) > 0.01m)
-                        {
-                            matchedOrder.TotalAmount = cod;
-                        }
+                        // 🛡️ NEVER silently overwrite matchedOrder.TotalAmount = cod (breaks SalesInvoice & partial deposit math!)
                         settledCount++;
-                        totalCodSettled += matchedOrder.TotalAmount;
+                        totalCodSettled += cod > 0 ? cod : Math.Max(0m, matchedOrder.TotalAmount - matchedOrder.PaidAmount);
                     }
                     else if (isReturnOrExchange)
                     {
-                        if (matchedOrder.Status != OrderStatus.Returned && matchedOrder.Status != OrderStatus.PartiallyReturned)
+                        bool isReadyToSettleReturn = matchedOrder.Status == OrderStatus.Returned ||
+                                                     matchedOrder.Status == OrderStatus.PartiallyReturned ||
+                                                     (int)matchedOrder.Status == 11;
+                        if (!isReadyToSettleReturn && matchedOrder.Status != OrderStatus.ReturnInShipping)
                         {
-                            matchedOrder.Status = OrderStatus.Returned;
-                            matchedOrder.UpdatedAt = now;
-                            RecordOrderStatusHistory(matchedOrder, OrderStatus.Returned, "تحديث حالة الطلب إلى مرتجع من شيت بوسطة", now);
+                            bostaStatusTransitions.Add((matchedOrder.Id, OrderStatus.ReturnInShipping, "تحديث حالة الطلب إلى مرتجع لدى الشحن من شيت بوسطة"));
                             updatedStatusCount++;
                         }
-                        matchedOrderIds.Add(matchedOrder.Id);
+                        if (isReadyToSettleReturn)
+                            matchedOrderIds.Add(matchedOrder.Id);
+                        else
+                            awaitingWarehouseOrderNumbers.Add(matchedOrder.OrderNumber);
                     }
                     else if (stateLower.Contains("out for delivery") || stateLower.Contains("pickup"))
                     {
@@ -2493,6 +2717,15 @@ public class ShippingSettlementsController : ControllerBase
             }
         }
 
+        foreach (var tr in bostaStatusTransitions)
+        {
+            try
+            {
+                await _orderService.UpdateOrderStatusAsync(tr.OrderId, new UpdateOrderStatusDto(tr.TargetStatus, tr.Note), bostaActorUserId);
+            }
+            catch { }
+        }
+
         return Ok(new {
             success = true,
             totalInExcel = dto.Rows.Count,
@@ -2502,7 +2735,11 @@ public class ShippingSettlementsController : ControllerBase
             unmatchedCount = unmatchedList.Count,
             unmatchedList,
             matchedOrderIds,
-            message = $"تم بنجاح مطابقة وتحديث حالة {matchedOrderIds.Count} طلب. يمكنك الآن تحديدها وتسويتها لإنشاء القيود."
+            awaitingWarehouseCount = awaitingWarehouseOrderNumbers.Count,
+            awaitingWarehouseOrderNumbers,
+            message = awaitingWarehouseOrderNumbers.Count > 0
+                ? $"تمت مطابقة {matchedOrderIds.Count} طلب جاهز للتسوية، وهناك {awaitingWarehouseOrderNumbers.Count} مرتجع معلّق لدى الشحن بانتظار استلام المخزن أو إثبات الفقد قبل التسوية."
+                : $"تم بنجاح مطابقة وتحديث حالة {matchedOrderIds.Count} طلب. يمكنك الآن تحديدها وتسويتها لإنشاء القيود."
         });
     }
 

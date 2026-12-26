@@ -49,6 +49,7 @@ public static class MappingKeys
     // ── تسويات المخزون ──────────────────────────────────
     public const string InventoryVariance = "inventoryVarianceAccountID";
     public const string DamagedGoodsExpense = "damagedGoodsExpenseAccountID";
+    public const string CourierLossExpense  = "courierLossExpenseAccountID";
 
     public const string DepreciationExpense      = "depreciationExpenseAccountID";
     public const string AccumulatedDepreciation = "accumulatedDepreciationAccountID";

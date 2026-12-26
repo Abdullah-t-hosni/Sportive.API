@@ -88,8 +88,26 @@ public class PaymentController : ControllerBase
                     return Ok(); // Already processed
 
                 order.PaymentStatus = success ? PaymentStatus.Paid : PaymentStatus.Failed;
-                if (success && order.Status == OrderStatus.Pending)
-                    order.Status = OrderStatus.Confirmed;
+                if (success)
+                {
+                    order.PaidAmount = order.TotalAmount;
+                    if (order.Status == OrderStatus.Pending)
+                        order.Status = OrderStatus.Confirmed;
+                    bool hasPayRecord = await _db.OrderPayments.AnyAsync(p => p.OrderId == order.Id && p.Method == order.PaymentMethod);
+                    if (!hasPayRecord)
+                    {
+                        _db.OrderPayments.Add(new OrderPayment
+                        {
+                            OrderId = order.Id,
+                            Method = order.PaymentMethod,
+                            Amount = order.TotalAmount,
+                            Reference = orderRef,
+                            Notes = "Paymob Callback",
+                            IsPosted = true,
+                            CreatedAt = TimeHelper.GetEgyptTime()
+                        });
+                    }
+                }
                 order.UpdatedAt = TimeHelper.GetEgyptTime();
                 await _db.SaveChangesAsync();
                 _logger.LogInformation("Order {OrderNumber} payment {Status}", orderRef, success ? "PAID" : "FAILED");
@@ -126,8 +144,26 @@ public class PaymentController : ControllerBase
                         return Ok();
 
                     order.PaymentStatus = success ? PaymentStatus.Paid : PaymentStatus.Failed;
-                    if (success && order.Status == OrderStatus.Pending)
-                        order.Status = OrderStatus.Confirmed;
+                    if (success)
+                    {
+                        order.PaidAmount = order.TotalAmount;
+                        if (order.Status == OrderStatus.Pending)
+                            order.Status = OrderStatus.Confirmed;
+                        bool hasPayRecord = await _db.OrderPayments.AnyAsync(p => p.OrderId == order.Id && p.Method == order.PaymentMethod);
+                        if (!hasPayRecord)
+                        {
+                            _db.OrderPayments.Add(new OrderPayment
+                            {
+                                OrderId = order.Id,
+                                Method = order.PaymentMethod,
+                                Amount = order.TotalAmount,
+                                Reference = orderRef,
+                                Notes = "Paymob Webhook",
+                                IsPosted = true,
+                                CreatedAt = TimeHelper.GetEgyptTime()
+                            });
+                        }
+                    }
                     order.UpdatedAt = TimeHelper.GetEgyptTime();
                     await _db.SaveChangesAsync();
                     

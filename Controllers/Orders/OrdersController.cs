@@ -1075,20 +1075,44 @@ public class OrdersController : ControllerBase
         order.PaymentStatus = dto.PaymentStatus;
         order.UpdatedAt     = TimeHelper.GetEgyptTime();
 
-        // âœ… IMPORTANT: Sync the numerical PaidAmount when status moves to Paid
-        // âœ… IMPORTANT: Sync the numerical PaidAmount when status moves to Paid
+        // ✅ IMPORTANT: Sync the numerical PaidAmount when status moves to Paid
         if (dto.PaymentStatus == PaymentStatus.Paid)
         {
-            // Only force total amount if no vouchers/payments exist yet to avoid double counting
+            var accountSets = await PartnerLedgerHelper.ResolvePartnerAccountSetsAsync(_db);
+            var custAccIds = accountSets.CustomerAccountIds.ToList();
+
             var currentVouchersSum = await _db.JournalLines
-                .Where(l => l.OrderId == id && l.Credit > 0 && l.JournalEntry.Type != JournalEntryType.SalesReturn)
-                .Where(l => l.Account.Code != null && l.Account.Code.StartsWith("1107"))
-                .SumAsync(l => l.Credit);
+                .Where(l => l.OrderId == id && l.Credit > 0
+                         && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                         && l.JournalEntry.Type != JournalEntryType.SalesReturn)
+                .Where(l => custAccIds.Count > 0
+                    ? custAccIds.Contains(l.AccountId)
+                    : (l.Account.Code != null && l.Account.Code.StartsWith("1107")))
+                .SumAsync(l => (decimal?)l.Credit) ?? 0m;
 
             if (currentVouchersSum < order.TotalAmount)
             {
                 order.PaidAmount = order.TotalAmount;
             }
+        }
+        else if (oldStatus == PaymentStatus.Paid && (dto.PaymentStatus == PaymentStatus.Pending || dto.PaymentStatus == PaymentStatus.Failed))
+        {
+            // 🔄 Revert auto -PMT entry if reverting payment status back to Pending/Failed, and resync PaidAmount from remaining manual vouchers
+            var autoPmtEntries = await _db.JournalEntries
+                .Include(e => e.Lines)
+                .Where(e => e.OrderId == id && e.Type == JournalEntryType.ReceiptVoucher && e.Reference == order.OrderNumber + "-PMT")
+                .ToListAsync();
+            if (autoPmtEntries.Any())
+            {
+                _db.JournalLines.RemoveRange(autoPmtEntries.SelectMany(e => e.Lines));
+                _db.JournalEntries.RemoveRange(autoPmtEntries);
+            }
+            var manualVouchersSum = await _db.ReceiptVouchers
+                .Where(v => v.OrderId == id)
+                .SumAsync(v => (decimal?)v.Amount) ?? 0m;
+            order.PaidAmount = Math.Round(manualVouchersSum, 2);
+            if (order.PaidAmount > 0.01m && order.PaidAmount < order.TotalAmount - 0.01m)
+                order.PaymentStatus = PaymentStatus.PartiallyPaid;
         }
 
         if (dto.PaymentStatus == PaymentStatus.Paid && oldStatus != PaymentStatus.Paid)
@@ -1211,13 +1235,35 @@ public class OrdersController : ControllerBase
 
         if (order == null) return NotFound();
 
-        // 1. Guard against deleting orders with returns (partial or full)
-        if (order.Status == OrderStatus.Returned || order.Status == OrderStatus.PartiallyReturned)
+        // 1. Guard against deleting orders with returns, active courier returns, compensation, or courier settlements
+        if (order.Status == OrderStatus.Returned || order.Status == OrderStatus.PartiallyReturned || order.Status == OrderStatus.ReturnInShipping)
         {
-            return BadRequest("لا يمكن حذف فاتورة تحتوي على مرتجع جزئي أو كلي. يرجى إلغاء المرتجع أولاً.");
+            return BadRequest("لا يمكن حذف فاتورة تحتوي على مرتجع جزئي أو كلي أو مرتجع لدى شركة الشحن. يرجى إلغاء المرتجع أولاً.");
+        }
+        if (order.IsSettledWithCourier || order.IsReturnSettledWithCourier)
+        {
+            return BadRequest("لا يمكن حذف طلب تمت تسويته مع شركة الشحن. يرجى فك التسوية أولاً من شاشة تسويات شركات الشحن.");
+        }
+        if (order.Status == OrderStatus.CourierCompensated)
+        {
+            return BadRequest("لا يمكن حذف طلب مغلق كتعويض شحن.");
         }
 
+        var strategy = _db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync();
+            try
+            {
+
         var inventory = HttpContext.RequestServices.GetRequiredService<IInventoryService>();
+
+        // Identify damaged warehouse ID so movements into Damaged Warehouse do not corrupt sellable stock on delete
+        var damagedWarehouseId = await _db.Warehouses
+            .AsNoTracking()
+            .Where(w => w.Name == "مخزن التوالف")
+            .Select(w => (int?)w.Id)
+            .FirstOrDefaultAsync();
 
         // Remove original inventory movements instead of creating adjustments (so it looks like it never existed)
         var relatedMovements = await _db.InventoryMovements
@@ -1229,13 +1275,17 @@ public class OrdersController : ControllerBase
             _db.InventoryMovements.RemoveRange(relatedMovements);
             
             // 🐛 FIX: Accurately revert the net effect of the deleted movements to prevent double-restoration
-            // For example: if order was Cancelled, movements = -1 and +1 (net 0). We should restore 0.
-            var netVariantQty = relatedMovements
+            // Exclude Damaged Warehouse movements from sellable StockQuantity/TotalStock (InventoryService never added them there!)
+            var sellableMovements = relatedMovements
+                .Where(m => !damagedWarehouseId.HasValue || m.WarehouseId != damagedWarehouseId.Value)
+                .ToList();
+
+            var netVariantQty = sellableMovements
                 .Where(m => m.ProductVariantId.HasValue)
                 .GroupBy(m => m.ProductVariantId!.Value)
                 .ToDictionary(g => g.Key, g => g.Sum(m => (int)m.Quantity));
                 
-            var netProductQty = relatedMovements
+            var netProductQty = sellableMovements
                 .Where(m => m.ProductId.HasValue)
                 .GroupBy(m => m.ProductId!.Value)
                 .ToDictionary(g => g.Key, g => g.Sum(m => (int)m.Quantity));
@@ -1428,9 +1478,17 @@ public class OrdersController : ControllerBase
             _logger.LogError(ex, "Error processing loyalty points removal for deleted order {OrderId}", id);
         }
 
-        // Remove order and save changes
+        // Remove order and save changes atomically inside transaction
         _db.Orders.Remove(order);
         await _db.SaveChangesAsync();
+        await tx.CommitAsync();
+            }
+            catch
+            {
+                await tx.RollbackAsync();
+                throw;
+            }
+        });
 
         // Log audit
         await _audit.LogAsync("DeleteOrder", "Order", id.ToString(), $"Order {order.OrderNumber} deleted with its journal entries", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name));
@@ -1539,7 +1597,9 @@ public class OrdersController : ControllerBase
             .FirstOrDefaultAsync(o => o.Id == id);
         if (order == null) return NotFound();
 
-        // ── 🔴 Fix 1: منع إعادة التوزيع على فواتير مُلغاة أو مُرتجعة ──
+        // ── 🔴 Fix 1: منع إعادة التوزيع على فواتير مُلغاة أو مُرتجعة أو غير POS ──
+        if (order.Source != OrderSource.POS)
+            return BadRequest("إعادة توزيع طرق الدفع مخصصة لفواتير نقاط البيع (POS) فقط. لطلبات المتجر الإلكتروني يرجى استخدام (تسجيل دفعة) أو سندات القبض المستقلة لمنع ازدواجية القيود.");
         if (order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.Returned)
             return BadRequest(_translator.Get("Orders.CannotRedistributeOnStatus") ?? "لا يمكن إعادة توزيع المبالغ على فاتورة ملغاة أو مرتجعة");
 
@@ -1852,12 +1912,28 @@ public class OrdersController : ControllerBase
         if (fromAccount != null) voucher.FromAccount = fromAccount;
         _db.ReceiptVouchers.Add(voucher);
 
+        order.Payments.Add(new OrderPayment
+        {
+            OrderId = order.Id,
+            Method = dto.PaymentMethod,
+            Amount = Math.Round(dto.Amount, 2),
+            Reference = voucher.VoucherNumber,
+            Notes = dto.Note,
+            IsPosted = true,
+            CreatedAt = now
+        });
+
         var wasUnpaid = order.PaidAmount <= 0.01m;
         order.PaidAmount = Math.Round(order.PaidAmount + dto.Amount, 2);
         order.PaymentStatus = order.PaidAmount >= order.TotalAmount - 0.01m
             ? PaymentStatus.Paid
             : PaymentStatus.PartiallyPaid;
-        if (wasUnpaid || order.PaymentMethod == PaymentMethod.Cash || order.PaymentMethod == PaymentMethod.Credit)
+        // 🛡️ Keep PaymentMethod as Cash/Mixed if this is only a partial deposit on a COD order so Delivered properly marks the COD remainder as collected!
+        if (order.PaymentStatus == PaymentStatus.Paid && (wasUnpaid || order.PaymentMethod == PaymentMethod.Cash || order.PaymentMethod == PaymentMethod.Credit))
+        {
+            order.PaymentMethod = dto.PaymentMethod;
+        }
+        else if (order.PaymentStatus == PaymentStatus.PartiallyPaid && order.PaymentMethod == PaymentMethod.Credit)
         {
             order.PaymentMethod = dto.PaymentMethod;
         }
@@ -2375,15 +2451,9 @@ public class OrdersController : ControllerBase
     /// </summary>
     [HttpGet("accounting/reconcile-delivered")]
     [HttpPost("accounting/reconcile-delivered")]
-    [AllowAnonymous]
-    public async Task<IActionResult> ReconcileDeliveredOrdersAccounting([FromQuery] int? daysLimit = null, [FromQuery] string? key = null)
+    [Authorize(Roles = "Admin,SuperAdmin")]
+    public async Task<IActionResult> ReconcileDeliveredOrdersAccounting([FromQuery] int? daysLimit = null)
     {
-        bool isAuth = User?.Identity?.IsAuthenticated == true;
-        if (!isAuth && key != "sportive-admin-sync")
-        {
-            return Unauthorized(new { message = "يرجى تسجيل الدخول كأدمن أو تمرير المفتاح ?key=sportive-admin-sync" });
-        }
-
         var accounting = HttpContext.RequestServices.GetRequiredService<IAccountingService>();
         
         var query = _db.Orders

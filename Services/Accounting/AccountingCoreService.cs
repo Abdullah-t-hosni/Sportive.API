@@ -428,6 +428,67 @@ public class AccountingCoreService
         return entry.Id;
     }
 
+    public async Task<int> ResolveCourierLossAccountIdAsync(int? requestedLossAccountId = null)
+    {
+        if (requestedLossAccountId.HasValue && requestedLossAccountId.Value > 0)
+        {
+            var customId = await _db.Accounts.AsNoTracking()
+                .Where(a => a.Id == requestedLossAccountId.Value && a.AllowPosting && a.IsActive)
+                .Select(a => (int?)a.Id)
+                .FirstOrDefaultAsync();
+            if (customId.HasValue) return customId.Value;
+        }
+
+        var mappings = await GetSafeSystemMappingsAsync();
+        if (mappings.TryGetValue(MK.CourierLossExpense.ToLower(), out var mappedId) && mappedId.HasValue && mappedId.Value > 0)
+        {
+            var validMapped = await _db.Accounts.AsNoTracking()
+                .AnyAsync(a => a.Id == mappedId.Value && a.AllowPosting && a.IsActive);
+            if (validMapped) return mappedId.Value;
+        }
+
+        var existingId = await _db.Accounts.AsNoTracking()
+            .Where(a => a.IsActive && a.AllowPosting && (
+                a.Code == "52210" ||
+                a.NameAr.Contains("خسائر شحن") ||
+                a.NameAr.Contains("مفقودات شحن") ||
+                a.NameAr.Contains("تعويضات شحن") ||
+                (a.NameEn != null && a.NameEn.ToLower().Contains("courier loss"))
+            ))
+            .OrderByDescending(a => a.Code == "52210")
+            .Select(a => (int?)a.Id)
+            .FirstOrDefaultAsync();
+        if (existingId.HasValue) return existingId.Value;
+
+        var parent = await _db.Accounts.AsNoTracking()
+            .Where(a => a.IsActive && (a.Code == "522" || a.Code == "52" || a.Code == "5"))
+            .OrderByDescending(a => a.Code.Length)
+            .FirstOrDefaultAsync();
+
+        var newCode = await _db.Accounts.AnyAsync(a => a.Code == "52210")
+            ? $"52210-{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 1000}"
+            : "52210";
+
+        var created = new Account
+        {
+            Code = newCode,
+            NameAr = "خسائر شحن ومفقودات توصيل",
+            NameEn = "Courier Shipping Losses & Missing Packages",
+            Type = AccountType.Expense,
+            Nature = AccountNature.Debit,
+            ParentId = parent?.Id,
+            Level = parent != null ? parent.Level + 1 : 4,
+            IsLeaf = true,
+            AllowPosting = true,
+            IsSystem = true,
+            IsActive = true,
+            CreatedAt = TimeHelper.GetEgyptTime()
+        };
+        _db.Accounts.Add(created);
+        await _db.SaveChangesAsync();
+        return created.Id;
+    }
+
 
     public async Task<(int Id, bool IsActive, string? ErrorNote)> GetAccountIdAsync(string input)
     {
@@ -807,9 +868,14 @@ public class AccountingCoreService
 
         // 1. Sync Orders PaidAmount
         // Group journal lines by OrderId and sum debit - credit in ONE query
+        // 🛡️ Exclude Reversed entries and use resolved customer accounts (fallback to 1107/1105 only if none mapped)
         var orderLedgerBalances = await _db.JournalLines
-            .Where(l => l.OrderId != null && l.JournalEntry.Type != JournalEntryType.SalesReturn)
-            .Where(l => l.Account.Code != null && (l.Account.Code.StartsWith("1107") || l.Account.Code.StartsWith("1105")))
+            .Where(l => l.OrderId != null
+                     && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                     && l.JournalEntry.Type != JournalEntryType.SalesReturn)
+            .Where(l => custAccIdsList.Count > 0
+                ? custAccIdsList.Contains(l.AccountId)
+                : (l.Account.Code != null && (l.Account.Code.StartsWith("1107") || l.Account.Code.StartsWith("1105"))))
             .GroupBy(l => l.OrderId)
             .Select(g => new {
                 OrderId = g.Key!.Value,
@@ -843,7 +909,7 @@ public class AccountingCoreService
         var ordersProj = await _db.Orders
             .AsNoTracking()
             .Where(o => o.Status != OrderStatus.Cancelled)
-            .Select(o => new { o.Id, o.TotalAmount, o.PaidAmount })
+            .Select(o => new { o.Id, o.TotalAmount, o.PaidAmount, o.IsExchangeOrder, o.ParentOrderId, o.PaymentStatus })
             .ToListAsync();
 
         var mismatchedOrderIds = new List<int>();
@@ -851,15 +917,27 @@ public class AccountingCoreService
 
         foreach (var o in ordersProj)
         {
+            // 🛡️ EXCHANGE ORDERS GUARD: Exchange/replacement orders carry transferred credit from the original item
+            // in PaidAmount until the old piece arrives back at the warehouse; never wipe that credit to 0!
+            if ((o.IsExchangeOrder || o.ParentOrderId.HasValue) && o.PaidAmount > 0 && !customerBalancePaidAmounts.ContainsKey(o.Id))
+            {
+                continue;
+            }
+
             decimal correctPaid;
             if (customerBalancePaidAmounts.TryGetValue(o.Id, out var custPaid))
             {
                 correctPaid = custPaid;
             }
+            else if (!orderLedgerBalances.ContainsKey(o.Id))
+            {
+                // No customer receivable ledger lines exist for this order yet; preserve current PaidAmount
+                continue;
+            }
             else
             {
-                var ledgerBalance = orderLedgerBalances.GetValueOrDefault(o.Id, 0);
-                correctPaid = Math.Max(0, o.TotalAmount - ledgerBalance);
+                var ledgerBalance = orderLedgerBalances[o.Id];
+                correctPaid = Math.Clamp(Math.Round(o.TotalAmount - ledgerBalance, 2), 0, o.TotalAmount);
             }
 
             if (Math.Abs(o.PaidAmount - correctPaid) > 0.001m)

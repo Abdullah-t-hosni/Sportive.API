@@ -1747,6 +1747,12 @@ public class OrderService : IOrderService
 
         if (order == null) throw new KeyNotFoundException(_t.Get("Orders.NotFound"));
 
+        // 🛡️ SETTLEMENT & COMPENSATION LOCK: Never allow editing orders already settled with courier or closed as compensation
+        if (order.IsSettledWithCourier || order.IsReturnSettledWithCourier)
+            throw new InvalidOperationException("لا يمكن تعديل طلب تمت تسويته مع شركة الشحن. يرجى فك التسوية أولاً من شاشة تسويات الشحن.");
+        if (order.Status == OrderStatus.CourierCompensated)
+            throw new InvalidOperationException("لا يمكن تعديل طلب مغلق كتعويض شحن.");
+
         var strategy = _db.Database.CreateExecutionStrategy();
         var result = await strategy.ExecuteAsync(async () =>
         {
@@ -2269,14 +2275,23 @@ public class OrderService : IOrderService
                     CreatedAt = now 
                 });
 
-                // 7. SYNC ACCOUNTING: Cleanly update existing entries in-place preserving the original invoice date
-                // We find all entries related to this order by ID or Reference (Invoice, Payments, Returns)
+                // 7. SYNC ACCOUNTING: Cleanly update sales/return/delivery entries in-place preserving original dates
+                // 🛡️ PRESERVE manual ReceiptVouchers (e.g. RecordOrderPayment deposits) and SETTLE-* batch entries!
+                var manualVoucherEntryIds = await _db.ReceiptVouchers
+                    .AsNoTracking()
+                    .Where(v => v.OrderId == order.Id && v.JournalEntryId.HasValue)
+                    .Select(v => v.JournalEntryId!.Value)
+                    .ToListAsync();
+
                 var oldEntries = await _db.JournalEntries
-                    .Where(e => e.OrderId == order.Id || e.Reference == order.OrderNumber || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-")))
+                    .Where(e => (e.OrderId == order.Id || e.Reference == order.OrderNumber || (e.Reference != null && e.Reference.StartsWith(order.OrderNumber + "-")))
+                             && !manualVoucherEntryIds.Contains(e.Id)
+                             && (e.Reference == null || (!e.Reference.StartsWith("SETTLE-") && !e.Reference.Contains("-WH-RTN-") && !e.Reference.Contains("-RFD-"))))
                     .ToListAsync();
 
                 DateTime? originalReturnDate = null;
                 string? originalReturnRef = null;
+                bool hadDeliveryTransfer = oldEntries.Any(e => e.Reference != null && e.Reference.StartsWith("DELV-CUST-"));
 
                 if (oldEntries.Any())
                 {
@@ -2306,12 +2321,8 @@ public class OrderService : IOrderService
                             .Where(e => e.ReversalOfId.HasValue && childRevIds.Contains(e.ReversalOfId.Value))
                             .ExecuteUpdateAsync(s => s.SetProperty(e => e.ReversalOfId, (int?)null));
                     }
-                    
-                    // 🛡️ UNLINK VOUCHERS: Prevent FK violations (Receipt/Payment vouchers linked to these entries)
-                    await _db.ReceiptVouchers
-                        .Where(v => v.JournalEntryId.HasValue && entryIds.Contains(v.JournalEntryId.Value))
-                        .ExecuteUpdateAsync(s => s.SetProperty(v => v.JournalEntryId, (int?)null));
 
+                    // 🛡️ UNLINK ONLY vouchers whose entries are actually being deleted (manual RV entries were excluded above)
                     await _db.PaymentVouchers
                         .Where(v => v.JournalEntryId.HasValue && entryIds.Contains(v.JournalEntryId.Value))
                         .ExecuteUpdateAsync(s => s.SetProperty(v => v.JournalEntryId, (int?)null));
@@ -2375,6 +2386,12 @@ public class OrderService : IOrderService
                 if (order.PaidAmount > 0)
                 {
                     await _accounting.PostOrderPaymentAsync(order, overrideDate: order.CreatedAt);
+                }
+
+                // 🔄 RE-POST DELIVERY TRANSFER (DELV-CUST) if the edited order was already Delivered with a courier
+                if (order.Source != OrderSource.POS && (hadDeliveryTransfer || order.Status == OrderStatus.Delivered))
+                {
+                    await _accounting.PostSuccessfulDeliveryAccountingAsync(order);
                 }
 
                 // 🔄 SYNC SALES RETURNS: If order was partially or fully returned, re-post the sales return entry!
@@ -2936,26 +2953,9 @@ public class OrderService : IOrderService
         {
             order.ActualDeliveryDate = TimeHelper.GetEgyptTime();
 
-            // For Website/Admin digital payments (Vodafone/InstaPay/CreditCard/Bank),
-            // payment was already settled at Confirmed stage - nothing to add here.
-            // For Cash orders: mark as paid now (cash collected on delivery).
-            bool isDigitalDelivery = order.Source != OrderSource.POS &&
-                (order.PaymentMethod == PaymentMethod.Vodafone ||
-                 order.PaymentMethod == PaymentMethod.InstaPay ||
-                 order.PaymentMethod == PaymentMethod.CreditCard ||
-                 order.PaymentMethod == PaymentMethod.Bank);
-
-            if (!isDigitalDelivery && order.PaymentMethod != PaymentMethod.Credit)
-            {
-                order.PaymentStatus = PaymentStatus.Paid;
-                order.PaidAmount = order.TotalAmount;
-                if (!order.Payments.Any(p => p.Method == order.PaymentMethod))
-                {
-                    order.Payments.Add(new OrderPayment { Method = order.PaymentMethod, Amount = order.TotalAmount, CreatedAt = TimeHelper.GetEgyptTime() });
-                }
-            }
-
-            // 🚀 Real-time Delivery Transfer Entry: Transfer receivable from Customer to Shipping Company (Bosta)
+            // 🚀 Real-time Delivery Transfer Entry: Transfer remaining receivable from Customer to Shipping Company (Bosta)
+            // MUST run BEFORE updating PaidAmount to TotalAmount so partially paid orders (e.g. deposit via InstaPay + COD remainder)
+            // accurately transfer ONLY (TotalAmount - PaidAmount) to the courier!
             try
             {
                 await _accounting.PostSuccessfulDeliveryAccountingAsync(order);
@@ -2963,6 +2963,32 @@ public class OrderService : IOrderService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Accounting] Failed to post delivery accounting for order #{OrderNumber}", order.OrderNumber);
+            }
+
+            // For Website/Admin digital payments already fully Paid at Confirmed stage, nothing to change.
+            // For Cash orders OR PartiallyPaid orders (deposit + COD remainder collected on delivery): mark fully Paid now!
+            bool isFullyPrepaidDigital = order.Source != OrderSource.POS &&
+                order.PaymentStatus == PaymentStatus.Paid &&
+                order.PaidAmount >= order.TotalAmount - 0.01m &&
+                (order.PaymentMethod == PaymentMethod.Vodafone ||
+                 order.PaymentMethod == PaymentMethod.InstaPay ||
+                 order.PaymentMethod == PaymentMethod.CreditCard ||
+                 order.PaymentMethod == PaymentMethod.Bank);
+
+            if (!isFullyPrepaidDigital && order.PaymentMethod != PaymentMethod.Credit)
+            {
+                decimal remainingToCollect = Math.Max(0m, Math.Round(order.TotalAmount - order.PaidAmount, 2));
+                order.PaymentStatus = PaymentStatus.Paid;
+                order.PaidAmount = order.TotalAmount;
+                if (remainingToCollect > 0.01m && !order.Payments.Any(p => p.Method == PaymentMethod.Cash && Math.Abs(p.Amount - remainingToCollect) < 0.01m))
+                {
+                    order.Payments.Add(new OrderPayment
+                    {
+                        Method = order.PaymentMethod == PaymentMethod.Cash || order.PaymentMethod == PaymentMethod.Mixed ? PaymentMethod.Cash : order.PaymentMethod,
+                        Amount = remainingToCollect,
+                        CreatedAt = TimeHelper.GetEgyptTime()
+                    });
+                }
             }
             
             // ✅ Evaluate customer category after delivery
@@ -3478,9 +3504,10 @@ public class OrderService : IOrderService
 
         await _db.SaveChangesAsync();
 
+        // 🛡️ AWAITED ACCOUNTING POSTING: Run deterministically inside the request lifecycle (no fire-and-forget drops on AppPool recycle!)
         if (shouldPostPayment)
         {
-            _ = PostOrderPaymentWithRetryAsync(orderId);
+            await PostOrderPaymentWithRetryAsync(orderId);
         }
 
         if (dto.Status == OrderStatus.ReturnInShipping &&
@@ -3495,7 +3522,7 @@ public class OrderService : IOrderService
 
             if (!hasActiveReturnEntry)
             {
-                _ = PostSalesReturnWithRetryAsync(orderId, null, false, false, 0, isReturnedFromCourier: true);
+                await PostSalesReturnWithRetryAsync(orderId, null, false, false, 0, isReturnedFromCourier: true);
             }
         }
         else if (dto.Status == OrderStatus.Returned && oldStatus != OrderStatus.Returned)
@@ -3514,7 +3541,7 @@ public class OrderService : IOrderService
 
                 if (!hasWarehouseTransfer)
                 {
-                    _ = PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
+                    await PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
                 }
             }
             else
@@ -3524,7 +3551,7 @@ public class OrderService : IOrderService
                 bool chargeReturnShipping = isDeliveryOrder && !isManufacturingDefect;
                 decimal returnShippingFee = chargeReturnShipping ? order.DeliveryFee : 0;
                 // Since the order is now Returned (confirmed at warehouse), inventory goes directly to main Inventory
-                _ = PostSalesReturnWithRetryAsync(orderId, dto.RefundAccountId, false, chargeReturnShipping, returnShippingFee, isReturnedFromCourier: false);
+                await PostSalesReturnWithRetryAsync(orderId, dto.RefundAccountId, false, chargeReturnShipping, returnShippingFee, isReturnedFromCourier: false);
             }
 
             // ✅ REVERSE LOYALTY POINTS ON FULL RETURN
@@ -3549,12 +3576,12 @@ public class OrderService : IOrderService
 
             if (!hasWarehouseTransfer)
             {
-                _ = PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
+                await PostWarehouseReceiptFromCourierWithRetryAsync(orderId);
             }
         }
         else if (dto.Status == OrderStatus.Cancelled && oldStatus != OrderStatus.Cancelled)
         {
-            _ = ReverseOrderSalesEntryWithRetryAsync(orderId);
+            await ReverseOrderSalesEntryWithRetryAsync(orderId);
 
             // ✅ REVERSE LOYALTY POINTS ON CANCELLATION
             if (order.CustomerId > 0)
@@ -3736,10 +3763,7 @@ public class OrderService : IOrderService
             catch { await tx.RollbackAsync(); throw; }
         });
 
-        // 6. Post Accounting
-        // For partial returns initiated directly from this method, we can determine courier status
-        // Usually this is called from the admin panel directly.
-        bool isReturnedFromCourier = false;
+        // 6. Post Accounting (awaited synchronously; items were already restocked directly to Main Inventory so isReturnedFromCourier = false)
         bool chargeReturnShipping = false;
         decimal returnShippingFee = 0;
         using (var scope = _scopeFactory.CreateScope())
@@ -3748,13 +3772,13 @@ public class OrderService : IOrderService
             var initialOrder = await dbContext.Orders.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orderId);
             if (initialOrder != null)
             {
-                isReturnedFromCourier = initialOrder.Source != OrderSource.POS && initialOrder.Status >= OrderStatus.OutForDelivery;
+                bool isDeliveryOrder = initialOrder.Source != OrderSource.POS && initialOrder.Status >= OrderStatus.OutForDelivery;
                 bool isManufacturingDefect = dto.Reason?.Contains("عيب تصنيع") == true || dto.Reason?.Contains("صنف خطأ") == true || dto.Reason?.Contains("Manufacturing") == true || dto.Reason?.Contains("Wrong Item") == true;
-                chargeReturnShipping = isReturnedFromCourier && !isManufacturingDefect;
+                chargeReturnShipping = isDeliveryOrder && !isManufacturingDefect;
                 returnShippingFee = chargeReturnShipping ? initialOrder.DeliveryFee : 0;
             }
         }
-        _ = PostPartialReturnWithRetryAsync(orderId, returnedOrderItems, refundAmount, dto.RefundAccountId, dto.RefundToStoreCredit, reference, chargeReturnShipping, returnShippingFee, isReturnedFromCourier);
+        await PostPartialReturnWithRetryAsync(orderId, returnedOrderItems, refundAmount, dto.RefundAccountId, dto.RefundToStoreCredit, reference, chargeReturnShipping, returnShippingFee, isReturnedFromCourier: false);
 
         return result;
     }
@@ -4016,6 +4040,7 @@ public class OrderService : IOrderService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Accounting] PostWarehouseReceiptFromCourier permanently failed for order {OrderId} after {Max} attempts.", orderId, maxAttempts);
+                await NotifyAccountingFailureAsync("فشل قيد استلام مخزون من الشحن", $"تعذر ترحيل قيد استلام المخزون من شركة الشحن للطلب ID:{orderId}. السبب: {ex.Message}");
             }
         }
     }
@@ -4047,6 +4072,7 @@ public class OrderService : IOrderService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Accounting] PostSalesReturn permanently failed for order {OrderId} after {Max} attempts.", orderId, maxAttempts);
+                await NotifyAccountingFailureAsync("فشل قيد مرتجع مبيعات", $"تعذر ترحيل قيد مرتجع المبيعات للطلب ID:{orderId}. السبب: {ex.Message}");
             }
         }
     }
@@ -4084,6 +4110,7 @@ public class OrderService : IOrderService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Accounting] ReverseOrderSalesEntry permanently failed for order {OrderId} after {Max} attempts.", orderId, maxAttempts);
+                await NotifyAccountingFailureAsync("فشل عكس قيد فاتورة ملغاة", $"تعذر عكس قيد الفاتورة الملغاة للطلب ID:{orderId}. السبب: {ex.Message}");
             }
         }
     }
@@ -4113,8 +4140,20 @@ public class OrderService : IOrderService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Accounting] PostPartialReturn permanently failed for order {OrderId} after {Max} attempts.", orderId, maxAttempts);
+                await NotifyAccountingFailureAsync("فشل قيد مرتجع جزئي", $"تعذر ترحيل قيد المرتجع الجزئي للطلب ID:{orderId}. السبب: {ex.Message}");
             }
         }
+    }
+
+    private async Task NotifyAccountingFailureAsync(string titleAr, string msgAr)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var notify = scope.ServiceProvider.GetRequiredService<INotificationService>();
+            await notify.SendAsync(null, titleAr, "Accounting Post Failed", msgAr, msgAr, "Alert");
+        }
+        catch { }
     }
 
     public async Task<OrderDetailDto> ConvertToCostAsync(int orderId, string refundMethod, string updatedByUserId)
@@ -4466,6 +4505,20 @@ public class OrderService : IOrderService
                 _db.InventoryMovements.RemoveRange(oldMovements);
                 _db.JournalLines.RemoveRange(journalEntry.Lines);
                 _db.JournalEntries.Remove(journalEntry);
+
+                // Clean up any orphaned WH-RTN courier-to-warehouse transfer entry linked to this order so CourierInventory never goes negative
+                if (order != null)
+                {
+                    var orphanedWhTransfers = await _db.JournalEntries
+                        .Include(e => e.Lines)
+                        .Where(e => e.OrderId == order.Id && e.Reference != null && e.Reference.Contains("-WH-RTN-"))
+                        .ToListAsync();
+                    if (orphanedWhTransfers.Any())
+                    {
+                        _db.JournalLines.RemoveRange(orphanedWhTransfers.SelectMany(e => e.Lines));
+                        _db.JournalEntries.RemoveRange(orphanedWhTransfers);
+                    }
+                }
                 await _db.SaveChangesAsync();
 
                 var newReturnItems = dto.Items.Where(i => i.Quantity > 0).ToList();
@@ -4537,6 +4590,9 @@ public class OrderService : IOrderService
                                 ProductNameAr = line.ProductNameAr,
                                 Quantity = req.Quantity,
                                 UnitPrice = line.UnitPrice,
+                                OriginalUnitPrice = line.OriginalUnitPrice > 0 ? line.OriginalUnitPrice : line.UnitPrice,
+                                HasTax = line.HasTax,
+                                VatRateApplied = line.VatRateApplied,
                                 TotalPrice = itemTotalReturn,
                                 ItemVatAmount = itemVatReturn,
                                 Product = line.Product
@@ -5846,47 +5902,23 @@ public class OrderService : IOrderService
 
         await _db.SaveChangesAsync();
 
-        // Optional separate receipt voucher when compensation was received outside settlement
-        if (compAmt > 0 && !dto.IsInSettlement && dto.CompensationAccountId.HasValue)
+        // 🛡️ FULL BALANCED COURIER COMPENSATION ACCOUNTING:
+        // Closes Customer A/R / CourierInventory / ShippingCompany receivable, books compensation, and records exact loss in 52210!
+        try
         {
-            try
-            {
-                int? fromAcctId = order.ShippingCompany?.AccountId;
-                if (!fromAcctId.HasValue)
-                {
-                    var fallbackMap = await _db.AccountSystemMappings.AsNoTracking()
-                        .FirstOrDefaultAsync(m => m.Key == "otherIncomeAccountID" || m.Key == "salesReturnAccountID");
-                    fromAcctId = fallbackMap?.AccountId;
-                }
-
-                if (fromAcctId.HasValue)
-                {
-                    var voucher = new ReceiptVoucher
-                    {
-                        VoucherNumber = $"RV-COMP-{order.Id}-{now:HHmmss}",
-                        VoucherDate = now,
-                        Amount = compAmt,
-                        CashAccountId = dto.CompensationAccountId.Value,
-                        FromAccountId = fromAcctId.Value,
-                        CustomerId = order.CustomerId,
-                        PaymentMethod = VoucherPaymentMethod.BankTransfer,
-                        Reference = $"{order.OrderNumber}-COMP",
-                        Description = fullNote,
-                        CostCenter = order.Source,
-                        BranchId = order.BranchId,
-                        CreatedByUserId = updatedByUserId,
-                        CreatedAt = now,
-                        OrderId = order.Id
-                    };
-                    _db.ReceiptVouchers.Add(voucher);
-                    await _db.SaveChangesAsync();
-                    await _accounting.PostReceiptVoucherAsync(voucher, order.Id);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to post separate compensation ReceiptVoucher for Order {OrderNumber}", order.OrderNumber);
-            }
+            await _accounting.PostCourierCompensationAccountingAsync(
+                order,
+                compAmt,
+                lossAmt,
+                dto.IsInSettlement,
+                dto.CompensationAccountId,
+                fullNote,
+                updatedByUserId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to post CourierCompensation accounting entry for Order {OrderNumber}", order.OrderNumber);
+            await NotifyAccountingFailureAsync("فشل قيد تعويض/خسارة شحن", $"تعذر ترحيل قيد التعويض والخسارة للطلب #{order.OrderNumber}. السبب: {ex.Message}");
         }
 
         try

@@ -34,11 +34,28 @@ public class PaymentAccountingService
         var reference = order.OrderNumber + "-PMT";
         if (await _core.EntryExistsAsync(JournalEntryType.ReceiptVoucher, reference)) return;
 
-        // 🚨 CRITICAL: Website / Non-POS orders with Cash on Delivery (COD) MUST NOT generate a -PMT ReceiptVoucher!
-        // Cash has NOT been collected yet; collection and receivable transfer are handled upon delivery via DELV-CUST.
-        if (order.Source != OrderSource.POS && order.PaymentMethod == PaymentMethod.Cash)
+        // 🚨 CRITICAL: Website / Non-POS orders with Cash on Delivery (COD) via a shipping company MUST NOT generate a -PMT ReceiptVoucher!
+        // Collection and receivable transfer are handled upon delivery via DELV-CUST / SETTLE-CUST.
+        // ✅ HOWEVER, Pickup or in-house Cash orders (no shipping company) DO generate a -PMT ReceiptVoucher automatically upon Delivered!
+        bool isCourierCodOrder = order.Source != OrderSource.POS &&
+            order.PaymentMethod == PaymentMethod.Cash &&
+            order.FulfillmentType != FulfillmentType.Pickup &&
+            !string.Equals(order.ShippingType, "Pickup", StringComparison.OrdinalIgnoreCase) &&
+            (order.ShippingCompanyId.HasValue ||
+             !string.IsNullOrEmpty(order.BostaDeliveryId) ||
+             !string.IsNullOrEmpty(order.BostaTrackingNumber) ||
+             !string.IsNullOrEmpty(order.ShippingCarrierName));
+
+        if (isCourierCodOrder)
         {
-            _logger.LogInformation("[Accounting] Skipping separate ReceiptVoucher for COD order {OrderNum}; collection is handled on delivery.", order.OrderNumber);
+            _logger.LogInformation("[Accounting] Skipping separate ReceiptVoucher for courier COD order {OrderNum}; collection is handled via DELV-CUST/SETTLE.", order.OrderNumber);
+            return;
+        }
+
+        // For non-courier Cash orders (Pickup / in-house), wait until Delivered before posting cash receipt
+        if (order.Source != OrderSource.POS && order.PaymentMethod == PaymentMethod.Cash && order.Status != OrderStatus.Delivered)
+        {
+            _logger.LogInformation("[Accounting] Skipping separate ReceiptVoucher for non-delivered cash order {OrderNum} (Status={Status}).", order.OrderNumber, order.Status);
             return;
         }
 
@@ -65,9 +82,27 @@ public class PaymentAccountingService
         }
 
         var mapDict = await _core.GetSafeSystemMappingsAsync();
-        string receivablesAcct = order.Customer?.MainAccountId != null 
-            ? $"ID:{order.Customer.MainAccountId}" 
-            : $"ID:{await _core.GetRequiredMappedAccountAsync(MK.Customer, mapDict)}";
+        int receivablesAcctId = order.Customer?.MainAccountId ?? await _core.GetRequiredMappedAccountAsync(MK.Customer, mapDict);
+        string receivablesAcct = $"ID:{receivablesAcctId}";
+
+        // 🛡️ DEDUPLICATION GUARD: Check how much has ALREADY been collected for this order via separate ReceiptVouchers (e.g. RecordOrderPayment deposits)
+        // so posting -PMT never double-counts previously receipted amounts!
+        decimal alreadyCollectedViaVouchers = await _db.JournalLines
+            .AsNoTracking()
+            .Where(l => l.JournalEntry.OrderId == order.Id
+                     && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                     && l.JournalEntry.Type == JournalEntryType.ReceiptVoucher
+                     && l.JournalEntry.Reference != reference
+                     && l.AccountId == receivablesAcctId
+                     && l.Credit > 0)
+            .SumAsync(l => (decimal?)l.Credit) ?? 0m;
+        decimal maxRemainingToCollect = Math.Max(0m, Math.Round(order.TotalAmount - alreadyCollectedViaVouchers, 2));
+        if (maxRemainingToCollect <= 0.01m)
+        {
+            _logger.LogInformation("[Accounting] Order {OrderNum} is already fully collected via previous ReceiptVouchers ({Collected:N2}). Skipping -PMT.", order.OrderNumber, alreadyCollectedViaVouchers);
+            return;
+        }
+
         var lines = new List<(string code, decimal debit, decimal credit, string desc)>();
         decimal handledPaidAmt = 0;
 
@@ -76,9 +111,11 @@ public class PaymentAccountingService
 
         if (payments.Any())
         {
+            decimal remainingCap = maxRemainingToCollect;
             foreach (var p in payments)
             {
                 if (p.Method == PaymentMethod.CustomerBalance) continue;
+                if (remainingCap <= 0.01m) break;
                 
                 string code = await _core.GetMappedCashAccountAsync(p.Method, order.Source, mapDict);
                 
@@ -91,10 +128,14 @@ public class PaymentAccountingService
                 }
                 // ----------------------------------------
                 
+                decimal amtToPost = Math.Min(Math.Round(p.Amount, 2), remainingCap);
+                if (amtToPost <= 0.01m) continue;
+
                 var methodLabel = _core.GetMethodLabel(p.Method);
-                lines.Add((code, p.Amount, 0, _t.Get("Accounting.CollectionShortDesc", methodLabel, order.OrderNumber)));
-                lines.Add((receivablesAcct, 0, p.Amount, _t.Get("Accounting.DebtClosureDesc", methodLabel, order.OrderNumber)));
-                handledPaidAmt += p.Amount;
+                lines.Add((code, amtToPost, 0, _t.Get("Accounting.CollectionShortDesc", methodLabel, order.OrderNumber)));
+                lines.Add((receivablesAcct, 0, amtToPost, _t.Get("Accounting.DebtClosureDesc", methodLabel, order.OrderNumber)));
+                handledPaidAmt += amtToPost;
+                remainingCap = Math.Max(0m, Math.Round(remainingCap - amtToPost, 2));
             }
         }
         else
@@ -102,9 +143,11 @@ public class PaymentAccountingService
             var splits = _core.ParseMixedPayments(order.AdminNotes);
             if (splits.Count > 0)
             {
+                decimal remainingCap = maxRemainingToCollect;
                 foreach (var (m, v) in splits)
                 {
                     if (m == PaymentMethod.CustomerBalance) continue;
+                    if (remainingCap <= 0.01m) break;
                     
                     string code = await _core.GetMappedCashAccountAsync(m, order.Source, mapDict);
                     
@@ -115,13 +158,17 @@ public class PaymentAccountingService
                     }
                     // ----------------------------------------
                     
+                    decimal amtToPost = Math.Min(Math.Round(v, 2), remainingCap);
+                    if (amtToPost <= 0.01m) continue;
+
                     var methodLabel = _core.GetMethodLabel(m);
-                    lines.Add((code, v, 0, _t.Get("Accounting.CollectionShortDesc", methodLabel, order.OrderNumber)));
-                    lines.Add((receivablesAcct, 0, v, _t.Get("Accounting.DebtClosureDesc", methodLabel, order.OrderNumber)));
-                    handledPaidAmt += v;
+                    lines.Add((code, amtToPost, 0, _t.Get("Accounting.CollectionShortDesc", methodLabel, order.OrderNumber)));
+                    lines.Add((receivablesAcct, 0, amtToPost, _t.Get("Accounting.DebtClosureDesc", methodLabel, order.OrderNumber)));
+                    handledPaidAmt += amtToPost;
+                    remainingCap = Math.Max(0m, Math.Round(remainingCap - amtToPost, 2));
                 }
             }
-            else if (order.PaymentMethod != PaymentMethod.Credit && order.PaymentMethod != PaymentMethod.CustomerBalance && order.TotalAmount > 0)
+            else if (order.PaymentMethod != PaymentMethod.Credit && order.PaymentMethod != PaymentMethod.CustomerBalance && maxRemainingToCollect > 0.01m)
             {
                 string cashCode = await _core.GetMappedCashAccountAsync(order.PaymentMethod, order.Source, mapDict);
                 
@@ -134,9 +181,9 @@ public class PaymentAccountingService
                 // ----------------------------------------
                 
                 var methodLabel = _core.GetMethodLabel(order.PaymentMethod);
-                lines.Add((cashCode, order.TotalAmount, 0, _t.Get("Accounting.OrderCollectionDesc", order.OrderNumber, methodLabel)));
-                lines.Add((receivablesAcct, 0, order.TotalAmount, _t.Get("Accounting.OrderDebtClosureDesc", order.OrderNumber)));
-                handledPaidAmt = order.TotalAmount;
+                lines.Add((cashCode, maxRemainingToCollect, 0, _t.Get("Accounting.OrderCollectionDesc", order.OrderNumber, methodLabel)));
+                lines.Add((receivablesAcct, 0, maxRemainingToCollect, _t.Get("Accounting.OrderDebtClosureDesc", order.OrderNumber)));
+                handledPaidAmt = maxRemainingToCollect;
             }
         }
 

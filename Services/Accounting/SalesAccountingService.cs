@@ -341,17 +341,8 @@ public class SalesAccountingService
             }
         }
 
-        // ── 3. COGS / Inventory ───────────────────────────────
-        decimal totalCost = 0;
-        if (order.Items != null && order.Items.Any())
-        {
-            var productIds = order.Items.Select(i => i.ProductId).Distinct().ToList();
-            var productsCost = await _db.Products.AsNoTracking()
-                .Where(p => productIds.Contains(p.Id))
-                .ToDictionaryAsync(p => p.Id, p => p.CostPrice);
-
-            totalCost = order.Items.Sum(i => ((i.ProductId.HasValue && productsCost.ContainsKey(i.ProductId.Value)) ? (productsCost[i.ProductId.Value] ?? 0m) : 0m) * i.Quantity);
-        }
+        // ── 3. COGS / Inventory (FIFO-aware with fallback to Product.CostPrice) ──
+        decimal totalCost = await CalculateOrderCogsFromFifoAsync(order, order.Items);
 
         if (totalCost > 0)
         {
@@ -432,8 +423,8 @@ public class SalesAccountingService
                 totalNetDiscount += originalNet - actualNet;
                 totalNetReturn   += actualNet;
                 totalVatReturn   += item.ItemVatAmount;
-                totalCostReturn  += (item.Product?.CostPrice ?? 0) * item.Quantity;
             }
+            totalCostReturn = await CalculateOrderCogsFromFifoAsync(order, order.Items);
         }
 
         // ── 4. بناء القيد المتوازن رياضياً ──
@@ -625,8 +616,8 @@ public class SalesAccountingService
             totalNetDiscount += (itemOriginalNet - itemActualNet);
             totalNetReturn   += itemActualNet;
             totalVatReturn   += item.ItemVatAmount;
-            totalCostReturn  += (item.Product?.CostPrice ?? 0) * item.Quantity;
         }
+        totalCostReturn = await CalculateOrderCogsFromFifoAsync(order, returnedItems);
 
         if (totalGrossReturn > 0)
         {
@@ -1176,12 +1167,8 @@ public class SalesAccountingService
             catch { }
         }
 
-        // ── 2. حساب تكلفة المخزون الراجع (للأصناف المرتجعة فقط في المرتجع الجزئي) ──
-        decimal totalCostReturn = 0;
-        foreach (var item in itemsToTransfer)
-        {
-            totalCostReturn += (item.Product?.CostPrice ?? 0) * item.Quantity;
-        }
+        // ── 2. حساب تكلفة المخزون الراجع (للأصناف المرتجعة فقط في المرتجع الجزئي — FIFO) ──
+        decimal totalCostReturn = await CalculateOrderCogsFromFifoAsync(order, itemsToTransfer);
 
         if (totalCostReturn <= 0) return; // No cost to transfer
 
@@ -1220,5 +1207,343 @@ public class SalesAccountingService
         );
 
         _logger.LogInformation("[Accounting] Posted Warehouse Receipt from Courier entry for Order #{OrderNumber}", order.OrderNumber);
+    }
+
+    /// <summary>
+    /// يحسب تكلفة البضاعة المباعة (COGS) من طبقات الـ FIFO المسجلة في InventoryMovements لهذا الطلب
+    /// مع الرجوع إلى Product.CostPrice فقط عند عدم وجود حركة بيع مسعّرة.
+    /// </summary>
+    private async Task<decimal> CalculateOrderCogsFromFifoAsync(Order order, IEnumerable<OrderItem>? items)
+    {
+        var itemList = items?.Where(i => i.Quantity > 0).ToList();
+        if (itemList == null || !itemList.Any()) return 0m;
+
+        var saleMovements = !string.IsNullOrWhiteSpace(order.OrderNumber)
+            ? await _db.InventoryMovements
+                .AsNoTracking()
+                .Where(m => m.Reference == order.OrderNumber && m.Type == InventoryMovementType.Sale && m.Quantity < 0 && m.UnitCost > 0)
+                .Select(m => new { m.ProductId, m.ProductVariantId, Qty = Math.Abs(m.Quantity), m.UnitCost })
+                .ToListAsync()
+            : new();
+
+        var fifoUnitCostByKey = saleMovements
+            .GroupBy(m => (m.ProductId, m.ProductVariantId))
+            .ToDictionary(
+                g => g.Key,
+                g => {
+                    var totalQty = g.Sum(x => x.Qty);
+                    return totalQty > 0 ? g.Sum(x => x.Qty * x.UnitCost) / totalQty : 0m;
+                });
+
+        var fifoUnitCostByProduct = saleMovements
+            .Where(m => m.ProductId.HasValue)
+            .GroupBy(m => m.ProductId!.Value)
+            .ToDictionary(
+                g => g.Key,
+                g => {
+                    var totalQty = g.Sum(x => x.Qty);
+                    return totalQty > 0 ? g.Sum(x => x.Qty * x.UnitCost) / totalQty : 0m;
+                });
+
+        var productIds = itemList.Where(i => i.ProductId.HasValue).Select(i => i.ProductId!.Value).Distinct().ToList();
+        var fallbackCosts = productIds.Any()
+            ? await _db.Products.AsNoTracking()
+                .Where(p => productIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id, p => p.CostPrice ?? 0m)
+            : new Dictionary<int, decimal>();
+
+        decimal totalCost = 0m;
+        foreach (var item in itemList)
+        {
+            decimal unitCost = 0m;
+            if (fifoUnitCostByKey.TryGetValue((item.ProductId, item.ProductVariantId), out var exactFifo) && exactFifo > 0)
+                unitCost = exactFifo;
+            else if (item.ProductId.HasValue && fifoUnitCostByProduct.TryGetValue(item.ProductId.Value, out var prodFifo) && prodFifo > 0)
+                unitCost = prodFifo;
+            else if (item.Product?.CostPrice > 0)
+                unitCost = item.Product.CostPrice.Value;
+            else if (item.ProductId.HasValue && fallbackCosts.TryGetValue(item.ProductId.Value, out var fb))
+                unitCost = fb;
+
+            totalCost += unitCost * item.Quantity;
+        }
+
+        return Math.Round(totalCost, 2);
+    }
+
+    /// <summary>
+    /// قيد رد المبلغ النقدي للعميل عند تأكيد استلام المرتجع بالمخزن (يمر رسمياً عبر AccountingCoreService.PostEntryAsync)
+    /// </summary>
+    public async Task PostReturnCashRefundAsync(Order order, int returnRequestId, int refundAccountId, decimal netRefundToPay, bool refundShipping)
+    {
+        if (order == null || refundAccountId <= 0 || netRefundToPay <= 0) return;
+
+        var refundAccount = await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == refundAccountId && a.IsActive && a.AllowPosting);
+        if (refundAccount == null) return;
+
+        if (order.Customer == null && order.CustomerId > 0)
+            order.Customer = await _db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == order.CustomerId);
+
+        var mapDict = await _core.GetSafeSystemMappingsAsync();
+        string customerAcct = order.Customer?.MainAccountId != null
+            ? $"ID:{order.Customer.MainAccountId}"
+            : $"ID:{await _core.GetRequiredMappedAccountAsync(MK.Customer, mapDict)}";
+
+        var lines = new List<(string code, decimal debit, decimal credit, string desc)>
+        {
+            (customerAcct, Math.Round(netRefundToPay, 2), 0m, $"رد مبلغ للعميل لمرتجع فاتورة #{order.OrderNumber} - طلب #{returnRequestId}"),
+            ($"ID:{refundAccount.Id}", 0m, Math.Round(netRefundToPay, 2), $"صرف رد مبلغ للعميل ({refundAccount.NameAr}) - فاتورة #{order.OrderNumber}")
+        };
+
+        // إذا شمل الرد استرجاع مصاريف الشحن ولم تكن قد أُلغيت مسبقاً في قيد المرتجع، نعكس إيراد الشحن مقابل العميل بشكل متزن
+        if (refundShipping && order.DeliveryFee > 0)
+        {
+            var store = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
+            string deliveryRevAcct = !string.IsNullOrEmpty(store?.DeliveryRevenueAccountId)
+                ? $"ID:{store.DeliveryRevenueAccountId}"
+                : $"ID:{await _core.GetRequiredMappedAccountAsync(MK.DeliveryRevenue, mapDict)}";
+
+            int delRevId = int.TryParse(deliveryRevAcct.Replace("ID:", ""), out var parsedDelId) ? parsedDelId : 0;
+            bool alreadyReversedDelivery = delRevId > 0 && await _db.JournalLines
+                .AnyAsync(l => l.JournalEntry.OrderId == order.Id
+                            && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                            && l.AccountId == delRevId
+                            && l.Debit > 0);
+
+            if (!alreadyReversedDelivery)
+            {
+                decimal fee = Math.Round(order.DeliveryFee, 2);
+                lines.Add((deliveryRevAcct, fee, 0m, $"إلغاء إيراد شحن مسترد - فاتورة #{order.OrderNumber}"));
+                lines.Add((customerAcct, 0m, fee, $"إثبات استرداد مصاريف شحن للعميل - فاتورة #{order.OrderNumber}"));
+            }
+        }
+
+        var now = TimeHelper.GetEgyptTime();
+        await _core.PostEntryAsync(
+            type:        JournalEntryType.PaymentVoucher,
+            reference:   $"{order.OrderNumber}-RFD-{returnRequestId}",
+            description: $"رد مبلغ للعميل لمرتجع فاتورة #{order.OrderNumber} - طلب #{returnRequestId}",
+            date:        TimeHelper.GetEgyptBusinessDayDate(now),
+            lines:       lines,
+            orderId:     order.Id,
+            customerId:  order.CustomerId,
+            source:      order.Source,
+            createdAt:   now,
+            branchId:    order.BranchId
+        );
+    }
+
+    /// <summary>
+    /// قيد متكامل ومتزن لإغلاق شحنة تعويض / فقدان لدى شركة الشحن (CourierCompensated) بدون إرجاع للمخزن:
+    /// - يقفل رصيد العميل أو رصيد شركة الشحن أو مخزن الشحن الوسيط (CourierInventory) بحسب المرحلة التي وصل لها الطلب
+    /// - يثبت مبلغ التعويض في البنك/الخزنة (أو على شركة الشحن لحين التحصيل في شيت التسوية/التعويضات)
+    /// - يثبت صافي الخسارة في حساب خسائر الشحن ومفقودات التوصيل (52210)
+    /// </summary>
+    public async Task PostCourierCompensationAccountingAsync(
+        Order order,
+        decimal compensationAmount,
+        decimal lossAmount,
+        bool isInSettlement,
+        int? compensationAccountId,
+        string note,
+        string? userId)
+    {
+        if (order == null) return;
+
+        var reference = $"{order.OrderNumber}-COMP";
+        var now = TimeHelper.GetEgyptTime();
+
+        if (order.Customer == null && order.CustomerId > 0)
+            order.Customer = await _db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == order.CustomerId);
+
+        if (order.ShippingCompany == null && order.ShippingCompanyId.HasValue)
+            order.ShippingCompany = await _db.ShippingCompanies.AsNoTracking().FirstOrDefaultAsync(c => c.Id == order.ShippingCompanyId.Value);
+
+        if (order.ShippingCompany == null && (!string.IsNullOrEmpty(order.BostaDeliveryId) || !string.IsNullOrEmpty(order.BostaTrackingNumber)))
+        {
+            order.ShippingCompany = await _db.ShippingCompanies.AsNoTracking()
+                .OrderBy(c => c.Id)
+                .FirstOrDefaultAsync(c => c.IsActive && c.IntegrationType == ShippingIntegrationType.Bosta);
+        }
+
+        var mapDict = await _core.GetSafeSystemMappingsAsync();
+        var store = await _db.StoreInfo.AsNoTracking().FirstOrDefaultAsync(s => s.StoreConfigId == 1);
+
+        int customerAcctId = order.Customer?.MainAccountId ?? await _core.GetRequiredMappedAccountAsync(MK.Customer, mapDict);
+        string customerAcct = $"ID:{customerAcctId}";
+        int lossAcctId = await _core.ResolveCourierLossAccountIdAsync();
+        string lossAcct = $"ID:{lossAcctId}";
+        string deliveryRevAcct = !string.IsNullOrEmpty(store?.DeliveryRevenueAccountId)
+            ? $"ID:{store.DeliveryRevenueAccountId}"
+            : $"ID:{await _core.GetRequiredMappedAccountAsync(MK.DeliveryRevenue, mapDict)}";
+        int delRevAcctId = int.TryParse(deliveryRevAcct.Replace("ID:", ""), out var parsedDelId) ? parsedDelId : 0;
+
+        string? courierAcct = order.ShippingCompany?.AccountId.HasValue == true
+            ? $"ID:{order.ShippingCompany.AccountId.Value}"
+            : null;
+
+        // التحصيل: إما مباشرة في الخزنة/البنك (لو خارج التسوية وتحدد حساب) أو مديونية على شركة الشحن لحين ورود شيت التعويضات/التسوية
+        string? compTargetAcct = (!isInSettlement && compensationAccountId.HasValue && compensationAccountId.Value > 0)
+            ? $"ID:{compensationAccountId.Value}"
+            : courierAcct;
+
+        decimal compAmt = Math.Round(Math.Max(0m, compensationAmount), 2);
+        var lines = new List<(string code, decimal debit, decimal credit, string desc)>();
+
+        // 1) فحص الوضع المحاسبي الحالي للطلب (هل عليه رصيد في CourierInventory؟ هل عليه رصيد عميل؟ هل نُقلت مديونيته لشركة الشحن؟)
+        int? courierInvAcctId = mapDict.TryGetValue(MK.CourierInventory.ToLower(), out var ciId) && ciId.HasValue ? ciId.Value : null;
+        decimal courierInvNet = 0m;
+        if (courierInvAcctId.HasValue)
+        {
+            courierInvNet = await _db.JournalLines
+                .AsNoTracking()
+                .Where(l => l.JournalEntry.OrderId == order.Id
+                         && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                         && l.JournalEntry.Reference != reference
+                         && l.AccountId == courierInvAcctId.Value)
+                .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0m;
+            courierInvNet = Math.Round(Math.Max(0m, courierInvNet), 2);
+        }
+
+        decimal customerNet = await _db.JournalLines
+            .AsNoTracking()
+            .Where(l => l.JournalEntry.OrderId == order.Id
+                     && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                     && l.JournalEntry.Reference != reference
+                     && l.AccountId == customerAcctId)
+            .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0m;
+        customerNet = Math.Round(Math.Max(0m, customerNet), 2);
+
+        decimal courierDebtNet = 0m;
+        if (order.ShippingCompany?.AccountId.HasValue == true)
+        {
+            int cAccId = order.ShippingCompany.AccountId.Value;
+            courierDebtNet = await _db.JournalLines
+                .AsNoTracking()
+                .Where(l => l.JournalEntry.OrderId == order.Id
+                         && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                         && l.JournalEntry.Reference != reference
+                         && l.AccountId == cAccId)
+                .SumAsync(l => (decimal?)l.Debit - (decimal?)l.Credit) ?? 0m;
+            courierDebtNet = Math.Round(Math.Max(0m, courierDebtNet), 2);
+        }
+
+        // 2) إلغاء إيراد التوصيل غير المحصّل إذا كان العميل لا يزال مديناً ولم يُعكس إيراد التوصيل من قبل
+        if (customerNet > 0.01m && order.DeliveryFee > 0 && delRevAcctId > 0)
+        {
+            bool delRevAlreadyReversed = await _db.JournalLines
+                .AsNoTracking()
+                .AnyAsync(l => l.JournalEntry.OrderId == order.Id
+                            && l.JournalEntry.Status != JournalEntryStatus.Reversed
+                            && l.JournalEntry.Reference != reference
+                            && l.AccountId == delRevAcctId
+                            && l.Debit > 0);
+            if (!delRevAlreadyReversed)
+            {
+                decimal cancelFee = Math.Min(customerNet, Math.Round(order.DeliveryFee, 2));
+                if (cancelFee > 0)
+                {
+                    lines.Add((deliveryRevAcct, cancelFee, 0m, $"إلغاء إيراد توصيل لشحنة تعويض/مفقودة #{order.OrderNumber}"));
+                    lines.Add((customerAcct, 0m, cancelFee, $"إسقاط رسوم التوصيل عن العميل - تعويض #{order.OrderNumber}"));
+                    customerNet = Math.Round(customerNet - cancelFee, 2);
+                }
+            }
+        }
+
+        // 3) اختيار السيناريو المحاسبي المطابق لرصيد الدفتر الفعلي:
+        if (courierInvNet > 0.01m && courierInvAcctId.HasValue)
+        {
+            // سيناريو أ: الطلب كان ReturnInShipping (تم قيد المرتجع بالفعل وبقي أصل البضاعة معلقاً في CourierInventory)
+            // نقفل CourierInventory لأنه لن يعود للمخزن، ونثبت التعويض والفرق في خسائر الشحن
+            lines.Add(($"ID:{courierInvAcctId.Value}", 0m, courierInvNet, $"إقفال بضاعة مفقودة/مرفوضة من عهدة شركة الشحن - طلب #{order.OrderNumber}"));
+
+            if (compAmt > 0 && !string.IsNullOrEmpty(compTargetAcct))
+            {
+                lines.Add((compTargetAcct, compAmt, 0m, $"إثبات تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+            }
+
+            decimal diff = Math.Round(courierInvNet - (compAmt > 0 && !string.IsNullOrEmpty(compTargetAcct) ? compAmt : 0m), 2);
+            if (diff > 0.01m)
+                lines.Add((lossAcct, diff, 0m, $"خسارة فقد/تلف شحنة (التكلفة ناقص التعويض) - طلب #{order.OrderNumber}"));
+            else if (diff < -0.01m)
+                lines.Add((lossAcct, 0m, Math.Abs(diff), $"فائض تعويض شحن عن التكلفة - طلب #{order.OrderNumber}"));
+
+            // إقفال أي رصيد متبقي ضئيل على العميل إن وجد
+            if (customerNet > 0.01m)
+            {
+                lines.Add((lossAcct, customerNet, 0m, $"تسوية رصيد متبقي على عميل لشحنة تعويض #{order.OrderNumber}"));
+                lines.Add((customerAcct, 0m, customerNet, $"إقفال رصيد العميل - شحنة تعويض #{order.OrderNumber}"));
+            }
+        }
+        else if (courierDebtNet > 0.01m && !string.IsNullOrEmpty(courierAcct))
+        {
+            // سيناريو ج: المديونية كانت قد انتقلت مسبقاً لشركة الشحن (DELV-CUST)
+            if (!isInSettlement && compensationAccountId.HasValue && compensationAccountId.Value > 0)
+            {
+                // تم تحصيل التعويض مباشرة في الخزنة/البنك وإقفال باقي رصيد شركة الشحن كخسارة شحن
+                lines.Add((courierAcct, 0m, courierDebtNet, $"إقفال مديونية شركة الشحن بالتعويض - طلب #{order.OrderNumber}"));
+                if (compAmt > 0)
+                    lines.Add(($"ID:{compensationAccountId.Value}", compAmt, 0m, $"تحصيل تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+
+                decimal shortfall = Math.Round(courierDebtNet - compAmt, 2);
+                if (shortfall > 0.01m)
+                    lines.Add((lossAcct, shortfall, 0m, $"خسارة فرق تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+                else if (shortfall < -0.01m)
+                    lines.Add((lossAcct, 0m, Math.Abs(shortfall), $"زيادة تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+            }
+            else
+            {
+                // التعويض ضمن التسوية/شيت تعويضات قادم: نخفض مديونية شركة الشحن من courierDebtNet إلى compAmt ونثبت الفرق خسارة
+                decimal shortfall = Math.Round(courierDebtNet - compAmt, 2);
+                if (shortfall > 0.01m)
+                {
+                    lines.Add((lossAcct, shortfall, 0m, $"خسارة فرق تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+                    lines.Add((courierAcct, 0m, shortfall, $"تخفيض مديونية شركة الشحن بقيمة الخسارة - طلب #{order.OrderNumber}"));
+                }
+                else if (shortfall < -0.01m)
+                {
+                    lines.Add((courierAcct, Math.Abs(shortfall), 0m, $"إثبات زيادة تعويض مستحق على شركة الشحن - طلب #{order.OrderNumber}"));
+                    lines.Add((lossAcct, 0m, Math.Abs(shortfall), $"زيادة تعويض شحن - طلب #{order.OrderNumber}"));
+                }
+            }
+        }
+        else if (customerNet > 0.01m)
+        {
+            // سيناريو ب: الطلب كان OutForDelivery / Confirmed (المديونية ما زالت على العميل ولم يُسجّل SalesReturn ولا DELV-CUST)
+            lines.Add((customerAcct, 0m, customerNet, $"إقفال مديونية العميل لعدم الاستلام وتحويلها لتعويض شحن - طلب #{order.OrderNumber}"));
+
+            decimal postedComp = (compAmt > 0 && !string.IsNullOrEmpty(compTargetAcct)) ? compAmt : 0m;
+            if (postedComp > 0)
+            {
+                lines.Add((compTargetAcct!, postedComp, 0m, $"إثبات تعويض شركة الشحن - طلب #{order.OrderNumber}"));
+            }
+
+            decimal diff = Math.Round(customerNet - postedComp, 2);
+            if (diff > 0.01m)
+                lines.Add((lossAcct, diff, 0m, $"خسارة فقد/تلف شحنة (الفرق غير المعوّض) - طلب #{order.OrderNumber}"));
+            else if (diff < -0.01m)
+                lines.Add((lossAcct, 0m, Math.Abs(diff), $"فائض تعويض شحن - طلب #{order.OrderNumber}"));
+        }
+        else if (compAmt > 0 && !string.IsNullOrEmpty(compTargetAcct))
+        {
+            // سيناريو احتياطي: لا يوجد رصيد عميل ولا مخزن شحن ولا مديونية شحن (مثلاً طلب مدفوع مسبقاً وتم تعويضه)
+            lines.Add((compTargetAcct, compAmt, 0m, $"تحصيل/إثبات تعويض شحنة - طلب #{order.OrderNumber}"));
+            lines.Add((lossAcct, 0m, compAmt, $"تعويض شحنة مفقودة/تالفة - طلب #{order.OrderNumber}"));
+        }
+
+        if (!lines.Any()) return;
+
+        await _core.PostEntryAsync(
+            type:        JournalEntryType.Manual,
+            reference:   reference,
+            description: $"قيد إغلاق تعويض/خسارة شحن لطلب #{order.OrderNumber} — {note}",
+            date:        TimeHelper.GetEgyptBusinessDayDate(now),
+            lines:       lines,
+            orderId:     order.Id,
+            customerId:  order.CustomerId,
+            source:      order.Source,
+            createdAt:   now,
+            branchId:    order.BranchId
+        );
     }
 }

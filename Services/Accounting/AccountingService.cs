@@ -17,6 +17,8 @@ public interface IAccountingService
     Task PostSalesReturnAsync(Order order, int? refundAccountId = null, bool refundShipping = false, bool chargeReturnShipping = false, decimal returnShippingFee = 0, bool isReturnedFromCourier = false, DateTime? overrideDate = null);
     Task PostWarehouseReceiptFromCourierAsync(Order order, int returnRequestId, List<OrderItem>? returnedItems = null);
     Task PostCourierReturnShippingFeeAsync(Order order, int? returnRequestId = null);
+    Task PostReturnCashRefundAsync(Order order, int returnRequestId, int refundAccountId, decimal netRefundToPay, bool refundShipping);
+    Task PostCourierCompensationAccountingAsync(Order order, decimal compensationAmount, decimal lossAmount, bool isInSettlement, int? compensationAccountId, string note, string? userId);
     Task PostSuccessfulDeliveryAccountingAsync(Order order);
     Task PostPurchaseInvoiceAsync(PurchaseInvoice invoice);
     Task PostPurchaseReturnAsync(PurchaseInvoice invoice, decimal returnedSubTotal = 0, decimal returnedTaxAmount = 0, decimal returnedDiscountAmount = 0);
@@ -85,6 +87,10 @@ public class AccountingService : IAccountingService
 
     public async Task PostCourierReturnShippingFeeAsync(Order order, int? returnRequestId = null)
         => await _sales.PostCourierReturnShippingFeeAsync(order, returnRequestId);
+    public async Task PostReturnCashRefundAsync(Order order, int returnRequestId, int refundAccountId, decimal netRefundToPay, bool refundShipping)
+        => await _sales.PostReturnCashRefundAsync(order, returnRequestId, refundAccountId, netRefundToPay, refundShipping);
+    public async Task PostCourierCompensationAccountingAsync(Order order, decimal compensationAmount, decimal lossAmount, bool isInSettlement, int? compensationAccountId, string note, string? userId)
+        => await _sales.PostCourierCompensationAccountingAsync(order, compensationAmount, lossAmount, isInSettlement, compensationAccountId, note, userId);
     public Task PostSuccessfulDeliveryAccountingAsync(Order order) => _sales.PostSuccessfulDeliveryAccountingAsync(order);
     public Task PostPartialSalesReturnAsync(Order order, List<OrderItem> returnedItems, decimal refundAmount, int? refundAccountId = null, bool refundToStoreCredit = false, string? overrideReference = null, DateTime? overrideDate = null, bool chargeReturnShipping = false, decimal returnShippingFee = 0, bool isReturnedFromCourier = false) 
         => _sales.PostPartialSalesReturnAsync(order, returnedItems, refundAmount, refundAccountId, refundToStoreCredit, overrideReference, overrideDate, chargeReturnShipping, returnShippingFee, isReturnedFromCourier);
