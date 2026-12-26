@@ -2237,6 +2237,44 @@ public class WhatsAppChatController : ControllerBase
         }, 15);
     }
 
+    [HttpGet("{phone}/check-whatsapp")]
+    [RequirePermission(ChatReadModules)]
+    public async Task<IActionResult> CheckWhatsAppNumber(string phone, [FromQuery] string session = "store")
+    {
+        var (localPhone, intlPhone, rawDigits) = WhatsAppSecretHelper.NormalizeEgyptianPhoneVariants(phone);
+        if (string.IsNullOrEmpty(intlPhone))
+            return Ok(new { @checked = false, exists = (bool?)null });
+
+        var hasHistory = await _db.WhatsAppMessages
+            .AsNoTracking()
+            .AnyAsync(m => m.Phone == localPhone || m.Phone == intlPhone || m.Phone == rawDigits);
+        if (hasHistory)
+            return Ok(new { @checked = true, exists = true, fromHistory = true });
+
+        var cleanSession = string.Equals(session, "pos", StringComparison.OrdinalIgnoreCase) ? "pos" : "store";
+        var targetBase = await WhatsAppSecretHelper.ResolveGatewayUrlAsync(_db, _config, cleanSession);
+        var secret = WhatsAppSecretHelper.ResolveApiSecret(_config);
+
+        try
+        {
+            var client = _httpFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(5);
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{targetBase}/check-number/{Uri.EscapeDataString(intlPhone)}?session={cleanSession}");
+            req.Headers.Add("x-session-id", cleanSession);
+            req.Headers.Add("x-whatsapp-secret", secret);
+            var resp = await client.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+                return Ok(new { @checked = false, exists = (bool?)null });
+
+            var json = await resp.Content.ReadAsStringAsync();
+            return new ContentResult { StatusCode = 200, Content = json, ContentType = "application/json" };
+        }
+        catch
+        {
+            return Ok(new { @checked = false, exists = (bool?)null });
+        }
+    }
+
     private async Task<IActionResult> ForwardGatewayGetAsync(string url, string session, string secret)
     {
         try
