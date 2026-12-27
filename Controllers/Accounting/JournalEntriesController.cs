@@ -827,10 +827,18 @@ public class JournalEntriesController : ControllerBase
             entry.Description,
             entry.Reference,
             entry.Status,
+            entry.CostCenter,
+            entry.Type,
+            entry.AttachmentUrl,
+            entry.OrderId,
+            entry.PurchaseInvoiceId,
             Lines = entry.Lines?.Select(l => new
             {
                 l.Id,
                 l.AccountId,
+                AccountName = l.Account?.NameAr,
+                l.BranchId,
+                l.CostCenter,
                 l.Debit,
                 l.Credit,
                 l.Description,
