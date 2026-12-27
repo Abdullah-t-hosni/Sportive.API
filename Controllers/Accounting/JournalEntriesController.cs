@@ -631,6 +631,7 @@ public class JournalEntriesController : ControllerBase
                         $"قام {actor} بتعديل القيد #{entry.EntryNumber} ({detailAr}).",
                         $"{actor} edited journal entry #{entry.EntryNumber} ({detailEn}).",
                         type: "Edit",
+                        link: $"/admin/accounting?tab=journal&entryId={entry.Id}",
                         excludeUserId: userId
                     );
                 }
