@@ -18,7 +18,8 @@ RUN apt-get update && apt-get install -y default-mysql-client libfontconfig1 lib
 ENV DOTNET_gcServer=0
 ENV DOTNET_GCConserveMemory=9
 ENV DOTNET_GCHeapHardLimitPercent=75
-ENV ASPNETCORE_URLS=http://0.0.0.0:8080
+ENV DOTNET_EnableDiagnostics=0
+ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
 
 ENTRYPOINT ["dotnet", "Sportive.API.dll"]

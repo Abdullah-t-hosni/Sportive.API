@@ -167,9 +167,9 @@ builder.Services.AddResponseCompression(options =>
     options.Providers.Add<Microsoft.AspNetCore.ResponseCompression.GzipCompressionProvider>();
 });
 builder.Services.Configure<Microsoft.AspNetCore.ResponseCompression.BrotliCompressionProviderOptions>(
-    options => options.Level = System.IO.Compression.CompressionLevel.Optimal);
+    options => options.Level = System.IO.Compression.CompressionLevel.Fastest);
 builder.Services.Configure<Microsoft.AspNetCore.ResponseCompression.GzipCompressionProviderOptions>(
-    options => options.Level = System.IO.Compression.CompressionLevel.Optimal);
+    options => options.Level = System.IO.Compression.CompressionLevel.Fastest);
 
 // ── HEALTH CHECKS ─────────────────────────────────────
 builder.Services.AddHealthChecks();
@@ -398,6 +398,38 @@ app.UseMiddleware<Sportive.API.Middleware.SessionLastSeenMiddleware>();
 //     Authorization = new[] { new HangfireAdminFilter() }
 // });
 
+// ── ANONYMOUS STOREFRONT CACHE-CONTROL (reduces Railway Egress via browser + Cloudflare) ──
+app.Use(async (ctx, next) =>
+{
+    if (HttpMethods.IsGet(ctx.Request.Method) && !ctx.Request.Headers.ContainsKey("Authorization"))
+    {
+        var path = ctx.Request.Path.Value ?? "";
+        bool isCacheableStorefrontGet =
+            path.StartsWith("/api/products", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/categories", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/brand", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/settings", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/governorates", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/specialoffers", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/productdiscounts", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/reviews/approved", StringComparison.OrdinalIgnoreCase);
+
+        if (isCacheableStorefrontGet)
+        {
+            ctx.Response.OnStarting(() =>
+            {
+                if (ctx.Response.StatusCode == 200 && !ctx.Response.Headers.ContainsKey("Cache-Control"))
+                {
+                    ctx.Response.Headers["Cache-Control"] = "public, max-age=60, s-maxage=120, stale-while-revalidate=300";
+                    ctx.Response.Headers.Append("Vary", "Authorization");
+                }
+                return Task.CompletedTask;
+            });
+        }
+    }
+    await next();
+});
+
 app.MapControllers();
 app.MapHealthChecks("/health");
 app.MapGet("/", () => Results.Ok("Sportive API is running"));
@@ -607,4 +639,4 @@ catch (Exception ex)
 }
 
 var port = Environment.GetEnvironmentVariable("PORT") ?? "8080";
-app.Run($"http://0.0.0.0:{port}");
+app.Run($"http://+:{port}");
