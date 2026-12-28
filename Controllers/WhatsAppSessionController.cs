@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -22,6 +25,7 @@ public class WhatsAppSessionController : ControllerBase
     private readonly IConfiguration _config;
     private readonly ILogger<WhatsAppSessionController> _logger;
     private static readonly Regex ValidKeyRegex = new(@"^[a-z0-9_-]{1,50}$", RegexOptions.Compiled);
+    private static readonly ConcurrentDictionary<string, string> LastSavedPayloadHashes = new();
     private static volatile bool _schemaEnsured = false;
 
     public WhatsAppSessionController(AppDbContext db, IConfiguration config, ILogger<WhatsAppSessionController> logger)
@@ -166,6 +170,14 @@ public class WhatsAppSessionController : ControllerBase
                 return BadRequest(new { error = "Payload cannot be empty" });
             }
 
+            // Skip redundant Hostinger MySQL writes (which incur Railway Public Egress) if payload is identical
+            var hashInput = (request.Data ?? string.Empty) + "|" + (request.LidMap ?? string.Empty);
+            var payloadHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashInput)));
+            if (LastSavedPayloadHashes.TryGetValue(cleanKey, out var prevHash) && prevHash == payloadHash)
+            {
+                return Ok(new { success = true, key = cleanKey, skipped = true, message = "Session unchanged" });
+            }
+
             var conn = _db.Database.GetDbConnection();
             if (conn.State != ConnectionState.Open)
             {
@@ -198,6 +210,7 @@ public class WhatsAppSessionController : ControllerBase
             cmd.Parameters.Add(pLid);
 
             await cmd.ExecuteNonQueryAsync();
+            LastSavedPayloadHashes[cleanKey] = payloadHash;
 
             _logger.LogInformation("WhatsApp session saved successfully for key {Key}", cleanKey);
             return Ok(new { success = true, key = cleanKey, message = "Session saved successfully" });
