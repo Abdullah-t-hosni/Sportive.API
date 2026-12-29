@@ -103,9 +103,7 @@ public class SettingsController : ControllerBase
                 "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;",
-                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;",
-                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeApplyToAdmin` tinyint(1) NOT NULL DEFAULT 1;",
-                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeApplyToAdmin` tinyint(1) NOT NULL DEFAULT 1;"
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;"
             };
 
             foreach (var sql in sqlStatements)
@@ -128,6 +126,26 @@ public class SettingsController : ControllerBase
         finally
         {
             _schemaLock.Release();
+        }
+    }
+
+    private static void UnpackSeasonalTheme(StoreInfo info)
+    {
+        if (string.IsNullOrWhiteSpace(info.SeasonalTheme))
+        {
+            info.SeasonalThemeApplyToAdmin = true;
+            return;
+        }
+        var raw = info.SeasonalTheme.Trim().ToLowerInvariant();
+        if (raw.EndsWith(":storeonly", StringComparison.Ordinal))
+        {
+            info.SeasonalTheme = raw.Substring(0, raw.Length - ":storeonly".Length);
+            info.SeasonalThemeApplyToAdmin = false;
+        }
+        else
+        {
+            info.SeasonalTheme = raw;
+            info.SeasonalThemeApplyToAdmin = true;
         }
     }
 
@@ -181,7 +199,10 @@ public class SettingsController : ControllerBase
                 info = new StoreInfo { StoreConfigId = 1 };
                 _db.StoreInfo.Add(info);
                 await _db.SaveChangesAsync();
+            UnpackSeasonalTheme(info);
             }
+
+            UnpackSeasonalTheme(info);
 
             // Populate rich default templates if database values are empty or contain old simple defaults
             if (string.IsNullOrWhiteSpace(info.WhatsAppOrderTemplate) || info.WhatsAppOrderTemplate.Contains("تم تأكيد طلبك رقم #{orderNumber} في {storeName}"))
@@ -273,7 +294,10 @@ public class SettingsController : ControllerBase
             info.BrandColorH             = dto.BrandColorH;
             info.BrandColorS             = dto.BrandColorS;
             info.BrandColorL             = dto.BrandColorL;
-            info.SeasonalTheme           = string.IsNullOrWhiteSpace(dto.SeasonalTheme) ? "default" : dto.SeasonalTheme.Trim().ToLowerInvariant();
+            var cleanTheme = string.IsNullOrWhiteSpace(dto.SeasonalTheme) ? "default" : dto.SeasonalTheme.Trim().ToLowerInvariant();
+            if (cleanTheme.EndsWith(":storeonly", StringComparison.Ordinal))
+                cleanTheme = cleanTheme.Substring(0, cleanTheme.Length - ":storeonly".Length);
+            info.SeasonalTheme           = (!dto.SeasonalThemeApplyToAdmin && cleanTheme != "default") ? $"{cleanTheme}:storeonly" : cleanTheme;
             info.SeasonalThemeEndDate    = string.IsNullOrWhiteSpace(dto.SeasonalThemeEndDate) ? null : dto.SeasonalThemeEndDate.Trim();
             info.SeasonalThemeApplyToAdmin = dto.SeasonalThemeApplyToAdmin;
             info.AnnouncementEnabled     = dto.AnnouncementEnabled;
@@ -526,6 +550,7 @@ public class SettingsController : ControllerBase
                 info.TimeZoneId = dto.TimeZoneId;
 
             await _db.SaveChangesAsync();
+            UnpackSeasonalTheme(info);
 
             // cache 
             _timeService.InvalidateCache();

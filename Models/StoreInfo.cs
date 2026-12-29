@@ -70,8 +70,9 @@ public class StoreInfo
     [JsonPropertyName("seasonalThemeEndDate")]
     public string? SeasonalThemeEndDate { get; set; } // Optional ISO date string for countdown & auto-expiry
 
+    [NotMapped]
     [JsonPropertyName("seasonalThemeApplyToAdmin")]
-    public bool SeasonalThemeApplyToAdmin { get; set; } = true; // Toggle seasonal theme on /admin pages
+    public bool SeasonalThemeApplyToAdmin { get; set; } = true; // Stored inside SeasonalTheme (":storeonly" suffix) to avoid MySQL row-size limit
 
     [JsonPropertyName("announcementEnabled")]
     public bool AnnouncementEnabled { get; set; } = false;

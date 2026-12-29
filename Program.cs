@@ -277,7 +277,6 @@ using (var scope = app.Services.CreateScope())
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN InstaPayNumber longtext NULL;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN SeasonalTheme longtext NULL;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN SeasonalThemeEndDate longtext NULL;"); } catch {}
-                    try { db.Database.ExecuteSqlRaw("ALTER TABLE StoreSettings ADD COLUMN SeasonalThemeApplyToAdmin tinyint(1) NOT NULL DEFAULT 1;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN ExternalMessageId varchar(120) NULL;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN QuotedExternalId varchar(120) NULL;"); } catch {}
                     try { db.Database.ExecuteSqlRaw("ALTER TABLE WhatsAppMessages ADD COLUMN QuotedText varchar(500) NULL;"); } catch {}
