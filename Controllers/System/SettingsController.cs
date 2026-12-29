@@ -99,7 +99,11 @@ public class SettingsController : ControllerBase
                 "ALTER TABLE `storesettings` ADD COLUMN `InstaPayNumber` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
-                "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;"
+                "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalTheme` varchar(40) NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalTheme` varchar(40) NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeEndDate` varchar(64) NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` varchar(64) NULL;"
             };
 
             foreach (var sql in sqlStatements)
@@ -267,6 +271,8 @@ public class SettingsController : ControllerBase
             info.BrandColorH             = dto.BrandColorH;
             info.BrandColorS             = dto.BrandColorS;
             info.BrandColorL             = dto.BrandColorL;
+            info.SeasonalTheme           = string.IsNullOrWhiteSpace(dto.SeasonalTheme) ? "default" : dto.SeasonalTheme.Trim().ToLowerInvariant();
+            info.SeasonalThemeEndDate    = string.IsNullOrWhiteSpace(dto.SeasonalThemeEndDate) ? null : dto.SeasonalThemeEndDate.Trim();
             info.AnnouncementEnabled     = dto.AnnouncementEnabled;
             info.AnnouncementText        = dto.AnnouncementText;
             info.AnnouncementBgColor     = dto.AnnouncementBgColor;

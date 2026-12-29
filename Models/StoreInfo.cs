@@ -62,6 +62,14 @@ public class StoreInfo
     [JsonPropertyName("brandColorL")]
     public int BrandColorL { get; set; } = 53; // Lightness
 
+    [MaxLength(40)]
+    [JsonPropertyName("seasonalTheme")]
+    public string? SeasonalTheme { get; set; } // null / "default" / "newyear" / "ramadan" / "blackfriday"
+
+    [MaxLength(64)]
+    [JsonPropertyName("seasonalThemeEndDate")]
+    public string? SeasonalThemeEndDate { get; set; } // Optional ISO date string for countdown & auto-expiry
+
     [JsonPropertyName("announcementEnabled")]
     public bool AnnouncementEnabled { get; set; } = false;
 
