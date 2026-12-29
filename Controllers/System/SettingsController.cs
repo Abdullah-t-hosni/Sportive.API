@@ -103,7 +103,9 @@ public class SettingsController : ControllerBase
                 "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;",
-                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;"
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeApplyToAdmin` tinyint(1) NOT NULL DEFAULT 1;",
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeApplyToAdmin` tinyint(1) NOT NULL DEFAULT 1;"
             };
 
             foreach (var sql in sqlStatements)
@@ -273,6 +275,7 @@ public class SettingsController : ControllerBase
             info.BrandColorL             = dto.BrandColorL;
             info.SeasonalTheme           = string.IsNullOrWhiteSpace(dto.SeasonalTheme) ? "default" : dto.SeasonalTheme.Trim().ToLowerInvariant();
             info.SeasonalThemeEndDate    = string.IsNullOrWhiteSpace(dto.SeasonalThemeEndDate) ? null : dto.SeasonalThemeEndDate.Trim();
+            info.SeasonalThemeApplyToAdmin = dto.SeasonalThemeApplyToAdmin;
             info.AnnouncementEnabled     = dto.AnnouncementEnabled;
             info.AnnouncementText        = dto.AnnouncementText;
             info.AnnouncementBgColor     = dto.AnnouncementBgColor;

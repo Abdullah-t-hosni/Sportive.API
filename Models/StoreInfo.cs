@@ -70,6 +70,9 @@ public class StoreInfo
     [JsonPropertyName("seasonalThemeEndDate")]
     public string? SeasonalThemeEndDate { get; set; } // Optional ISO date string for countdown & auto-expiry
 
+    [JsonPropertyName("seasonalThemeApplyToAdmin")]
+    public bool SeasonalThemeApplyToAdmin { get; set; } = true; // Toggle seasonal theme on /admin pages
+
     [JsonPropertyName("announcementEnabled")]
     public bool AnnouncementEnabled { get; set; } = false;
 
