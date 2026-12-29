@@ -1860,7 +1860,8 @@ public class ProductService : IProductService
                 1,
                 null,
                 effectiveCatId ?? p.CategoryId,
-                p.SizeChartImageUrl
+                p.SizeChartImageUrl,
+                p.SizeChartJson
             ));
         }
 

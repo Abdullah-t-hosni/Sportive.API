@@ -127,7 +127,8 @@ public record ProductSummaryDto(
     [property: JsonPropertyName("bundleQuantity")] int BundleQuantity = 1,
     [property: JsonPropertyName("bundleVariantId")] int? BundleVariantId = null,
     [property: JsonPropertyName("categoryId")] int? CategoryId = null,
-    [property: JsonPropertyName("sizeChartImageUrl")] string? SizeChartImageUrl = null
+    [property: JsonPropertyName("sizeChartImageUrl")] string? SizeChartImageUrl = null,
+    [property: JsonPropertyName("sizeChartJson")] string? SizeChartJson = null
 );
 
 public record BundleItemConfigDto(
