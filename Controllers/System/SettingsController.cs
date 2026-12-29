@@ -100,10 +100,10 @@ public class SettingsController : ControllerBase
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenueHideText` longtext NULL;",
                 "ALTER TABLE `StoreSettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
                 "ALTER TABLE `storesettings` ADD COLUMN `PosRevenuePinHash` longtext NULL;",
-                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalTheme` varchar(40) NULL;",
-                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalTheme` varchar(40) NULL;",
-                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeEndDate` varchar(64) NULL;",
-                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` varchar(64) NULL;"
+                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalTheme` longtext NULL;",
+                "ALTER TABLE `StoreSettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;",
+                "ALTER TABLE `storesettings` ADD COLUMN `SeasonalThemeEndDate` longtext NULL;"
             };
 
             foreach (var sql in sqlStatements)
