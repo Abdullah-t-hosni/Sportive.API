@@ -247,7 +247,7 @@ namespace Sportive.API.Controllers
                         var msgAr = $"الكاشير: {closure.ClosedBy} • صافي المبيعات: {closure.NetSales:N2} {sym} • المتوقع بالدرج: {serverExpectedCash:N2} {sym} • الفعلي: {closure.ActualCash:N2} {sym}";
                         var msgEn = $"Cashier: {closure.ClosedBy} • Net Sales: {closure.NetSales:N2} {code} • Expected: {serverExpectedCash:N2} {code} • Actual: {closure.ActualCash:N2} {code}";
 
-                        await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, "ShiftClosure", null, branchId: closure.BranchId);
+                        await notifySvc.SendAsync(null, titleAr, titleEn, msgAr, msgEn, "ShiftClosure", null, link: $"/admin/pos/report?date={normalizedDateStr}", branchId: closure.BranchId);
                     }
                 }
                 catch { }
@@ -549,7 +549,7 @@ namespace Sportive.API.Controllers
 
                 await _db.SaveChangesAsync();
                 try { await _audit.LogAsync("UpdatePOSClosure", "POSShiftClosure", closure.Id.ToString(), $"Updated POS shift closure", User.FindFirstValue(ClaimTypes.NameIdentifier), User.FindFirstValue(ClaimTypes.Name)); } catch { }
-                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تقفيل وردية #{closure.Id}", $"Shift Closure Edited #{closure.Id}", $"تعديل تقفيل وردية الكاشير #{closure.Id}", $"edited POS shift closure #{closure.Id}", null, "/admin/pos-reports");
+                await EditNotificationHelper.TryNotifyAsync(HttpContext, User, $"تعديل تقفيل وردية #{closure.Id}", $"Shift Closure Edited #{closure.Id}", $"تعديل تقفيل وردية الكاشير #{closure.Id}", $"edited POS shift closure #{closure.Id}", null, $"/admin/pos/report?date={closure.ClosureDate}");
                 return Ok(closure);
             }
             catch (Exception ex)

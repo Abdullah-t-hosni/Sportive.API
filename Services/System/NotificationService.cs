@@ -511,17 +511,17 @@ public class NotificationService : INotificationService
             return orderId.HasValue ? $"/orders/{orderId.Value}" : "/orders";
 
         if (string.Equals(type, "ReturnExchangeRequest", StringComparison.OrdinalIgnoreCase))
-            return orderId.HasValue ? $"/admin/orders?viewId={orderId.Value}" : "/admin/returns";
+            return "/admin/store-management?tab=returns";
 
         if (string.Equals(type, "ShiftClosure", StringComparison.OrdinalIgnoreCase))
-            return "/admin/pos?tab=report";
+            return "/admin/pos/report";
 
         if (string.Equals(type, "Task", StringComparison.OrdinalIgnoreCase))
             return "/admin/hr/my-tasks";
 
         if (string.Equals(type, "WhatsApp", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(type, "WhatsAppMessage", StringComparison.OrdinalIgnoreCase))
-            return "/admin/store-management?tab=whatsapp";
+            return "/admin/store-management?tab=crm";
 
         if (string.Equals(type, "Purchase", StringComparison.OrdinalIgnoreCase))
             return "/admin/purchases/invoices";
